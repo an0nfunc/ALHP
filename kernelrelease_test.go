@@ -1,10 +1,15 @@
 package main
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 // pkgrels shared by the kernel release tests, named like the build-number ones.
 const (
 	pkgrel1Sub1 = "1.1"
+	pkgrel1Sub2 = "1.2"
+	pkgrel2Sub1 = "2.1"
 )
 
 func TestPinKernelRelease(t *testing.T) {
@@ -99,6 +104,41 @@ func TestPinKernelRelease(t *testing.T) {
 			}
 			if got != tc.want || pinned != tc.pinned {
 				t.Errorf("pinKernelRelease(%q, %q) = %q, %v; want %q, %v", tc.in, tc.pkgrel, got, pinned, tc.want, tc.pinned)
+			}
+		})
+	}
+}
+
+func TestUnpinnedKernelReleases(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		releases    []string
+		buildPkgrel string
+		want        []string
+	}{
+		{"carries build number", []string{"7.3.6-arch1-2.1"}, pkgrel2Sub1, []string{"7.3.6-arch1-2.1"}},
+		{"upstream release", []string{"7.3.6-arch1-2"}, pkgrel2Sub1, nil},
+		{"build number before a suffix", []string{"6.18.66-1.1-lts"}, pkgrel1Sub1, []string{"6.18.66-1.1-lts"}},
+		{"upstream release with a suffix", []string{"6.18.66-1-lts"}, pkgrel1Sub1, nil},
+		{"upstream pkgrel with its own build number", []string{"7.3.6-arch1-1.1"}, pkgrel1Sub2, nil},
+		{"build number only inside the version", []string{"6.1.1-1-lts"}, pkgrel1Sub1, nil},
+		{"only the unpinned of several", []string{"7.3.6-zen1-2.1-zen", "7.3.6-zen1-2-zen"}, pkgrel2Sub1, []string{"7.3.6-zen1-2.1-zen"}},
+		{"several unpinned come back sorted", []string{"7.3.6-rt5-2.1-rt", "7.3.6-hardened1-2.1-hardened", "6.18.66-2.1-lts"}, pkgrel2Sub1,
+			[]string{"6.18.66-2.1-lts", "7.3.6-hardened1-2.1-hardened", "7.3.6-rt5-2.1-rt"}},
+		{"no kernel image", nil, pkgrel2Sub1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			releases := make(map[string]struct{}, len(tc.releases))
+			for _, r := range tc.releases {
+				releases[r] = struct{}{}
+			}
+
+			if got := unpinnedKernelReleases(releases, tc.buildPkgrel); !slices.Equal(got, tc.want) {
+				t.Errorf("unpinnedKernelReleases(%v, %q) = %v, want %v", tc.releases, tc.buildPkgrel, got, tc.want)
 			}
 		})
 	}

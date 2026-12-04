@@ -55,6 +55,9 @@ const (
 	// SkipReasonSourceUnavailable marks a package delayed because gitlab did not
 	// hand over its sources.
 	SkipReasonSourceUnavailable = "unable to fetch sources"
+	// SkipReasonKernelRelease marks a kernel build refused because its release
+	// still carries our pkgrel, which prebuilt module packages cannot load on.
+	SkipReasonKernelRelease = "kernel release carries build number"
 )
 
 // killSkipReasons is every skip reason killReason can persist. Housekeeping's
@@ -523,6 +526,22 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	if scan, sErr := scanPackagesSonames(p.runtimePkgFiles()); sErr != nil {
 		log.Warningf("[P] %s->%s error reading sonames: %v", p.FullRepo, p.Pkgbase, sErr)
 	} else {
+		// A plain error, so the queue purges the published kernel and users fall
+		// back to Arch's. Only the reason is stored as the log, since logHK
+		// requeues a failed build whose log matches a transient-error pattern.
+		if drift := unpinnedKernelReleases(scan.KernelReleases, pkgRel(p.Version)); len(drift) > 0 {
+			reason := fmt.Sprintf("kernel release %s carries our build number, prebuilt modules cannot load on it",
+				strings.Join(drift, ", "))
+			log.Warningf("[P] discarding %s->%s->%s: %s", p.FullRepo, p.Pkgbase, p.Version, reason)
+			if err := p.discardArtifacts(); err != nil {
+				return time.Since(start), fmt.Errorf("error discarding artifacts: %w", err)
+			}
+			if err := p.recordFailedBuild(ctx, start, reason+"\n", SkipReasonKernelRelease); err != nil {
+				return time.Since(start), err
+			}
+			return time.Since(start), errors.New(reason)
+		}
+
 		buildManager.alpmMutex.Lock()
 		provided := buildManager.sonameIndex
 		stale, staleErr := staleAgainstDeps(scan, p.srcinfoDepends(), alpmHandle, provided)

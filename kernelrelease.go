@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -23,6 +24,7 @@ var (
 	rePkgrelRef       = regexp.MustCompile(`\$\{pkgrel\}|\$pkgrel\b`)
 	reKbuildBuildHost = regexp.MustCompile(`(?m)^(\s*(?:export\s+)?KBUILD_BUILD_HOST=).*$`)
 	reUpstreamPkgrel  = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
+	reKernelImage     = regexp.MustCompile(`^usr/lib/modules/([^/]+)/vmlinuz$`)
 )
 
 // pinKernelRelease returns pkgbuild with upstreamPkgrel substituted for
@@ -50,4 +52,17 @@ func pinKernelRelease(pkgbuild, upstreamPkgrel string) (out string, pinned bool,
 
 	out = reKbuildBuildHost.ReplaceAllString(strings.Join(lines, "\n"), "${1}"+kernelBuildHost)
 	return out, true, nil
+}
+
+// unpinnedKernelReleases returns, sorted, the releases that carry
+// buildPkgrel as a hyphen-delimited component.
+func unpinnedKernelReleases(releases map[string]struct{}, buildPkgrel string) []string {
+	var drift []string
+	for release := range releases {
+		if slices.Contains(strings.Split(release, "-"), buildPkgrel) {
+			drift = append(drift, release)
+		}
+	}
+	slices.Sort(drift)
+	return drift
 }

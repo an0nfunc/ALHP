@@ -207,12 +207,16 @@ type packageSonames struct {
 	// Shipped holds the soname-shaped file names the packages carry, used to
 	// discard sonames they satisfy from their own payload via RPATH.
 	Shipped map[string]struct{}
+	// KernelReleases holds the releases the packages ship a kernel image for,
+	// taken from usr/lib/modules/<release>/vmlinuz.
+	KernelReleases map[string]struct{}
 }
 
 func newPackageSonames() *packageSonames {
 	return &packageSonames{
-		Needed:  make(map[soname]struct{}),
-		Shipped: make(map[string]struct{}),
+		Needed:         make(map[soname]struct{}),
+		Shipped:        make(map[string]struct{}),
+		KernelReleases: make(map[string]struct{}),
 	}
 }
 
@@ -279,6 +283,9 @@ func (s *packageSonames) scanFile(pkgFile string, zr *zstd.Decoder) error {
 		// packages like qt6-base ship thousands of files that cannot
 		if base := filepath.Base(hdr.Name); strings.Contains(base, ".so") {
 			s.Shipped[base] = struct{}{}
+		}
+		if m := reKernelImage.FindStringSubmatch(hdr.Name); m != nil && hdr.Typeflag == tar.TypeReg {
+			s.KernelReleases[m[1]] = struct{}{}
 		}
 		if hdr.Typeflag != tar.TypeReg || hdr.Size < elfHeaderSize || hdr.Size > maxELFSize {
 			continue

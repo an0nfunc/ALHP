@@ -2,8 +2,10 @@ package main
 
 import (
 	"archive/tar"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -14,6 +16,8 @@ import (
 type tarMember struct {
 	Name    string
 	Content []byte
+	// Linkname turns the member into a symlink to it.
+	Linkname string
 }
 
 // writeTestPackage builds a .pkg.tar.zst whose members appear in the given order,
@@ -36,12 +40,11 @@ func writeTestPackage(t *testing.T, path string, members []tarMember) {
 	tw := tar.NewWriter(zw)
 
 	for _, m := range members {
-		if err := tw.WriteHeader(&tar.Header{
-			Name:     m.Name,
-			Mode:     0o644,
-			Size:     int64(len(m.Content)),
-			Typeflag: tar.TypeReg,
-		}); err != nil {
+		hdr := &tar.Header{Name: m.Name, Mode: 0o644, Size: int64(len(m.Content)), Typeflag: tar.TypeReg}
+		if m.Linkname != "" {
+			hdr.Typeflag, hdr.Linkname = tar.TypeSymlink, m.Linkname
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := tw.Write(m.Content); err != nil {
@@ -137,5 +140,39 @@ func TestScanPackagesSonamesMissingFile(t *testing.T) {
 
 	if _, err := scanPackagesSonames([]string{filepath.Join(t.TempDir(), "absent.pkg.tar.zst")}); err == nil {
 		t.Error("expected an error for a missing package file")
+	}
+}
+
+func TestScanPackagesKernelReleases(t *testing.T) {
+	t.Parallel()
+
+	moduleFile := tarMember{Name: "usr/lib/modules/7.3.6-arch1-2/extramodules/acpi_call.ko.zst", Content: []byte("module")}
+	dir := t.TempDir()
+	kernelPkg := filepath.Join(dir, "linux-7.3.6.arch1-2.1-x86_64.pkg.tar.zst")
+	writeTestPackage(t, kernelPkg, []tarMember{
+		{Name: pkginfoName, Content: []byte("pkgname = linux\npkgbase = linux\n")},
+		{Name: "usr/lib/modules/7.3.6-arch1-2.1/vmlinuz", Content: []byte("kernel image")},
+		{Name: "usr/lib/modules/7.3.6-arch1-2.1/kernel/fs/x.ko.zst", Content: []byte("module")},
+		moduleFile,
+		{Name: "usr/lib/modules/7.3.6-arch1-9/build/vmlinuz/notes", Content: []byte("not an image")},
+		{Name: "usr/lib/modules/7.3.6-arch1-8.1/vmlinuz", Linkname: "../7.3.6-arch1-2.1/vmlinuz"},
+	})
+	modulePkg := filepath.Join(dir, "acpi_call-1.2.2-1.1-x86_64.pkg.tar.zst")
+	writeTestPackage(t, modulePkg, []tarMember{moduleFile})
+
+	scan, err := scanPackagesSonames([]string{kernelPkg})
+	if err != nil {
+		t.Fatalf("scanPackagesSonames: %v", err)
+	}
+	if got := slices.Sorted(maps.Keys(scan.KernelReleases)); !slices.Equal(got, []string{"7.3.6-arch1-2.1"}) {
+		t.Errorf("KernelReleases = %v, want [7.3.6-arch1-2.1]", got)
+	}
+
+	scan, err = scanPackagesSonames([]string{modulePkg})
+	if err != nil {
+		t.Fatalf("scanPackagesSonames: %v", err)
+	}
+	if len(scan.KernelReleases) != 0 {
+		t.Errorf("KernelReleases = %v, want none for a module package", scan.KernelReleases)
 	}
 }
