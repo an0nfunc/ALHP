@@ -28,11 +28,12 @@ import (
 // own V-(R+1) stays excluded, because the operator is strict.
 //
 // PKGBUILD text is rewritten here, which the rest of ALHP deliberately avoids:
-// the only other edit is rePkgRel, line-anchored on a variable every PKGBUILD
-// must define. What makes this one acceptable is that the result is proven before
-// the package can ship, by prepareBoundRewrite's three assertions and the
-// artifact check in checkArtifactBounds. A rewrite that cannot be proven is
-// reverted and the package builds exactly as it does today.
+// the only other edits are rePkgRel, line-anchored on a variable every PKGBUILD
+// must define, and pinKernelRelease, limited to PKGBUILDs that write $pkgrel
+// into a localversion file. What makes this one acceptable is that the result
+// is proven before the package can ship, by prepareBoundRewrite's three
+// assertions and the artifact check in checkArtifactBounds. A rewrite that
+// cannot be proven is reverted and the package builds exactly as it does today.
 //
 // Scope is deliberately narrow. Only `<=` is rewritten:
 //

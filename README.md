@@ -11,10 +11,6 @@ Buildbot for Archlinux based repos with different
 [x86-64 feature levels](https://www.phoronix.com/scan.php?page=news_item&px=GCC-11-x86-64-Feature-Levels), `-O3` and
 [LTO](https://en.wikipedia.org/wiki/Interprocedural_optimization).
 
-> [!WARNING]
-> Users of prebuilt kernel module packages, such as `nvidia-open` (not `nvidia-open-dkms`), are strongly encouraged to
-> read the [FAQ about directly linked kernel modules](#directly-linked-kernel-modules) before enabling any repos.
-
 ---
 <!-- TOC -->
 * [Quick Start](#quick-start)
@@ -167,11 +163,14 @@ LTO status is visible per package on the package status page.
 
 ### Directly linked kernel modules
 
-ALHP's kernel packages carry our increased pkgrel in their kernel release (e.g. `-arch1-1.1` instead of `-arch1-1`),
-while prebuilt module packages such as `nvidia-open`, `nvidia-open-lts`, `acpi_call`, `vhba-module` or `r8168-lts` are
-built for Arch's kernel. **Their modules will not load with an ALHP kernel.** Use the `dkms` variant where one exists
-(e.g. `nvidia-open-dkms`, `acpi_call-dkms`, `vhba-module-dkms`), which builds the module for the running kernel.
-This is tracked in [#68](https://somegit.dev/ALHP/ALHP.GO/issues/68).
+Since [#68](https://somegit.dev/ALHP/ALHP.GO/issues/68) was fixed, ALHP kernels report the same kernel release as
+Arch's (e.g. `-arch1-1`, without our increased pkgrel), so prebuilt module packages such as `nvidia-open`, `acpi_call`
+or `vhba-module` load on them, whether the package comes from ALHP, Arch or a third-party repo. Kernels built before
+that need the `dkms` variant until their next update. `/proc/version` shows an ALHP kernel as built on `alhp`.
+
+While ALHP is still building a new kernel, a module package can already be built for it, whichever repo it comes
+from. Its modules do not load on your current ALHP kernel until ALHP publishes the new one, see
+[Why is package X not up-to-date](#why-is-package-x-not-up-to-date). `dkms` variants are not affected.
 
 ### Mirrors
 

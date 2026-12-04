@@ -108,6 +108,26 @@ package() {
 # vim:set sw=2 et:
 `
 
+const PkgbuildTestKernel = `pkgbase=linux
+pkgname=("$pkgbase")
+pkgver=7.3.6.arch1
+pkgrel=2
+pkgdesc="Linux"
+url="https://example.org"
+arch=(x86_64)
+license=(GPL-2.0-only)
+
+export KBUILD_BUILD_HOST=archlinux
+
+prepare() {
+  echo "-$pkgrel" > localversion.10-pkgrel
+}
+
+package() {
+  :
+}
+`
+
 func TestCloneBranch(t *testing.T) {
 	t.Parallel()
 
@@ -236,6 +256,38 @@ func TestIncreasePkgRelWithPkgSub(t *testing.T) { //nolint:paralleltest
 	if buildPkg.Srcinfo.Pkgrel != "1.2" {
 		t.Logf("increasePkgRel: expected 1.2 pkgrel, got: %s", buildPkg.Srcinfo.Pkgrel)
 		t.Fail()
+	}
+}
+
+func TestIncreasePkgRelPinsKernelRelease(t *testing.T) { //nolint:paralleltest
+	pkgbuild := filepath.Join(t.TempDir(), "PKGBUILD")
+	if err := os.WriteFile(pkgbuild, []byte(PkgbuildTestKernel), 0o600); err != nil {
+		t.Fatalf("unable to write temp. PKGBUILD: %v", err)
+	}
+
+	buildPkg := &ProtoPackage{
+		Pkgbase:  "linux",
+		Pkgbuild: pkgbuild,
+	}
+	if err := buildPkg.increasePkgRel(t.Context(), 1); err != nil {
+		t.Fatalf("increasePkgRel: %v", err)
+	}
+
+	if !strings.HasSuffix(buildPkg.Version, "-2.1") {
+		t.Errorf("expected version to end in -2.1, got %s", buildPkg.Version)
+	}
+
+	content, err := os.ReadFile(pkgbuild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"pkgrel=2.1", `echo "-2" > localversion.10-pkgrel`, "KBUILD_BUILD_HOST=alhp"} {
+		if !strings.Contains(string(content), want) {
+			t.Errorf("PKGBUILD lacks %q:\n%s", want, content)
+		}
+	}
+	if strings.Contains(string(content), "$pkgrel") {
+		t.Errorf("PKGBUILD still references $pkgrel:\n%s", content)
 	}
 }
 

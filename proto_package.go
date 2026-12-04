@@ -805,7 +805,8 @@ func (p *ProtoPackage) nextBuildNo() (buildNo int, maxVersionBase string, err er
 // increasePkgRel rewrites the PKGBUILD's pkgrel, and p.Version with it, so the
 // build publishes under build number buildNo. buildNo is the trailing pkgrel
 // component verbatim, so it has to clear any build number upstream's own pkgrel
-// carries; nextBuildNo is what guarantees that.
+// carries; nextBuildNo is what guarantees that. A kernel PKGBUILD keeps
+// upstream's pkgrel in its release, see pinKernelRelease.
 func (p *ProtoPackage) increasePkgRel(ctx context.Context, buildNo int) error {
 	if p.Srcinfo == nil {
 		err := p.genSrcinfo(ctx)
@@ -848,6 +849,13 @@ func (p *ProtoPackage) increasePkgRel(ctx context.Context, buildNo int) error {
 	}
 
 	nStr := rePkgRel.ReplaceAllLiteralString(string(fStr), "pkgrel="+newPkgRel)
+	nStr, pinned, err := pinKernelRelease(nStr, p.Srcinfo.Pkgrel)
+	if err != nil {
+		return fmt.Errorf("error pinning kernel release: %w", err)
+	}
+	if pinned {
+		log.Infof("[P] %s: pinned kernel release to upstream pkgrel %s", p.Pkgbase, p.Srcinfo.Pkgrel)
+	}
 	versionSplit := strings.Split(p.Version, "-")
 	versionSplit[len(versionSplit)-1] = newPkgRel
 	p.Version = strings.Join(versionSplit, "-")
