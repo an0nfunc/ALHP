@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -256,5 +258,206 @@ func TestWaitAll(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("waitAll did not return on a canceled context")
+	}
+}
+
+func TestAddable(t *testing.T) {
+	t.Parallel()
+
+	const file = "nettle-3.10-1.1-x86_64.pkg.tar.zst"
+	for _, tc := range []struct {
+		name    string
+		members []tarMember
+		raw     []byte
+		ok      bool
+		io      bool // the error is the filesystem's, not the file's
+	}{
+		{name: "pkgname and pkgver", members: []tarMember{{Name: pkginfoName, Content: pkginfo("nettle", "")}}, ok: true},
+		{name: "no .PKGINFO", members: []tarMember{{Name: "usr/share/doc/README", Content: []byte("doc\n")}}},
+		{name: "no pkgver", members: []tarMember{{Name: pkginfoName, Content: []byte("pkgname = nettle\narch = x86_64\n")}}},
+		{name: "no pkgname", members: []tarMember{{Name: pkginfoName, Content: []byte("pkgver = 3.10-1.1\narch = x86_64\n")}}},
+		{name: "random bytes", raw: []byte("not a package")},
+		{name: "missing file", io: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), file)
+			switch {
+			case tc.members != nil:
+				writeTestPackage(t, path, tc.members)
+			case tc.raw != nil:
+				if err := os.WriteFile(path, tc.raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := addable(Package(path))
+			if (err == nil) != tc.ok {
+				t.Errorf("addable() = %v, want ok %t", err, tc.ok)
+			}
+			if ioFault(err) != tc.io {
+				t.Errorf("ioFault(%v) = %t, want %t", err, !tc.io, tc.io)
+			}
+		})
+	}
+}
+
+func TestSettleAdded(t *testing.T) {
+	t.Parallel()
+
+	repo := testRepoExt + "-" + testMarchV3
+	const (
+		kernel    = "linux"
+		kernelLTS = "linux-lts"
+		compiler  = "ldc"
+	)
+	const newBuild = "linux-1.0-2.1-x86_64.pkg.tar.zst"
+	repoFile := func(name string) string {
+		return filepath.Join("/srv/repo", repo, "os/x86_64", name)
+	}
+	for _, tc := range []struct {
+		name    string
+		listing []listedPkg
+		file    string
+		want    addOutcome
+	}{
+		{
+			name:    "listed",
+			listing: []listedPkg{listed(testPkgLinux, testPkgLinux, relNew, repo)},
+			file:    newBuild,
+			want:    addListed,
+		},
+		{
+			name:    "nothing of the pkgname listed",
+			listing: []listedPkg{listed("other", "other", relNew, repo)},
+			file:    newBuild,
+			want:    addMissing,
+		},
+		{
+			name:    "listed at an older version",
+			listing: []listedPkg{listed(testPkgLinux, testPkgLinux, relOld, repo)},
+			file:    newBuild,
+			want:    addMissing,
+		},
+		{
+			name:    "listed at a newer version",
+			listing: []listedPkg{listed(kernel, kernel, relNew, repo)},
+			file:    "linux-1.0-1.1-x86_64.pkg.tar.zst",
+			want:    addSuperseded,
+		},
+		{
+			name:    "an epoch on the listed side",
+			listing: []listedPkg{listed(compiler, compiler, "1:1.0-1.1", repo)},
+			file:    "ldc-2.0-1.1-x86_64.pkg.tar.zst",
+			want:    addSuperseded,
+		},
+		{
+			name:    "an epoch on the file side",
+			listing: []listedPkg{listed(compiler, compiler, "2.0-1.1", repo)},
+			file:    "ldc-1:1.0-1.1-x86_64.pkg.tar.zst",
+			want:    addMissing,
+		},
+		{
+			name:    "an epoch on both sides",
+			listing: []listedPkg{listed(compiler, compiler, "2:1.0-1.1", repo)},
+			file:    "ldc-1:9.0-1.1-x86_64.pkg.tar.zst",
+			want:    addSuperseded,
+		},
+		{
+			name: "an any file",
+			listing: []listedPkg{{
+				Name: "linux-docs", Base: kernel, Version: relNew, FullRepo: repo,
+				Filename: "linux-docs-1.0-2.1-any.pkg.tar.zst",
+			}},
+			file: "linux-docs-1.0-2.1-any.pkg.tar.zst",
+			want: addListed,
+		},
+		{
+			name: "same version listed under another file name",
+			listing: []listedPkg{{
+				Name: testPkgLinux, Base: testPkgLinux, Version: relNew, FullRepo: repo,
+				Filename: "linux-1.0-2.1-any.pkg.tar.zst",
+			}},
+			file: newBuild,
+			want: addSuperseded,
+		},
+		{
+			name:    "a newer pkgname sharing the prefix",
+			listing: []listedPkg{listed(kernelLTS, kernelLTS, relNew, repo)},
+			file:    "linux-1.0-1.1-x86_64.pkg.tar.zst",
+			want:    addMissing,
+		},
+		{
+			name:    "a newer prefix of the pkgname",
+			listing: []listedPkg{listed(kernel, kernel, relNew, repo)},
+			file:    "linux-lts-1.0-1.1-x86_64.pkg.tar.zst",
+			want:    addMissing,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := settleAdded(tc.listing, repoFile(tc.file)); got != tc.want {
+				t.Errorf("settleAdded(%s) = %d, want %d", tc.file, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRowsListed(t *testing.T) {
+	t.Parallel()
+
+	repo := testRepoExt + "-" + testMarchV3
+	const (
+		qt     = "qt6-base"
+		qtXcb  = "qt6-xcb-private-headers"
+		nettle = "nettle"
+	)
+	file := func(name string) string {
+		return filepath.Join("/srv/repo", repo, "os/x86_64", name+"-"+relNew+"-x86_64.pkg.tar.zst")
+	}
+	entry := func(id int, name string) *ProtoPackage {
+		return &ProtoPackage{DBPackage: &ent.DBPackage{ID: id}, PkgFiles: []string{file(name)}}
+	}
+	both := []listedPkg{listed(qt, qt, relNew, repo), listed(qtXcb, qt, relNew, repo), listed(nettle, nettle, relNew, repo)}
+
+	for _, tc := range []struct {
+		name    string
+		listing []listedPkg
+		pkgs    []*ProtoPackage
+		want    []int
+	}{
+		{
+			name:    "both files of a row listed",
+			listing: both,
+			pkgs:    []*ProtoPackage{entry(1, qt), entry(1, qtXcb)},
+			want:    []int{1},
+		},
+		{
+			name:    "one file of a row missing",
+			listing: both[:1],
+			pkgs:    []*ProtoPackage{entry(1, qt), entry(1, qtXcb)},
+		},
+		{
+			name:    "two rows judged separately",
+			listing: both[1:],
+			pkgs:    []*ProtoPackage{entry(1, qt), entry(1, qtXcb), entry(2, nettle)},
+			want:    []int{2},
+		},
+		{
+			name:    "an entry without a row is skipped",
+			listing: both,
+			pkgs:    []*ProtoPackage{{PkgFiles: []string{file(qt)}}, entry(2, nettle)},
+			want:    []int{2},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := slices.Sorted(maps.Keys(rowsListed(tc.listing, tc.pkgs)))
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

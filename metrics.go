@@ -83,6 +83,11 @@ func (b *BuildManager) setupMetrics(port uint32) {
 		Help: "Packages still listed after withdrawing them",
 	}, []string{labelRepository})
 
+	b.metrics.publishFailed = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "publish_failed_total",
+		Help: "Package files repo-add did not add to the database; they stay staged for the next publish",
+	}, []string{labelRepository})
+
 	b.cycle = newCycleTracker(promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "build_cycle_phase",
 		Help: "Build cycle phase, 1 for the current phase and 0 for the others",

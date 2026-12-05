@@ -92,6 +92,9 @@ type ProtoPackage struct {
 	// needs the peak of every in-flight build, but build() reassigns DBPackage as
 	// it goes, so reading it there would race.
 	maxRSS *int64
+	// stagedFile is the waiting dir file PkgFiles was copied from. Set only on
+	// what movePackagesLive queues, one file per package.
+	stagedFile string
 }
 
 var (

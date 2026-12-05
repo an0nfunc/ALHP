@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Jguer/go-alpm/v2"
 	"github.com/c2h5oh/datasize"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sethvargo/go-retry"
@@ -130,6 +131,7 @@ type BuildManager struct {
 		releaseSets           *prometheus.GaugeVec
 		releaseWithdrawals    *prometheus.CounterVec
 		releaseStuck          *prometheus.CounterVec
+		publishFailed         *prometheus.CounterVec
 	}
 }
 
@@ -441,60 +443,9 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 	for {
 		select {
 		case req := <-b.repoAdd[repo]:
-			pkgL := req.pkgs
 			b.repoWG.Add(1)
 			repoLockFile := lockRepoShared()
-			toAdd := make([]string, 0)
-			for _, pkg := range pkgL {
-				toAdd = append(toAdd, pkg.PkgFiles...)
-			}
-
-			args := []string{"-s", "-v", "-p", "-n", repoDBPath(repo)}
-			args = append(args, toAdd...)
-			cmd := exec.CommandContext(ctx, "repo-add", args...)
-			res, err := cmd.CombinedOutput()
-			log.Debug(string(res))
-			if err != nil && cmd.ProcessState.ExitCode() != 1 {
-				log.Panicf("%s while repo-add: %v", string(res), err)
-			}
-
-			for _, pkg := range pkgL {
-				err = pkg.toDBPackage(ctx, true)
-				if err != nil {
-					log.Warningf("error getting db entry for %s: %v", pkg.Pkgbase, err)
-					continue
-				}
-
-				pkgUpd := pkg.DBPackage.Update().
-					SetStatus(dbpackage.StatusLatest).
-					ClearSkipReason().
-					SetRepoVersion(pkg.Version).
-					SetTagRev(pkg.State.TagRev)
-
-				// makepkg names the debug package after the pkgbase, not a pkgname
-				if _, err := os.Stat(filepath.Join(conf.Basedir.Debug, pkg.March,
-					pkg.DBPackage.Pkgbase+"-debug-"+pkg.Version+"-"+conf.Arch+".pkg.tar.zst")); err == nil {
-					pkgUpd = pkgUpd.SetDebugSymbols(dbpackage.DebugSymbolsAvailable)
-				} else {
-					pkgUpd = pkgUpd.SetDebugSymbols(dbpackage.DebugSymbolsNotAvailable)
-				}
-				if pkg.DBPackage, err = pkgUpd.Save(ctx); err != nil {
-					log.Error(err)
-				}
-			}
-			close(req.done)
-
-			cmd = exec.CommandContext(ctx, "paccache", "-rc", filepath.Join(conf.Basedir.Repo, repo, "os", conf.Arch), "-k", "1") //nolint:gosec
-			res, err = cmd.CombinedOutput()
-			log.Debug(string(res))
-			if err != nil {
-				log.Warningf("error running paccache: %v", err)
-			}
-
-			err = updateLastUpdated()
-			if err != nil {
-				log.Warningf("error updating lastupdate: %v", err)
-			}
+			b.addStaged(ctx, repo, req)
 			unlockRepo(repoLockFile)
 			b.repoWG.Done()
 		case fix := <-b.repoFix[repo]:
@@ -508,7 +459,7 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 				res, err := cmd.CombinedOutput()
 				log.Debug(string(res))
 				if err != nil {
-					log.Warningf("[%s] error dropping stale db entries %v: %v", repo, fix.remove, err)
+					log.Warningf("[%s] error dropping stale db entries %v: %v: %s", repo, fix.remove, err, res)
 				}
 			}
 
@@ -517,8 +468,8 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 				cmd := exec.CommandContext(ctx, "repo-add", args...)
 				res, err := cmd.CombinedOutput()
 				log.Debug(string(res))
-				if err != nil && cmd.ProcessState.ExitCode() != 1 {
-					log.Warningf("[%s] error re-adding %d package(s) to db: %v", repo, len(fix.readd), err)
+				if err != nil {
+					log.Warningf("[%s] error re-adding %d package(s) to db: %v: %s", repo, len(fix.readd), err, res)
 				}
 			}
 
@@ -604,6 +555,165 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 			}
 		}
 	}
+}
+
+// addStaged runs repo-add on the files of req and settles each by whether the
+// database lists it afterwards, since repo-add skips some files with exit
+// status 0 and adds nothing when one file fails. A superseded file is dropped;
+// any other file not listed is taken back out of the repo and stays staged, so
+// the next publish retries it.
+func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoAddRequest) {
+	var toAdd []string
+	for _, pkg := range req.pkgs {
+		toAdd = append(toAdd, pkg.PkgFiles...)
+	}
+
+	args := append([]string{"-s", "-v", "-p", "-n", repoDBPath(fullRepo)}, toAdd...)
+	cmd := exec.CommandContext(ctx, "repo-add", args...)
+	res, err := cmd.CombinedOutput()
+	log.Debug(string(res))
+	if err != nil {
+		log.Errorf("[%s] repo-add of %d package(s) failed: %v: %s", fullRepo, len(toAdd), err, res)
+	}
+
+	listing, err := readRepoListing(ctx, fullRepo)
+	if err != nil {
+		log.Errorf("[%s] database unreadable after repo-add, leaving %d package(s) staged: %v", fullRepo, len(toAdd), err)
+		b.metrics.publishFailed.WithLabelValues(fullRepo).Add(float64(len(toAdd)))
+		close(req.done)
+		return
+	}
+
+	allListed, anyListed := true, false
+	for _, pkg := range req.pkgs {
+		for _, file := range pkg.PkgFiles {
+			switch settleAdded(listing, file) {
+			case addListed:
+				anyListed = true
+				discardStaged(pkg)
+			case addSuperseded:
+				allListed = false
+				log.Warningf("[%s] dropping %s, the database lists %s at the same or a newer version",
+					fullRepo, filepath.Base(file), Package(file).Name())
+				discardStaged(pkg)
+				discardPackage(file)
+			case addMissing:
+				allListed = false
+				log.Errorf("[%s] %s not added to the database, left staged for the next publish", fullRepo, filepath.Base(file))
+				b.metrics.publishFailed.WithLabelValues(fullRepo).Inc()
+				discardPackage(file)
+			}
+		}
+	}
+
+	rows := rowsListed(listing, req.pkgs)
+	for _, pkg := range req.pkgs {
+		if pkg.DBPackage == nil {
+			continue
+		}
+		if _, ok := rows[pkg.DBPackage.ID]; !ok {
+			continue
+		}
+
+		pkgUpd := pkg.DBPackage.Update().
+			SetStatus(dbpackage.StatusLatest).
+			ClearSkipReason().
+			SetRepoVersion(pkg.Version).
+			SetTagRev(pkg.State.TagRev)
+
+		// makepkg names the debug package after the pkgbase, not a pkgname
+		if _, err := os.Stat(filepath.Join(conf.Basedir.Debug, pkg.March,
+			pkg.DBPackage.Pkgbase+"-debug-"+pkg.Version+"-"+conf.Arch+".pkg.tar.zst")); err == nil {
+			pkgUpd = pkgUpd.SetDebugSymbols(dbpackage.DebugSymbolsAvailable)
+		} else {
+			pkgUpd = pkgUpd.SetDebugSymbols(dbpackage.DebugSymbolsNotAvailable)
+		}
+		if pkg.DBPackage, err = pkgUpd.Save(ctx); err != nil {
+			log.Error(err)
+		}
+	}
+	close(req.done)
+
+	// paccache keeps the newest file of each pkgname, and while a file of this
+	// batch is not listed that need not be the listed one
+	if allListed {
+		cmd = exec.CommandContext(ctx, "paccache", "-rc", filepath.Join(conf.Basedir.Repo, fullRepo, "os", conf.Arch), "-k", "1") //nolint:gosec
+		res, err = cmd.CombinedOutput()
+		log.Debug(string(res))
+		if err != nil {
+			log.Warningf("error running paccache: %v", err)
+		}
+	}
+	if anyListed {
+		if err := updateLastUpdated(); err != nil {
+			log.Warningf("error updating lastupdate: %v", err)
+		}
+	}
+}
+
+// discardStaged removes the staged file a published package was copied from.
+func discardStaged(pkg *ProtoPackage) {
+	if pkg.stagedFile != "" {
+		discardPackage(pkg.stagedFile)
+	}
+}
+
+type addOutcome int
+
+const (
+	// addListed: the database lists this file
+	addListed addOutcome = iota
+	// addSuperseded: not listed, and its pkgname is listed at the same or a
+	// newer version. repo-add skips such a file with exit status 0, -p below a newer
+	// version and -n at the same one, so it can never be added.
+	addSuperseded
+	// addMissing: not listed for any other reason
+	addMissing
+)
+
+// settleAdded settles one published file against the listing read after
+// repo-add.
+func settleAdded(listing []listedPkg, repoFile string) addOutcome {
+	name, version := Package(repoFile).Name(), Package(repoFile).Version()
+	outcome := addMissing
+	for _, p := range listing {
+		if p.Filename == filepath.Base(repoFile) {
+			return addListed
+		}
+		if p.Name == name && alpm.VerCmp(p.Version, version) >= 0 {
+			outcome = addSuperseded
+		}
+	}
+	return outcome
+}
+
+// rowsListed returns the rows, by DBPackage.ID, whose files of this batch are
+// all listed. A split package can leave one file out of the database, and its
+// row must then not claim the version.
+func rowsListed(listing []listedPkg, pkgs []*ProtoPackage) map[int]struct{} {
+	complete := make(map[int]bool)
+	for _, pkg := range pkgs {
+		if pkg.DBPackage == nil {
+			continue
+		}
+		id := pkg.DBPackage.ID
+		if _, seen := complete[id]; !seen {
+			complete[id] = true
+		}
+		for _, file := range pkg.PkgFiles {
+			if settleAdded(listing, file) != addListed {
+				complete[id] = false
+			}
+		}
+	}
+
+	rows := make(map[int]struct{})
+	for id, ok := range complete {
+		if ok {
+			rows[id] = struct{}{}
+		}
+	}
+	return rows
 }
 
 // splitFullRepo splits a <repo>-<march> name into the keys of its rows. Repo

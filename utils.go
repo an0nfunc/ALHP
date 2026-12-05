@@ -405,7 +405,7 @@ const (
 	keptReasonState      = "state"
 )
 
-// discardPackage removes an artifact and its detached signature from the waiting dir.
+// discardPackage removes an artifact and its detached signature.
 func discardPackage(file string) {
 	_ = os.Remove(file)
 	_ = os.Remove(file + ".sig")
@@ -426,6 +426,29 @@ func storeDebugPackage(pkg Package, march string) error {
 		log.Warningf("[MOVE] overwrite existing debug infos for %s: %s", forPackage, dest)
 	}
 	return Copy(string(pkg), dest)
+}
+
+// addable reports why repo-add would reject pkg on its own, nil when it would
+// not: no readable .PKGINFO, or one without pkgname or pkgver.
+func addable(pkg Package) error {
+	keys := []string{"pkgname", "pkgver"}
+	values, err := pkg.pkginfoValues(keys...)
+	if err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if len(values[key]) == 0 {
+			return fmt.Errorf("%s: no %s in %s", string(pkg), key, pkginfoName)
+		}
+	}
+	return nil
+}
+
+// ioFault reports whether err comes from the filesystem and not from what the
+// file holds, in which case it says nothing about the package.
+func ioFault(err error) bool {
+	var pathErr *fs.PathError
+	return errors.As(err, &pathErr)
 }
 
 // nothingApplied is the applied channel of a call that queued nothing.
@@ -491,6 +514,21 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			continue
 		}
 
+		// repo-add adds nothing when one file fails, and a staged file stays until
+		// the database lists it, so one it rejects would fail every publish of
+		// this repo.
+		if err := addable(pkg); err != nil {
+			if ioFault(err) {
+				log.Warningf("[MOVE] cannot read %s, leaving in %s: %v", filepath.Base(file), waitingDir, err)
+				kept[keptReasonUnresolved]++
+				continue
+			}
+			log.Warningf("[MOVE] deleting %s, repo-add would reject it and its row is rebuilt once it counts as stuck: %v",
+				filepath.Base(file), err)
+			discardPackage(file)
+			continue
+		}
+
 		dbPkg, err := pkg.DBPackageIsolated(ctx, march, repo, db)
 		if err != nil {
 			switch moveDisposition(err) {
@@ -540,9 +578,9 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			continue
 		}
 
-		// both files are copied before either is removed: a package published
-		// without its signature fails verification for everyone pulling it, and
-		// leaves a .sig behind that nothing globs
+		// a package published without its signature fails verification for
+		// everyone pulling it. The staged files stay until the repo worker finds
+		// the package listed.
 		dest := filepath.Join(conf.Basedir.Repo, fullRepo, "os", conf.Arch, filepath.Base(file))
 		if err := Copy(file, dest); err != nil {
 			return nil, err
@@ -558,14 +596,14 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			_ = os.Remove(dest + ".sig")
 			return nil, err
 		}
-		discardPackage(file)
 
 		toAdd = append(toAdd, &ProtoPackage{
-			DBPackage: dbPkg,
-			PkgFiles:  []string{dest},
-			Version:   pkg.Version(),
-			March:     march,
-			State:     state,
+			DBPackage:  dbPkg,
+			PkgFiles:   []string{dest},
+			Version:    pkg.Version(),
+			March:      march,
+			State:      state,
+			stagedFile: file,
 		})
 	}
 
