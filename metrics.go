@@ -88,6 +88,11 @@ func (b *BuildManager) setupMetrics(port uint32) {
 		Help: "Package files repo-add did not add to the database; they stay staged for the next publish",
 	}, []string{labelRepository})
 
+	b.metrics.prebuildHeld = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "prebuild_held",
+		Help: "Builds held back until Arch releases their version",
+	}, []string{"level", "march"})
+
 	b.cycle = newCycleTracker(promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "build_cycle_phase",
 		Help: "Build cycle phase, 1 for the current phase and 0 for the others",

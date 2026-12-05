@@ -4,6 +4,7 @@ import (
 	"context"
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
+	"errors"
 	"fmt"
 	"github.com/Jguer/go-alpm/v2"
 	"github.com/jackc/pgx/v4"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/ent/migrate"
 	"time"
 )
@@ -294,4 +296,41 @@ func (b *BuildManager) setupLevels(ctx context.Context) {
 		ready = append(ready, l)
 	}
 	levels = ready
+}
+
+// errPrebuildLimit cancels a pre-build that ran past prebuild.max_build_time.
+var errPrebuildLimit = errors.New("pre-build time limit")
+
+// buildCap is a build's wall-clock cap and the cause it is canceled with: the
+// build timeout for stable, for a pre-build the smaller of that and the
+// pre-build limit, so a kill at the limit can be told apart from a timeout.
+func buildCap(l *level, timeout, limit time.Duration) (time.Duration, error) {
+	if l.stable() || limit == 0 || (timeout > 0 && timeout <= limit) {
+		return timeout, ErrBuildTimeout
+	}
+	return limit, errPrebuildLimit
+}
+
+// prebuildCandidate is what decides whether a package is pre-built at a level.
+type prebuildCandidate struct {
+	// another level holds a build of this tag
+	heldElsewhere bool
+	// empty when stable has no row
+	stableStatus dbpackage.Status
+	// seconds of stable's last build, nil when unknown
+	stableDuration *int64
+	// zero means no limit
+	limit time.Duration
+}
+
+func (c prebuildCandidate) skip() (reason string, skip bool) {
+	switch {
+	case c.heldElsewhere:
+		return "held in another level", true
+	case c.stableStatus == dbpackage.StatusSkipped:
+		return "skipped in stable", true
+	case c.limit > 0 && c.stableDuration != nil && time.Duration(*c.stableDuration)*time.Second > c.limit:
+		return fmt.Sprintf("stable build took %ds", *c.stableDuration), true
+	}
+	return "", false
 }

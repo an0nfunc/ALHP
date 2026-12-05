@@ -22,12 +22,13 @@ const (
 	phaseGeneratingQueue cyclePhase = "generating_queue"
 	phaseBuilding        cyclePhase = "building"
 	phasePublishing      cyclePhase = "publishing"
+	phasePrebuilding     cyclePhase = "prebuilding"
 	phaseWaiting         cyclePhase = "waiting"
 )
 
 var cyclePhases = []cyclePhase{
 	phaseStarting, phaseHousekeeping, phaseUpdatingChroot, phaseGeneratingQueue,
-	phaseBuilding, phasePublishing, phaseWaiting,
+	phaseBuilding, phasePublishing, phasePrebuilding, phaseWaiting,
 }
 
 type cycleProgress struct {

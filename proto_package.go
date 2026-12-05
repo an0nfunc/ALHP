@@ -61,6 +61,9 @@ const (
 	// SkipReasonSteppedAside marks a package withdrawn because Arch released it
 	// together with packages we do not serve at the new version yet.
 	SkipReasonSteppedAside = "stepped aside for a release"
+	// SkipReasonPrebuildLimit marks a pre-build killed at prebuild.max_build_time,
+	// pinned to its tag so the version is left to the build at release.
+	SkipReasonPrebuildLimit = "exceeds pre-build time limit"
 )
 
 // killSkipReasons is every skip reason killReason can persist. Housekeeping's
@@ -97,6 +100,9 @@ type ProtoPackage struct {
 	stagedFile string
 	// level is where the build runs and where its results go; nil is stable.
 	level *level
+	// stableRow is the stable row of a pre-build's package, read when it was
+	// queued; nil for a stable build or a package stable has no row for.
+	stableRow *ent.DBPackage
 }
 
 var (
@@ -304,7 +310,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		return time.Since(start), ErrorNotEligible
 	}
 
-	log.Infof("[P] build starting: %s->%s->%s", p.FullRepo, p.Pkgbase, p.Version)
+	log.Infof("[P] build starting: %s->%s->%s", p.metricRepo(), p.Pkgbase, p.Version)
 
 	// kept across the build: SetStatus(Building) clears it, and the soname check
 	// below needs to know whether this package was already rejected once
@@ -372,9 +378,14 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	// disturbing the process-wide ctx, and the cause tells the two deadlines apart.
 	buildCtx, cancelBuild := context.WithCancelCause(ctx)
 	defer cancelBuild(nil)
-	if timeout := buildTimeout(); timeout > 0 {
+	// read for pre-builds only: a stable build must not depend on the prebuild config
+	var limit time.Duration
+	if !p.level.stable() {
+		limit = prebuildMaxBuildTime()
+	}
+	if timeout, cause := buildCap(p.level, buildTimeout(), limit); timeout > 0 {
 		var stopTimeout context.CancelFunc
-		buildCtx, stopTimeout = context.WithTimeoutCause(buildCtx, timeout, ErrBuildTimeout)
+		buildCtx, stopTimeout = context.WithTimeoutCause(buildCtx, timeout, cause)
 		defer stopTimeout()
 	}
 
@@ -444,6 +455,13 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		// mid-stream and could incidentally match one of them, which would requeue the
 		// package and hang it again on the next pass
 		cause := context.Cause(buildCtx)
+		if errors.Is(cause, errPrebuildLimit) {
+			log.Infof("[PB] %s->%s->%s ran past %s, leaving it to the build at release",
+				p.metricRepo(), p.Pkgbase, p.Version, prebuildMaxBuildTime())
+			p.DBPackage.Update().SetStatus(dbpackage.StatusSkipped).SetSkipReason(SkipReasonPrebuildLimit).
+				SetTagRev(p.State.TagRev).ExecX(ctx)
+			return time.Since(start), fmt.Errorf("build killed: %w", cause)
+		}
 		if metric, skipReason, killed := killReason(cause); killed {
 			buildManager.metrics.buildsKilled.WithLabelValues(p.metricRepo(), metric).Inc()
 			if fErr := p.recordFailedBuild(ctx, start, out.String(), skipReason); fErr != nil {
@@ -842,23 +860,45 @@ func (p *ProtoPackage) repoVersion() (string, error) {
 //
 // p.Version still carries upstream's pkgrel here, increasePkgRel has not run.
 func (p *ProtoPackage) nextBuildNo() (buildNo int, maxVersionBase string, err error) {
-	maxVersionBase = p.DBPackage.MaxVersionBase
-	buildNo = p.DBPackage.BuildNo + 1
-	if versionBase := upstreamVersion(p.Version); maxVersionBase == "" ||
-		alpm.VerCmp(versionBase, maxVersionBase) > 0 {
-		maxVersionBase = versionBase
-		buildNo = 1
-	}
-
 	_, upstreamBuildNo, err := splitPkgRel(p.Srcinfo.Pkgrel)
 	if err != nil {
 		return 0, "", err
+	}
+
+	var stable buildCounter
+	if p.stableRow != nil {
+		stable = buildCounter{base: p.stableRow.MaxVersionBase, no: p.stableRow.BuildNo}
+	}
+	buildNo, maxVersionBase = levelBuildNo(upstreamVersion(p.Version), upstreamBuildNo,
+		buildCounter{base: p.DBPackage.MaxVersionBase, no: p.DBPackage.BuildNo}, stable)
+	return buildNo, maxVersionBase, nil
+}
+
+// buildCounter is a row's build-number bookkeeping: max_version_base and build_no.
+type buildCounter struct {
+	base string
+	no   int
+}
+
+// levelBuildNo is nextBuildNo's arithmetic on the row's own counter, raised
+// above stable's counter on the same base. A held build is published under the
+// stable row's name, so its file must not carry a number stable has used; for a
+// stable build stable is the zero value and changes nothing.
+func levelBuildNo(versionBase string, upstreamBuildNo int, own, stable buildCounter) (buildNo int, maxVersionBase string) {
+	maxVersionBase = own.base
+	buildNo = own.no + 1
+	if maxVersionBase == "" || alpm.VerCmp(versionBase, maxVersionBase) > 0 {
+		maxVersionBase = versionBase
+		buildNo = 1
+	}
+	if stable.base != "" && stable.base == maxVersionBase && buildNo <= stable.no {
+		buildNo = stable.no + 1
 	}
 	if buildNo <= upstreamBuildNo {
 		buildNo = upstreamBuildNo + 1
 	}
 
-	return buildNo, maxVersionBase, nil
+	return buildNo, maxVersionBase
 }
 
 // increasePkgRel rewrites the PKGBUILD's pkgrel, and p.Version with it, so the
@@ -1323,11 +1363,16 @@ func (p *ProtoPackage) toDBPackage(ctx context.Context, create bool) error {
 		dbpackage.RepositoryEQ(p.Repo),
 	).Only(ctx)
 	if err != nil && ent.IsNotFound(err) && create {
-		dbPkg, err = client.DBPackage.Create().
+		newRow := client.DBPackage.Create().
 			SetPkgbase(p.Pkgbase).
 			SetMarch(p.March).
-			SetRepository(p.Repo).
-			Save(ctx)
+			SetRepository(p.Repo)
+		// a new level row inherits the peak memory stable recorded, so the
+		// scheduler can budget it
+		if p.stableRow != nil {
+			newRow.SetNillableMaxRss(p.stableRow.MaxRss)
+		}
+		dbPkg, err = newRow.Save(ctx)
 		if err != nil {
 			return err
 		}

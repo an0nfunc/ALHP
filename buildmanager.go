@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/ent/predicate"
 	"strconv"
@@ -189,6 +190,7 @@ type BuildManager struct {
 		releaseWithdrawals    *prometheus.CounterVec
 		releaseStuck          *prometheus.CounterVec
 		publishFailed         *prometheus.CounterVec
+		prebuildHeld          *prometheus.GaugeVec
 	}
 }
 
@@ -250,7 +252,28 @@ func buildingBlocks(building []*ProtoPackage, pkg *ProtoPackage) bool {
 	return false
 }
 
-func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, upstr *upstream) error {
+// admit reports whether a queue with this deadline may still start builds. A
+// zero deadline never ends admission.
+func admit(now, deadline time.Time) bool {
+	return deadline.IsZero() || now.Before(deadline)
+}
+
+// cycleWait is what is left of interval counted from published, so a pre-build
+// slice longer than the interval is followed by the next cycle at once.
+func cycleWait(published, now time.Time, interval time.Duration) time.Duration {
+	return max(0, interval-now.Sub(published))
+}
+
+// sliceDeadlines splits a pre-build slice that starts at start. Generating the
+// queue costs a paced .SRCINFO fetch per waiting tag, so it may take the first
+// half only: a rebuild with more tags than a slice can fetch still gets built.
+func sliceDeadlines(start time.Time, slice time.Duration) (generate, build time.Time) {
+	return start.Add(slice / 2), start.Add(slice)
+}
+
+// buildQueue builds queue. Past a non-zero deadline it starts nothing more and
+// returns once the builds it started have finished.
+func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, upstr *upstream, deadline time.Time) error {
 	var (
 		doneQ         []*ProtoPackage
 		doneQLock     = new(sync.RWMutex)
@@ -262,6 +285,21 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 	b.isolationFailures.Store(0)
 
 	for len(doneQ) != len(queue) {
+		if !admit(time.Now(), deadline) {
+			b.buildingLock.RLock()
+			inFlight := len(b.building)
+			b.buildingLock.RUnlock()
+			if inFlight == 0 {
+				return nil
+			}
+			// polled: a build finishing between the check above and a bare park on
+			// queueSignal drops its signal, and none would follow
+			select {
+			case <-b.queueSignal:
+			case <-time.After(time.Second):
+			}
+			continue
+		}
 		if n := b.isolationFailures.Load(); n >= maxIsolationFailures {
 			b.buildingLock.RLock()
 			inFlight := len(b.building)
@@ -366,6 +404,9 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 					b.buildingLock.RUnlock()
 				}
 
+				if !admit(time.Now(), deadline) {
+					break
+				}
 				b.buildingLock.Lock()
 				// buildWG.Add under the same lock waitForBuilds takes to set stopped,
 				// so an Add can never land concurrently with its Wait. Without that
@@ -393,7 +434,7 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 					b.metrics.queueSize.WithLabelValues(pkg.metricRepo(), "building").Dec()
 					switch {
 					case err == nil:
-						log.Infof("[Q] build successful: %s->%s (%s)", pkg.FullRepo, pkg.Pkgbase, dur)
+						log.Infof("[Q] build successful: %s->%s (%s)", pkg.metricRepo(), pkg.Pkgbase, dur)
 						b.metrics.queueSize.WithLabelValues(pkg.metricRepo(), "built").Inc()
 					case ctx.Err() != nil:
 						// A SIGTERM says nothing about the package, so it must not delete
@@ -403,9 +444,9 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 						// and to run to completion. Checked on ctx rather than the error,
 						// which arrives wrapped from setupBuildDir.
 						log.Infof("[Q] build of %s->%s interrupted by shutdown, leaving the published version in place",
-							pkg.FullRepo, pkg.Pkgbase)
+							pkg.metricRepo(), pkg.Pkgbase)
 					case !errors.Is(err, ErrorNotEligible):
-						log.Warningf("[Q] error building package %s->%s in %s: %s", pkg.FullRepo, pkg.Pkgbase, dur, err)
+						log.Warningf("[Q] error building package %s->%s in %s: %s", pkg.metricRepo(), pkg.Pkgbase, dur, err)
 						// a failed pre-build says nothing about the published package
 						if pkg.level.stable() {
 							b.repoPurge[pkg.FullRepo] <- []*ProtoPackage{pkg}
@@ -435,7 +476,15 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 		} else {
 			log.Debugf("[Q] memory/build limit reached, waiting for package to finish...")
 			b.buildingLock.RUnlock()
-			<-b.queueSignal
+			if deadline.IsZero() {
+				<-b.queueSignal
+			} else {
+				// polled in a slice: a signal lost here would hold up the next cycle
+				select {
+				case <-b.queueSignal:
+				case <-time.After(time.Second):
+				}
+			}
 			queueNoMatch = false
 		}
 
@@ -1173,6 +1222,14 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 		b.metrics.queueSize.Reset()
 		log.Debugf("build-cycle finished")
 		interval := time.Duration(*checkInterval) * time.Minute
+		if len(levels) > 0 {
+			published := time.Now()
+			b.runSlice(ctx)
+			b.metrics.queueSize.Reset()
+			b.cycle.waitUntil(published.Add(interval))
+			time.Sleep(cycleWait(published, time.Now(), interval))
+			continue
+		}
 		b.cycle.waitUntil(time.Now().Add(interval))
 		time.Sleep(interval)
 	}
@@ -1250,12 +1307,7 @@ func dropSuperseded(ctx context.Context, fullRepo string, sets []releaseSet, enf
 // from gitlab outlives the cycle it was fetched for.
 func (b *BuildManager) runQueue(ctx context.Context) error {
 	b.cycle.enter(phaseGeneratingQueue)
-	up, err := newUpstream(filepath.Join(conf.Basedir.Work, sourceCacheDir))
-	if err != nil {
-		// fatal like the work dir in syncWorker: main discards syncWorker's error, so
-		// returning it would stop building without a trace
-		log.Fatalf("error setting up source cache: %v", err)
-	}
+	up := cycleUpstream()
 	defer up.close()
 
 	queue, err := b.genQueue(ctx, up)
@@ -1267,7 +1319,57 @@ func (b *BuildManager) runQueue(ctx context.Context) error {
 	log.Debugf("build-queue with %d items", len(queue))
 
 	b.cycle.enter(phaseBuilding)
-	return b.buildQueue(ctx, queue, up)
+	return b.buildQueue(ctx, queue, up, time.Time{})
+}
+
+func cycleUpstream() *upstream {
+	up, err := newUpstream(filepath.Join(conf.Basedir.Work, sourceCacheDir))
+	if err != nil {
+		// fatal like the work dir in syncWorker: main discards syncWorker's error, so
+		// returning it would stop building without a trace
+		log.Fatalf("error setting up source cache: %v", err)
+	}
+	return up
+}
+
+// runSlice is the pre-build slice: it pre-builds for prebuild.slice after the
+// publish, against its own upstream. The slice counts from its start, so
+// generating the queue is part of it; builds running at its end finish.
+func (b *BuildManager) runSlice(ctx context.Context) {
+	b.cycle.enter(phasePrebuilding)
+	generateUntil, deadline := sliceDeadlines(time.Now(), prebuildSlice())
+	up := cycleUpstream()
+	defer up.close()
+
+	queue, err := b.genLevelQueue(ctx, up, generateUntil)
+	if err != nil {
+		log.Errorf("[PB] error building pre-build queue: %v", err)
+		return
+	}
+	log.Debugf("[PB] pre-build queue with %d items", len(queue))
+	_ = b.buildQueue(ctx, queue, up, deadline)
+	b.countHeld(ctx)
+}
+
+// countHeld sets prebuild_held from each level's built rows.
+func (b *BuildManager) countHeld(ctx context.Context) {
+	for _, l := range levels {
+		rows, err := l.entClient.DBPackage.Query().Where(dbpackage.StatusEQ(dbpackage.StatusBuilt)).All(ctx)
+		if err != nil {
+			log.Warningf("[PB] unable to count held builds of %s: %v", l, err)
+			continue
+		}
+		counts := make(map[string]int, len(conf.March))
+		for _, march := range conf.March {
+			counts[march] = 0
+		}
+		for _, row := range rows {
+			counts[row.March]++
+		}
+		for march, n := range counts {
+			b.metrics.prebuildHeld.WithLabelValues(l.name, march).Set(float64(n))
+		}
+	}
 }
 
 // stateFilesIn lists the state files under dir, without directories and the
@@ -1331,130 +1433,9 @@ func (b *BuildManager) genQueue(ctx context.Context, up *upstream) ([]*ProtoPack
 		}
 
 		for _, march := range conf.March {
-			pkg := &ProtoPackage{
-				Pkgbase:  state.Pkgbase,
-				Repo:     dbpackage.Repository(repo),
-				March:    march,
-				FullRepo: repo + "-" + march,
-				State:    state,
-				Version:  state.PkgVer,
-				Arch:     arch,
+			if pkg := b.queueEntry(ctx, up, nil, repo, arch, state, march, unresolved); pkg != nil {
+				pkgbuilds = append(pkgbuilds, pkg)
 			}
-
-			// seed the key so a repo that has no stale state files still reports a
-			// zero below. A gauge child persists once set, so leaving it absent
-			// would pin the last non-zero reading forever once upstream prunes them
-			if _, seen := unresolved[pkg.FullRepo]; !seen {
-				unresolved[pkg.FullRepo] = 0
-			}
-
-			err = pkg.toDBPackage(ctx, false)
-			if err != nil {
-				log.Warningf("[QG] error getting/creating dbpackage %s: %v", state.Pkgbase, err)
-				continue
-			}
-
-			if !pkg.isAvailable(ctx, alpmHandle) {
-				// mirrors the condition isAvailable takes its pacsift branch on
-				// (Srcinfo is nil until further down), so this counts stale state
-				// files only. Rows with a known package list also fail here whenever
-				// the mirror lags, and folding those in would ruin the trend
-				if pkg.DBPackage == nil || len(pkg.DBPackage.Packages) == 0 {
-					unresolved[pkg.FullRepo]++
-				}
-				log.Debugf("[QG] %s->%s not available on mirror, skipping build", pkg.FullRepo, pkg.Pkgbase)
-				continue
-			}
-
-			aBuild, err := pkg.IsBuilt()
-			if err != nil {
-				log.Warningf("[QG] %s->%s error determining built packages: %v", pkg.FullRepo, pkg.Pkgbase, err)
-			}
-			if aBuild {
-				log.Infof("[QG] %s->%s already built, skipping build", pkg.FullRepo, pkg.Pkgbase)
-				continue
-			}
-
-			if pkg.DBPackage == nil {
-				err = pkg.toDBPackage(ctx, true)
-				if err != nil {
-					log.Warningf("[QG] error getting/creating dbpackage %s: %v", state.Pkgbase, err)
-					continue
-				}
-			}
-
-			// Cross-check against the live pacman DB: state.git lags
-			// reality for pkgrel-only rebuilds and arch-any moves leave
-			// stale x86_64 state files behind. SyncPkg was resolved by
-			// isAvailable above; reuse it.
-			if pkg.SyncPkg != nil {
-				// Stale extra-any state file (upstream moved from any-arch to
-				// a concrete arch and state.git left the old any file behind).
-				// Skip this iteration without writing to the DB so the sibling
-				// concrete-arch state file is authoritative.
-				if pkg.SyncPkg.Architecture() != archAny && pkg.Arch == archAny {
-					log.Debugf("[QG] %s->%s ignoring stale extra-any state file (upstream arch: %s)",
-						pkg.FullRepo, pkg.Pkgbase, pkg.SyncPkg.Architecture())
-					continue
-				}
-				if pkg.SyncPkg.Architecture() == archAny && pkg.Arch == "x86_64" {
-					// Already marked from a prior cycle: nothing to redo.
-					// Accept SkipReasonAnyArch too — when both extra-any and
-					// extra-x86_64 state files exist, isEligible's any-path
-					// overwrites our SkipReason on alternate iterations, and
-					// without this we'd re-push the no-op purge every cycle.
-					if pkg.DBPackage.Status == dbpackage.StatusSkipped &&
-						(pkg.DBPackage.SkipReason == SkipReasonAnyArchMoved ||
-							pkg.DBPackage.SkipReason == SkipReasonAnyArch) {
-						continue
-					}
-					log.Infof("[QG] %s->%s upstream moved to any-arch, dropping", pkg.FullRepo, pkg.Pkgbase)
-					pkg.DBPackage, err = pkg.DBPackage.Update().
-						SetStatus(dbpackage.StatusSkipped).
-						SetSkipReason(SkipReasonAnyArchMoved).
-						SetTagRev(state.TagRev).
-						SetVersion(state.PkgVer).
-						Save(ctx)
-					if err != nil {
-						log.Warningf("[QG] error updating dbpackage %s: %v", state.Pkgbase, err)
-						continue
-					}
-					buildManager.repoPurge[pkg.FullRepo] <- []*ProtoPackage{pkg}
-					continue
-				}
-				if driftToMain(pkg.SyncPkg.Version(), state.PkgVer, pkg.DBPackage.RepoVersion) {
-					log.Infof("[QG] %s->%s upstream version drift detected (state: %s < upstream: %s, repo: %q), building from %s",
-						pkg.FullRepo, pkg.Pkgbase, state.PkgVer, pkg.SyncPkg.Version(), pkg.DBPackage.RepoVersion, upstreamDefaultGitBranch)
-					pkg.UseLatest = true
-				}
-			}
-
-			if !pkg.UseLatest && pkg.DBPackage.TagRev != nil && *pkg.DBPackage.TagRev == state.TagRev {
-				continue
-			}
-
-			srcRef := state.TagRev
-			if pkg.UseLatest {
-				srcRef = upstreamDefaultGitBranch
-			}
-			srcInfo, err := up.fetchSrcinfo(ctx, pkg.DBPackage.Pkgbase, srcRef)
-			if err == nil {
-				pkg.Srcinfo = srcInfo
-				if pkg.UseLatest {
-					pkg.Version = constructVersion(srcInfo.Pkgver, srcInfo.Pkgrel, srcInfo.Epoch)
-				}
-			}
-
-			if !pkg.isEligible(ctx) {
-				continue
-			}
-
-			pkg.DBPackage, err = pkg.DBPackage.Update().SetStatus(dbpackage.StatusQueued).Save(ctx)
-			if err != nil {
-				log.Warningf("[QG] error updating dbpackage %s: %v", state.Pkgbase, err)
-			}
-			pkgbuilds = append(pkgbuilds, pkg)
-			b.metrics.queueSize.WithLabelValues(pkg.metricRepo(), "queued").Inc()
 		}
 	}
 
@@ -1466,4 +1447,221 @@ func (b *BuildManager) genQueue(ctx context.Context, up *upstream) ([]*ProtoPack
 	}
 
 	return pkgbuilds, nil
+}
+
+// queueEntry runs the queue checks for one state file and march at level l, nil
+// for stable, and returns the package to queue or nil. The any-arch purge and
+// the drift build are stable's alone.
+func (b *BuildManager) queueEntry(ctx context.Context, up *upstream, l *level, repo, arch string, state *StateInfo,
+	march string, unresolved map[string]int,
+) *ProtoPackage {
+	pkg := &ProtoPackage{
+		Pkgbase:  state.Pkgbase,
+		Repo:     dbpackage.Repository(repo),
+		March:    march,
+		FullRepo: repo + "-" + march,
+		State:    state,
+		Version:  state.PkgVer,
+		Arch:     arch,
+		level:    l,
+	}
+
+	// seed the key so a repo that has no stale state files still reports a
+	// zero below. A gauge child persists once set, so leaving it absent
+	// would pin the last non-zero reading forever once upstream prunes them
+	if _, seen := unresolved[pkg.FullRepo]; !seen {
+		unresolved[pkg.FullRepo] = 0
+	}
+
+	if !l.stable() {
+		if reason, skip := b.prebuildFilter(ctx, pkg); skip {
+			log.Debugf("[PB] %s->%s not pre-built: %s", pkg.metricRepo(), pkg.Pkgbase, reason)
+			return nil
+		}
+	}
+
+	err := pkg.toDBPackage(ctx, false)
+	if err != nil {
+		log.Warningf("[QG] error getting/creating dbpackage %s: %v", state.Pkgbase, err)
+		return nil
+	}
+
+	if !pkg.isAvailable(ctx, l.handle()) {
+		// mirrors the condition isAvailable takes its pacsift branch on
+		// (Srcinfo is nil until further down), so this counts stale state
+		// files only. Rows with a known package list also fail here whenever
+		// the mirror lags, and folding those in would ruin the trend
+		if pkg.DBPackage == nil || len(pkg.DBPackage.Packages) == 0 {
+			unresolved[pkg.FullRepo]++
+		}
+		log.Debugf("[QG] %s->%s not available on mirror, skipping build", pkg.FullRepo, pkg.Pkgbase)
+		return nil
+	}
+
+	aBuild, err := pkg.IsBuilt()
+	if err != nil {
+		log.Warningf("[QG] %s->%s error determining built packages: %v", pkg.FullRepo, pkg.Pkgbase, err)
+	}
+	if aBuild {
+		log.Infof("[QG] %s->%s already built, skipping build", pkg.FullRepo, pkg.Pkgbase)
+		return nil
+	}
+
+	if pkg.DBPackage == nil {
+		err = pkg.toDBPackage(ctx, true)
+		if err != nil {
+			log.Warningf("[QG] error getting/creating dbpackage %s: %v", state.Pkgbase, err)
+			return nil
+		}
+	}
+
+	// an x86_64 state file can outlive a move to any-arch; a pre-build of it
+	// could never be published
+	if !l.stable() && pkg.SyncPkg != nil && pkg.SyncPkg.Architecture() == archAny {
+		return nil
+	}
+
+	// Cross-check against the live pacman DB: state.git lags
+	// reality for pkgrel-only rebuilds and arch-any moves leave
+	// stale x86_64 state files behind. SyncPkg was resolved by
+	// isAvailable above; reuse it.
+	if l.stable() && pkg.SyncPkg != nil {
+		// Stale extra-any state file (upstream moved from any-arch to
+		// a concrete arch and state.git left the old any file behind).
+		// Skip this iteration without writing to the DB so the sibling
+		// concrete-arch state file is authoritative.
+		if pkg.SyncPkg.Architecture() != archAny && pkg.Arch == archAny {
+			log.Debugf("[QG] %s->%s ignoring stale extra-any state file (upstream arch: %s)",
+				pkg.FullRepo, pkg.Pkgbase, pkg.SyncPkg.Architecture())
+			return nil
+		}
+		if pkg.SyncPkg.Architecture() == archAny && pkg.Arch == "x86_64" {
+			// Already marked from a prior cycle: nothing to redo.
+			// Accept SkipReasonAnyArch too: when both extra-any and
+			// extra-x86_64 state files exist, isEligible's any-path
+			// overwrites our SkipReason on alternate iterations, and
+			// without this we'd re-push the no-op purge every cycle.
+			if pkg.DBPackage.Status == dbpackage.StatusSkipped &&
+				(pkg.DBPackage.SkipReason == SkipReasonAnyArchMoved ||
+					pkg.DBPackage.SkipReason == SkipReasonAnyArch) {
+				return nil
+			}
+			log.Infof("[QG] %s->%s upstream moved to any-arch, dropping", pkg.FullRepo, pkg.Pkgbase)
+			pkg.DBPackage, err = pkg.DBPackage.Update().
+				SetStatus(dbpackage.StatusSkipped).
+				SetSkipReason(SkipReasonAnyArchMoved).
+				SetTagRev(state.TagRev).
+				SetVersion(state.PkgVer).
+				Save(ctx)
+			if err != nil {
+				log.Warningf("[QG] error updating dbpackage %s: %v", state.Pkgbase, err)
+				return nil
+			}
+			buildManager.repoPurge[pkg.FullRepo] <- []*ProtoPackage{pkg}
+			return nil
+		}
+		if driftToMain(pkg.SyncPkg.Version(), state.PkgVer, pkg.DBPackage.RepoVersion) {
+			log.Infof("[QG] %s->%s upstream version drift detected (state: %s < upstream: %s, repo: %q), building from %s",
+				pkg.FullRepo, pkg.Pkgbase, state.PkgVer, pkg.SyncPkg.Version(), pkg.DBPackage.RepoVersion, upstreamDefaultGitBranch)
+			pkg.UseLatest = true
+		}
+	}
+
+	if !pkg.UseLatest && pkg.DBPackage.TagRev != nil && *pkg.DBPackage.TagRev == state.TagRev {
+		return nil
+	}
+
+	srcRef := state.TagRev
+	if pkg.UseLatest {
+		srcRef = upstreamDefaultGitBranch
+	}
+	srcInfo, err := up.fetchSrcinfo(ctx, pkg.DBPackage.Pkgbase, srcRef)
+	if err == nil {
+		pkg.Srcinfo = srcInfo
+		if pkg.UseLatest {
+			pkg.Version = constructVersion(srcInfo.Pkgver, srcInfo.Pkgrel, srcInfo.Epoch)
+		}
+	}
+
+	if !pkg.isEligible(ctx) {
+		return nil
+	}
+
+	pkg.DBPackage, err = pkg.DBPackage.Update().SetStatus(dbpackage.StatusQueued).Save(ctx)
+	if err != nil {
+		log.Warningf("[QG] error updating dbpackage %s: %v", state.Pkgbase, err)
+	}
+	b.metrics.queueSize.WithLabelValues(pkg.metricRepo(), "queued").Inc()
+	return pkg
+}
+
+// prebuildFilter leaves out what is not worth pre-building, and keeps the
+// stable row, which the pre-build's build number and memory budget start from.
+func (b *BuildManager) prebuildFilter(ctx context.Context, pkg *ProtoPackage) (reason string, skip bool) {
+	keys := []predicate.DBPackage{dbpackage.Pkgbase(pkg.Pkgbase), dbpackage.March(pkg.March), dbpackage.RepositoryEQ(pkg.Repo)}
+	stableRow, err := db.DBPackage.Query().Where(keys...).Only(ctx)
+	if err != nil && !ent.IsNotFound(err) {
+		return fmt.Sprintf("error reading stable row: %v", err), true
+	}
+
+	c := prebuildCandidate{limit: prebuildMaxBuildTime()}
+	if stableRow != nil {
+		pkg.stableRow = stableRow
+		c.stableStatus, c.stableDuration = stableRow.Status, stableRow.BuildDuration
+	}
+	for _, other := range levels {
+		if other == pkg.level {
+			continue
+		}
+		held, err := other.entClient.DBPackage.Query().Where(append(slices.Clone(keys),
+			dbpackage.StatusEQ(dbpackage.StatusBuilt), dbpackage.TagRevEQ(pkg.State.TagRev))...).Exist(ctx)
+		if err != nil {
+			return fmt.Sprintf("error reading %s rows: %v", other, err), true
+		}
+		c.heldElsewhere = c.heldElsewhere || held
+	}
+	return c.skip()
+}
+
+// genLevelQueue is one pre-build queue over all levels, testing first. It reads
+// the state files of each level's own repos and nothing else, and stops at
+// until: what it did not reach waits for the next slice.
+func (b *BuildManager) genLevelQueue(ctx context.Context, up *upstream, until time.Time) ([]*ProtoPackage, error) {
+	var queue []*ProtoPackage
+	// stale state files are reported for stable only
+	unresolved := make(map[string]int)
+	for _, l := range levels {
+		if !l.available() {
+			log.Infof("[PB] %s has no sync databases this cycle, not pre-building it", l)
+			continue
+		}
+		for _, repo := range conf.Repos {
+			stateFiles, err := stateFilesIn(filepath.Join(conf.Basedir.Work, stateDir, l.stateDir(repo)))
+			if err != nil {
+				return nil, fmt.Errorf("error scanning for %s state-files: %w", l, err)
+			}
+			for _, stateFile := range stateFiles {
+				if !admit(time.Now(), until) {
+					log.Infof("[PB] pre-build queue cut off at %d items, the rest waits for the next slice", len(queue))
+					return queue, nil
+				}
+				rawState, err := os.ReadFile(stateFile)
+				if err != nil {
+					log.Warningf("[PB] cannot read statefile %s: %v", stateFile, err)
+					continue
+				}
+				state, err := parseState(string(rawState))
+				if err != nil {
+					log.Warningf("[PB] cannot parse statefile %s: %v", stateFile, err)
+					continue
+				}
+				for _, march := range conf.March {
+					if pkg := b.queueEntry(ctx, up, l, repo, conf.Arch, state, march, unresolved); pkg != nil {
+						queue = append(queue, pkg)
+					}
+				}
+			}
+		}
+	}
+	return queue, nil
 }

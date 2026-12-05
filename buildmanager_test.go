@@ -691,3 +691,95 @@ func TestStaleDBLock(t *testing.T) {
 		})
 	}
 }
+
+func TestPrebuildSkip(t *testing.T) {
+	t.Parallel()
+
+	const limit = time.Hour
+	over, equal, under := int64(3601), int64(3600), int64(60)
+	tests := []struct {
+		name string
+		c    prebuildCandidate
+		want bool
+	}{
+		{"nothing against it", prebuildCandidate{stableStatus: dbpackage.StatusLatest, stableDuration: &under, limit: limit}, false},
+		{"held elsewhere", prebuildCandidate{heldElsewhere: true, limit: limit}, true},
+		{"stable skipped", prebuildCandidate{stableStatus: dbpackage.StatusSkipped, limit: limit}, true},
+		{"over the limit", prebuildCandidate{stableStatus: dbpackage.StatusLatest, stableDuration: &over, limit: limit}, true},
+		{"at the limit", prebuildCandidate{stableStatus: dbpackage.StatusLatest, stableDuration: &equal, limit: limit}, false},
+		{"unknown duration", prebuildCandidate{stableStatus: dbpackage.StatusLatest, limit: limit}, false},
+		{"no limit", prebuildCandidate{stableStatus: dbpackage.StatusLatest, stableDuration: &over}, false},
+		{"missing stable row", prebuildCandidate{limit: limit}, false},
+	}
+	for _, tt := range tests {
+		reason, skip := tt.c.skip()
+		if skip != tt.want {
+			t.Errorf("%s: skip = %t (%q)", tt.name, skip, reason)
+		}
+		if skip && reason == "" {
+			t.Errorf("%s: skipped without a reason", tt.name)
+		}
+	}
+}
+
+func TestAdmit(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name     string
+		deadline time.Time
+		want     bool
+	}{
+		{"zero deadline", time.Time{}, true},
+		{"before", now.Add(time.Second), true},
+		{"at", now, false},
+		{"after", now.Add(-time.Second), false},
+	}
+	for _, tt := range tests {
+		if got := admit(now, tt.deadline); got != tt.want {
+			t.Errorf("%s: got %t", tt.name, got)
+		}
+	}
+}
+
+func TestCycleWait(t *testing.T) {
+	t.Parallel()
+
+	const interval = 10 * time.Minute
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name      string
+		published time.Time
+		want      time.Duration
+	}{
+		{"published just now", now, interval},
+		{"half an interval ago", now.Add(-interval / 2), interval / 2},
+		{"longer than an interval ago", now.Add(-3 * interval), 0},
+	}
+	for _, tt := range tests {
+		if got := cycleWait(tt.published, now, interval); got != tt.want {
+			t.Errorf("%s: got %s, want %s", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestSliceDeadlines(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name            string
+		slice           time.Duration
+		generate, build time.Time
+	}{
+		{"half an hour", 30 * time.Minute, start.Add(15 * time.Minute), start.Add(30 * time.Minute)},
+		{"no slice", 0, start, start},
+	}
+	for _, tt := range tests {
+		generate, build := sliceDeadlines(start, tt.slice)
+		if !generate.Equal(tt.generate) || !build.Equal(tt.build) {
+			t.Errorf("%s: got %s and %s", tt.name, generate, build)
+		}
+	}
+}

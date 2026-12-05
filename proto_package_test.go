@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // mozillaPrimary is the shape validpgpkeys takes: a primary fingerprint, with
@@ -304,85 +305,89 @@ const (
 	verOldRel1Sub2 = "1.0-1.2"
 )
 
+type nextBuildNoCase struct {
+	name           string
+	version        string
+	upstreamPkgRel string
+	maxVersionBase string
+	buildNo        int
+	wantBuildNo    int
+	wantMaxVersion string
+}
+
+// nextBuildNoCases is shared with TestLevelBuildNo, where a stable counter of
+// zero must give the same numbers.
+var nextBuildNoCases = []nextBuildNoCase{
+	{
+		name:           "first build of a package",
+		version:        verOldRel1,
+		upstreamPkgRel: "1",
+		wantBuildNo:    1,
+		wantMaxVersion: verOldRel1,
+	},
+	{
+		name:           "new upstream version restarts",
+		version:        verNewRel1,
+		upstreamPkgRel: "1",
+		maxVersionBase: verOldRel1,
+		buildNo:        3,
+		wantBuildNo:    1,
+		wantMaxVersion: verNewRel1,
+	},
+	{
+		name:           "rebuild of the published version",
+		version:        verOldRel1,
+		upstreamPkgRel: "1",
+		maxVersionBase: verOldRel1,
+		buildNo:        1,
+		wantBuildNo:    2,
+		wantMaxVersion: verOldRel1,
+	},
+	{
+		// the kpipewire case: a drift build from main published 1.0-2.1,
+		// housekeeping purged it because upstream never released -2, the
+		// rebuild went to -1, and upstream then released -2 for real
+		name:           "upstream walking a version back",
+		version:        verOldRel1,
+		upstreamPkgRel: "1",
+		maxVersionBase: verOldRel2,
+		buildNo:        1,
+		wantBuildNo:    2,
+		wantMaxVersion: verOldRel2,
+	},
+	{
+		name:           "returning to a version already published",
+		version:        verOldRel2,
+		upstreamPkgRel: "2",
+		maxVersionBase: verOldRel2,
+		buildNo:        2,
+		wantBuildNo:    3,
+		wantMaxVersion: verOldRel2,
+	},
+	{
+		// the mark records the base, not the version: upstream 1 and
+		// upstream 1.4 both publish into 1.N and share a namespace
+		name:           "clears a build number upstream owns",
+		version:        "1.0-1.4",
+		upstreamPkgRel: "1.4",
+		wantBuildNo:    5,
+		wantMaxVersion: verOldRel1,
+	},
+	{
+		name:           "upstream fractional bump does not restart",
+		version:        "1.0-1.1",
+		upstreamPkgRel: "1.1",
+		maxVersionBase: verOldRel1,
+		buildNo:        2,
+		wantBuildNo:    3,
+		wantMaxVersion: verOldRel1,
+	},
+}
+
 func TestNextBuildNo(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name           string
-		version        string
-		upstreamPkgRel string
-		maxVersionBase string
-		buildNo        int
-		wantBuildNo    int
-		wantMaxVersion string
-	}{
-		{
-			name:           "first build of a package",
-			version:        verOldRel1,
-			upstreamPkgRel: "1",
-			wantBuildNo:    1,
-			wantMaxVersion: verOldRel1,
-		},
-		{
-			name:           "new upstream version restarts",
-			version:        verNewRel1,
-			upstreamPkgRel: "1",
-			maxVersionBase: verOldRel1,
-			buildNo:        3,
-			wantBuildNo:    1,
-			wantMaxVersion: verNewRel1,
-		},
-		{
-			name:           "rebuild of the published version",
-			version:        verOldRel1,
-			upstreamPkgRel: "1",
-			maxVersionBase: verOldRel1,
-			buildNo:        1,
-			wantBuildNo:    2,
-			wantMaxVersion: verOldRel1,
-		},
-		{
-			// the kpipewire case: a drift build from main published 1.0-2.1,
-			// housekeeping purged it because upstream never released -2, the
-			// rebuild went to -1, and upstream then released -2 for real
-			name:           "upstream walking a version back",
-			version:        verOldRel1,
-			upstreamPkgRel: "1",
-			maxVersionBase: verOldRel2,
-			buildNo:        1,
-			wantBuildNo:    2,
-			wantMaxVersion: verOldRel2,
-		},
-		{
-			name:           "returning to a version already published",
-			version:        verOldRel2,
-			upstreamPkgRel: "2",
-			maxVersionBase: verOldRel2,
-			buildNo:        2,
-			wantBuildNo:    3,
-			wantMaxVersion: verOldRel2,
-		},
-		{
-			// the mark records the base, not the version: upstream 1 and
-			// upstream 1.4 both publish into 1.N and share a namespace
-			name:           "clears a build number upstream owns",
-			version:        "1.0-1.4",
-			upstreamPkgRel: "1.4",
-			wantBuildNo:    5,
-			wantMaxVersion: verOldRel1,
-		},
-		{
-			name:           "upstream fractional bump does not restart",
-			version:        "1.0-1.1",
-			upstreamPkgRel: "1.1",
-			maxVersionBase: verOldRel1,
-			buildNo:        2,
-			wantBuildNo:    3,
-			wantMaxVersion: verOldRel1,
-		},
-	}
-
-	for _, tt := range tests {
+	for _, tt := range nextBuildNoCases {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -824,4 +829,76 @@ func TestStageArtifacts(t *testing.T) {
 			t.Error("no error for a holding dir below a regular file")
 		}
 	})
+}
+
+func TestLevelBuildNo(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		versionBase string
+		upstreamNo  int
+		own, stable buildCounter
+		wantBuildNo int
+		wantMaxBase string
+	}{
+		{name: "new base", versionBase: verOldRel1, wantBuildNo: 1, wantMaxBase: verOldRel1},
+		{name: "base the level row numbered", versionBase: verOldRel1, own: buildCounter{verOldRel1, 2},
+			wantBuildNo: 3, wantMaxBase: verOldRel1},
+		{name: "stable numbered the base higher", versionBase: verOldRel1, own: buildCounter{verOldRel1, 1},
+			stable: buildCounter{verOldRel1, 4}, wantBuildNo: 5, wantMaxBase: verOldRel1},
+		{name: "stable numbered the base lower", versionBase: verOldRel1, own: buildCounter{verOldRel1, 3},
+			stable: buildCounter{verOldRel1, 1}, wantBuildNo: 4, wantMaxBase: verOldRel1},
+		{name: "new base for the level, stable numbered it", versionBase: verOldRel2, own: buildCounter{verOldRel1, 2},
+			stable: buildCounter{verOldRel2, 3}, wantBuildNo: 4, wantMaxBase: verOldRel2},
+		{name: "upstream's own number above both", versionBase: verOldRel1, upstreamNo: 6, own: buildCounter{verOldRel1, 2},
+			stable: buildCounter{verOldRel1, 3}, wantBuildNo: 7, wantMaxBase: verOldRel1},
+		{name: "stable counter on another base", versionBase: verOldRel2, own: buildCounter{verOldRel2, 1},
+			stable: buildCounter{verOldRel1, 9}, wantBuildNo: 2, wantMaxBase: verOldRel2},
+	}
+	for _, tt := range tests {
+		buildNo, maxBase := levelBuildNo(tt.versionBase, tt.upstreamNo, tt.own, tt.stable)
+		if buildNo != tt.wantBuildNo || maxBase != tt.wantMaxBase {
+			t.Errorf("%s: got %d %s, want %d %s", tt.name, buildNo, maxBase, tt.wantBuildNo, tt.wantMaxBase)
+		}
+	}
+
+	for _, tt := range nextBuildNoCases {
+		_, upstreamNo, err := splitPkgRel(tt.upstreamPkgRel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buildNo, maxBase := levelBuildNo(upstreamVersion(tt.version), upstreamNo,
+			buildCounter{tt.maxVersionBase, tt.buildNo}, buildCounter{})
+		if buildNo != tt.wantBuildNo || maxBase != tt.wantMaxVersion {
+			t.Errorf("zero stable counter, %s: got %d %s, want %d %s", tt.name, buildNo, maxBase,
+				tt.wantBuildNo, tt.wantMaxVersion)
+		}
+	}
+}
+
+func TestBuildCap(t *testing.T) {
+	t.Parallel()
+
+	testingLevel := &level{name: levelTesting}
+	tests := []struct {
+		name           string
+		level          *level
+		timeout, limit time.Duration
+		want           time.Duration
+		wantCause      error
+	}{
+		{"stable without timeout", nil, 0, time.Hour, 0, ErrBuildTimeout},
+		{"stable with timeout", &level{}, 3 * time.Hour, time.Hour, 3 * time.Hour, ErrBuildTimeout},
+		{"pre-build without timeout", testingLevel, 0, time.Hour, time.Hour, errPrebuildLimit},
+		{"pre-build, timeout above the limit", testingLevel, 3 * time.Hour, time.Hour, time.Hour, errPrebuildLimit},
+		{"pre-build, timeout below the limit", testingLevel, 30 * time.Minute, time.Hour, 30 * time.Minute, ErrBuildTimeout},
+		{"pre-build without a limit", testingLevel, 3 * time.Hour, 0, 3 * time.Hour, ErrBuildTimeout},
+	}
+	for _, tt := range tests {
+		got, cause := buildCap(tt.level, tt.timeout, tt.limit)
+		if got != tt.want || !errors.Is(cause, tt.wantCause) {
+			t.Errorf("%s: got %s %v, want %s %v", tt.name, got, cause, tt.want, tt.wantCause)
+		}
+	}
 }
