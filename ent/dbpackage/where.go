@@ -139,6 +139,11 @@ func TagRev(v string) predicate.DBPackage {
 	return predicate.DBPackage(sql.FieldEQ(FieldTagRev, v))
 }
 
+// BuildDuration applies equality check predicate on the "build_duration" field. It's identical to BuildDurationEQ.
+func BuildDuration(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldEQ(FieldBuildDuration, v))
+}
+
 // PkgbaseEQ applies the EQ predicate on the "pkgbase" field.
 func PkgbaseEQ(v string) predicate.DBPackage {
 	return predicate.DBPackage(sql.FieldEQ(FieldPkgbase, v))
@@ -1297,6 +1302,56 @@ func SonamesIsNil() predicate.DBPackage {
 // SonamesNotNil applies the NotNil predicate on the "sonames" field.
 func SonamesNotNil() predicate.DBPackage {
 	return predicate.DBPackage(sql.FieldNotNull(FieldSonames))
+}
+
+// BuildDurationEQ applies the EQ predicate on the "build_duration" field.
+func BuildDurationEQ(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldEQ(FieldBuildDuration, v))
+}
+
+// BuildDurationNEQ applies the NEQ predicate on the "build_duration" field.
+func BuildDurationNEQ(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldNEQ(FieldBuildDuration, v))
+}
+
+// BuildDurationIn applies the In predicate on the "build_duration" field.
+func BuildDurationIn(vs ...int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldIn(FieldBuildDuration, vs...))
+}
+
+// BuildDurationNotIn applies the NotIn predicate on the "build_duration" field.
+func BuildDurationNotIn(vs ...int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldNotIn(FieldBuildDuration, vs...))
+}
+
+// BuildDurationGT applies the GT predicate on the "build_duration" field.
+func BuildDurationGT(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldGT(FieldBuildDuration, v))
+}
+
+// BuildDurationGTE applies the GTE predicate on the "build_duration" field.
+func BuildDurationGTE(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldGTE(FieldBuildDuration, v))
+}
+
+// BuildDurationLT applies the LT predicate on the "build_duration" field.
+func BuildDurationLT(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldLT(FieldBuildDuration, v))
+}
+
+// BuildDurationLTE applies the LTE predicate on the "build_duration" field.
+func BuildDurationLTE(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldLTE(FieldBuildDuration, v))
+}
+
+// BuildDurationIsNil applies the IsNil predicate on the "build_duration" field.
+func BuildDurationIsNil() predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldIsNull(FieldBuildDuration))
+}
+
+// BuildDurationNotNil applies the NotNil predicate on the "build_duration" field.
+func BuildDurationNotNil() predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldNotNull(FieldBuildDuration))
 }
 
 // And groups predicates with the AND operator between them.

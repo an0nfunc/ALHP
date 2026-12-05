@@ -482,6 +482,33 @@ func (_u *DBPackageUpdate) ClearSonames() *DBPackageUpdate {
 	return _u
 }
 
+// SetBuildDuration sets the "build_duration" field.
+func (_u *DBPackageUpdate) SetBuildDuration(v int64) *DBPackageUpdate {
+	_u.mutation.ResetBuildDuration()
+	_u.mutation.SetBuildDuration(v)
+	return _u
+}
+
+// SetNillableBuildDuration sets the "build_duration" field if the given value is not nil.
+func (_u *DBPackageUpdate) SetNillableBuildDuration(v *int64) *DBPackageUpdate {
+	if v != nil {
+		_u.SetBuildDuration(*v)
+	}
+	return _u
+}
+
+// AddBuildDuration adds value to the "build_duration" field.
+func (_u *DBPackageUpdate) AddBuildDuration(v int64) *DBPackageUpdate {
+	_u.mutation.AddBuildDuration(v)
+	return _u
+}
+
+// ClearBuildDuration clears the value of the "build_duration" field.
+func (_u *DBPackageUpdate) ClearBuildDuration() *DBPackageUpdate {
+	_u.mutation.ClearBuildDuration()
+	return _u
+}
+
 // Mutation returns the DBPackageMutation object of the builder.
 func (_u *DBPackageUpdate) Mutation() *DBPackageMutation {
 	return _u.mutation
@@ -707,6 +734,15 @@ func (_u *DBPackageUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.SonamesCleared() {
 		_spec.ClearField(dbpackage.FieldSonames, field.TypeJSON)
+	}
+	if value, ok := _u.mutation.BuildDuration(); ok {
+		_spec.SetField(dbpackage.FieldBuildDuration, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedBuildDuration(); ok {
+		_spec.AddField(dbpackage.FieldBuildDuration, field.TypeInt64, value)
+	}
+	if _u.mutation.BuildDurationCleared() {
+		_spec.ClearField(dbpackage.FieldBuildDuration, field.TypeInt64)
 	}
 	_spec.AddModifiers(_u.modifiers...)
 	if _node, err = sqlgraph.UpdateNodes(ctx, _u.driver, _spec); err != nil {
@@ -1182,6 +1218,33 @@ func (_u *DBPackageUpdateOne) ClearSonames() *DBPackageUpdateOne {
 	return _u
 }
 
+// SetBuildDuration sets the "build_duration" field.
+func (_u *DBPackageUpdateOne) SetBuildDuration(v int64) *DBPackageUpdateOne {
+	_u.mutation.ResetBuildDuration()
+	_u.mutation.SetBuildDuration(v)
+	return _u
+}
+
+// SetNillableBuildDuration sets the "build_duration" field if the given value is not nil.
+func (_u *DBPackageUpdateOne) SetNillableBuildDuration(v *int64) *DBPackageUpdateOne {
+	if v != nil {
+		_u.SetBuildDuration(*v)
+	}
+	return _u
+}
+
+// AddBuildDuration adds value to the "build_duration" field.
+func (_u *DBPackageUpdateOne) AddBuildDuration(v int64) *DBPackageUpdateOne {
+	_u.mutation.AddBuildDuration(v)
+	return _u
+}
+
+// ClearBuildDuration clears the value of the "build_duration" field.
+func (_u *DBPackageUpdateOne) ClearBuildDuration() *DBPackageUpdateOne {
+	_u.mutation.ClearBuildDuration()
+	return _u
+}
+
 // Mutation returns the DBPackageMutation object of the builder.
 func (_u *DBPackageUpdateOne) Mutation() *DBPackageMutation {
 	return _u.mutation
@@ -1437,6 +1500,15 @@ func (_u *DBPackageUpdateOne) sqlSave(ctx context.Context) (_node *DBPackage, er
 	}
 	if _u.mutation.SonamesCleared() {
 		_spec.ClearField(dbpackage.FieldSonames, field.TypeJSON)
+	}
+	if value, ok := _u.mutation.BuildDuration(); ok {
+		_spec.SetField(dbpackage.FieldBuildDuration, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedBuildDuration(); ok {
+		_spec.AddField(dbpackage.FieldBuildDuration, field.TypeInt64, value)
+	}
+	if _u.mutation.BuildDurationCleared() {
+		_spec.ClearField(dbpackage.FieldBuildDuration, field.TypeInt64)
 	}
 	_spec.AddModifiers(_u.modifiers...)
 	_node = &DBPackage{config: _u.config}

@@ -63,8 +63,10 @@ type DBPackage struct {
 	// TagRev holds the value of the "tag_rev" field.
 	TagRev *string `json:"tag_rev,omitempty"`
 	// Sonames holds the value of the "sonames" field.
-	Sonames      []string `json:"sonames,omitempty"`
-	selectValues sql.SelectValues
+	Sonames []string `json:"sonames,omitempty"`
+	// BuildDuration holds the value of the "build_duration" field.
+	BuildDuration *int64 `json:"build_duration,omitempty"`
+	selectValues  sql.SelectValues
 }
 
 // scanValues returns the types for scanning values from sql.Rows.
@@ -74,7 +76,7 @@ func (*DBPackage) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case dbpackage.FieldPackages, dbpackage.FieldSonames:
 			values[i] = new([]byte)
-		case dbpackage.FieldID, dbpackage.FieldBuildNo, dbpackage.FieldMaxRss, dbpackage.FieldUTime, dbpackage.FieldSTime, dbpackage.FieldIoIn, dbpackage.FieldIoOut:
+		case dbpackage.FieldID, dbpackage.FieldBuildNo, dbpackage.FieldMaxRss, dbpackage.FieldUTime, dbpackage.FieldSTime, dbpackage.FieldIoIn, dbpackage.FieldIoOut, dbpackage.FieldBuildDuration:
 			values[i] = new(sql.NullInt64)
 		case dbpackage.FieldPkgbase, dbpackage.FieldStatus, dbpackage.FieldSkipReason, dbpackage.FieldRepository, dbpackage.FieldMarch, dbpackage.FieldVersion, dbpackage.FieldRepoVersion, dbpackage.FieldLto, dbpackage.FieldLastVersionBuild, dbpackage.FieldMaxVersionBase, dbpackage.FieldDebugSymbols, dbpackage.FieldTagRev:
 			values[i] = new(sql.NullString)
@@ -249,6 +251,13 @@ func (_m *DBPackage) assignValues(columns []string, values []any) error {
 					return fmt.Errorf("unmarshal field sonames: %w", err)
 				}
 			}
+		case dbpackage.FieldBuildDuration:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field build_duration", values[i])
+			} else if value.Valid {
+				_m.BuildDuration = new(int64)
+				*_m.BuildDuration = value.Int64
+			}
 		default:
 			_m.selectValues.Set(columns[i], values[i])
 		}
@@ -365,6 +374,11 @@ func (_m *DBPackage) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("sonames=")
 	builder.WriteString(fmt.Sprintf("%v", _m.Sonames))
+	builder.WriteString(", ")
+	if v := _m.BuildDuration; v != nil {
+		builder.WriteString("build_duration=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
 	builder.WriteByte(')')
 	return builder.String()
 }

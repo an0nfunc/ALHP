@@ -302,6 +302,20 @@ func (_c *DBPackageCreate) SetSonames(v []string) *DBPackageCreate {
 	return _c
 }
 
+// SetBuildDuration sets the "build_duration" field.
+func (_c *DBPackageCreate) SetBuildDuration(v int64) *DBPackageCreate {
+	_c.mutation.SetBuildDuration(v)
+	return _c
+}
+
+// SetNillableBuildDuration sets the "build_duration" field if the given value is not nil.
+func (_c *DBPackageCreate) SetNillableBuildDuration(v *int64) *DBPackageCreate {
+	if v != nil {
+		_c.SetBuildDuration(*v)
+	}
+	return _c
+}
+
 // Mutation returns the DBPackageMutation object of the builder.
 func (_c *DBPackageCreate) Mutation() *DBPackageMutation {
 	return _c.mutation
@@ -513,6 +527,10 @@ func (_c *DBPackageCreate) createSpec() (*DBPackage, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.Sonames(); ok {
 		_spec.SetField(dbpackage.FieldSonames, field.TypeJSON, value)
 		_node.Sonames = value
+	}
+	if value, ok := _c.mutation.BuildDuration(); ok {
+		_spec.SetField(dbpackage.FieldBuildDuration, field.TypeInt64, value)
+		_node.BuildDuration = &value
 	}
 	return _node, _spec
 }

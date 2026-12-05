@@ -64,6 +64,8 @@ type DBPackageMutation struct {
 	tag_rev            *string
 	sonames            *[]string
 	appendsonames      []string
+	build_duration     *int64
+	addbuild_duration  *int64
 	clearedFields      map[string]struct{}
 	done               bool
 	oldValue           func(context.Context) (*DBPackage, error)
@@ -1414,6 +1416,76 @@ func (m *DBPackageMutation) ResetSonames() {
 	delete(m.clearedFields, dbpackage.FieldSonames)
 }
 
+// SetBuildDuration sets the "build_duration" field.
+func (m *DBPackageMutation) SetBuildDuration(i int64) {
+	m.build_duration = &i
+	m.addbuild_duration = nil
+}
+
+// BuildDuration returns the value of the "build_duration" field in the mutation.
+func (m *DBPackageMutation) BuildDuration() (r int64, exists bool) {
+	v := m.build_duration
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldBuildDuration returns the old "build_duration" field's value of the DBPackage entity.
+// If the DBPackage object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *DBPackageMutation) OldBuildDuration(ctx context.Context) (v *int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldBuildDuration is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldBuildDuration requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldBuildDuration: %w", err)
+	}
+	return oldValue.BuildDuration, nil
+}
+
+// AddBuildDuration adds i to the "build_duration" field.
+func (m *DBPackageMutation) AddBuildDuration(i int64) {
+	if m.addbuild_duration != nil {
+		*m.addbuild_duration += i
+	} else {
+		m.addbuild_duration = &i
+	}
+}
+
+// AddedBuildDuration returns the value that was added to the "build_duration" field in this mutation.
+func (m *DBPackageMutation) AddedBuildDuration() (r int64, exists bool) {
+	v := m.addbuild_duration
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearBuildDuration clears the value of the "build_duration" field.
+func (m *DBPackageMutation) ClearBuildDuration() {
+	m.build_duration = nil
+	m.addbuild_duration = nil
+	m.clearedFields[dbpackage.FieldBuildDuration] = struct{}{}
+}
+
+// BuildDurationCleared returns if the "build_duration" field was cleared in this mutation.
+func (m *DBPackageMutation) BuildDurationCleared() bool {
+	_, ok := m.clearedFields[dbpackage.FieldBuildDuration]
+	return ok
+}
+
+// ResetBuildDuration resets all changes to the "build_duration" field.
+func (m *DBPackageMutation) ResetBuildDuration() {
+	m.build_duration = nil
+	m.addbuild_duration = nil
+	delete(m.clearedFields, dbpackage.FieldBuildDuration)
+}
+
 // Where appends a list predicates to the DBPackageMutation builder.
 func (m *DBPackageMutation) Where(ps ...predicate.DBPackage) {
 	m.predicates = append(m.predicates, ps...)
@@ -1448,7 +1520,7 @@ func (m *DBPackageMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *DBPackageMutation) Fields() []string {
-	fields := make([]string, 0, 23)
+	fields := make([]string, 0, 24)
 	if m.pkgbase != nil {
 		fields = append(fields, dbpackage.FieldPkgbase)
 	}
@@ -1518,6 +1590,9 @@ func (m *DBPackageMutation) Fields() []string {
 	if m.sonames != nil {
 		fields = append(fields, dbpackage.FieldSonames)
 	}
+	if m.build_duration != nil {
+		fields = append(fields, dbpackage.FieldBuildDuration)
+	}
 	return fields
 }
 
@@ -1572,6 +1647,8 @@ func (m *DBPackageMutation) Field(name string) (ent.Value, bool) {
 		return m.TagRev()
 	case dbpackage.FieldSonames:
 		return m.Sonames()
+	case dbpackage.FieldBuildDuration:
+		return m.BuildDuration()
 	}
 	return nil, false
 }
@@ -1627,6 +1704,8 @@ func (m *DBPackageMutation) OldField(ctx context.Context, name string) (ent.Valu
 		return m.OldTagRev(ctx)
 	case dbpackage.FieldSonames:
 		return m.OldSonames(ctx)
+	case dbpackage.FieldBuildDuration:
+		return m.OldBuildDuration(ctx)
 	}
 	return nil, fmt.Errorf("unknown DBPackage field %s", name)
 }
@@ -1797,6 +1876,13 @@ func (m *DBPackageMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetSonames(v)
 		return nil
+	case dbpackage.FieldBuildDuration:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetBuildDuration(v)
+		return nil
 	}
 	return fmt.Errorf("unknown DBPackage field %s", name)
 }
@@ -1823,6 +1909,9 @@ func (m *DBPackageMutation) AddedFields() []string {
 	if m.addio_out != nil {
 		fields = append(fields, dbpackage.FieldIoOut)
 	}
+	if m.addbuild_duration != nil {
+		fields = append(fields, dbpackage.FieldBuildDuration)
+	}
 	return fields
 }
 
@@ -1843,6 +1932,8 @@ func (m *DBPackageMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedIoIn()
 	case dbpackage.FieldIoOut:
 		return m.AddedIoOut()
+	case dbpackage.FieldBuildDuration:
+		return m.AddedBuildDuration()
 	}
 	return nil, false
 }
@@ -1893,6 +1984,13 @@ func (m *DBPackageMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddIoOut(v)
+		return nil
+	case dbpackage.FieldBuildDuration:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddBuildDuration(v)
 		return nil
 	}
 	return fmt.Errorf("unknown DBPackage numeric field %s", name)
@@ -1961,6 +2059,9 @@ func (m *DBPackageMutation) ClearedFields() []string {
 	}
 	if m.FieldCleared(dbpackage.FieldSonames) {
 		fields = append(fields, dbpackage.FieldSonames)
+	}
+	if m.FieldCleared(dbpackage.FieldBuildDuration) {
+		fields = append(fields, dbpackage.FieldBuildDuration)
 	}
 	return fields
 }
@@ -2035,6 +2136,9 @@ func (m *DBPackageMutation) ClearField(name string) error {
 		return nil
 	case dbpackage.FieldSonames:
 		m.ClearSonames()
+		return nil
+	case dbpackage.FieldBuildDuration:
+		m.ClearBuildDuration()
 		return nil
 	}
 	return fmt.Errorf("unknown DBPackage nullable field %s", name)
@@ -2112,6 +2216,9 @@ func (m *DBPackageMutation) ResetField(name string) error {
 		return nil
 	case dbpackage.FieldSonames:
 		m.ResetSonames()
+		return nil
+	case dbpackage.FieldBuildDuration:
+		m.ResetBuildDuration()
 		return nil
 	}
 	return fmt.Errorf("unknown DBPackage field %s", name)

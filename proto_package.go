@@ -599,7 +599,8 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		SetIoOut(Rusage.Oublock).
 		SetIoIn(Rusage.Inblock).
 		SetUTime(Rusage.Utime.Sec).
-		SetSTime(Rusage.Stime.Sec)
+		SetSTime(Rusage.Stime.Sec).
+		SetBuildDuration(int64(time.Since(start).Seconds()))
 
 	if p.DBPackage.Lto != dbpackage.LtoDisabled && p.DBPackage.Lto != dbpackage.LtoAutoDisabled {
 		updatePkg.SetLto(dbpackage.LtoEnabled)

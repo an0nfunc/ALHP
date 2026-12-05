@@ -48,6 +48,9 @@ func (DBPackage) Fields() []ent.Field {
 		field.Int64("io_out").Optional().Nillable(),
 		field.String("tag_rev").Optional().Nillable(),
 		field.Strings("sonames").Optional(),
+		// Wall time of the last successful build in seconds, which decides
+		// whether a version is worth building ahead of its release.
+		field.Int64("build_duration").Optional().Nillable(),
 	}
 }
 
