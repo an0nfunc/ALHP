@@ -485,6 +485,34 @@ func (b *BuildManager) refreshSyncIndexes() {
 	b.depIndex.Store(deps)
 }
 
+// refreshLevel updates the level's chroot, then re-opens its sync handle and
+// rebuilds its soname index. Until both succeed the level has no handle.
+// Callers must hold alpmMutex for writing.
+func (b *BuildManager) refreshLevel(ctx context.Context, l *level) error {
+	if l.syncHandle != nil {
+		if err := l.syncHandle.Release(); err != nil {
+			log.Warningf("[PB] error releasing the %s handle: %v", l, err)
+		}
+		l.syncHandle, l.sonameIndex = nil, nil
+	}
+
+	if err := setupChroot(ctx, l); err != nil {
+		return err
+	}
+	root := filepath.Join(conf.Basedir.Work, l.chrootBase(), pristineChroot)
+	h, err := initALPM(root, filepath.Join(root, "/var/lib/pacman"), l.pacmanConf())
+	if err != nil {
+		return err
+	}
+	provided, err := collectProvidedSonames(h)
+	if err != nil {
+		_ = h.Release()
+		return err
+	}
+	l.syncHandle, l.sonameIndex = h, provided
+	return nil
+}
+
 // provided returns the soname index for the sync DB snapshot in use.
 func (b *BuildManager) provided() providedSonames {
 	b.alpmMutex.RLock()
@@ -1107,7 +1135,7 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 		}
 
 		if err := retry.Fibonacci(ctx, 1*time.Second, func(_ context.Context) error {
-			if err := setupChroot(ctx); err != nil {
+			if err := setupChroot(ctx, nil); err != nil {
 				log.Warningf("unable to upgrade chroot, trying again later")
 				return retry.RetryableError(err)
 			}
@@ -1117,11 +1145,18 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 		}
 
 		alpmHandle, err = initALPM(filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot),
-			filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot, "/var/lib/pacman"))
+			filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot, "/var/lib/pacman"), pacmanConf)
 		if err != nil {
 			log.Warningf("error while alpm-init: %v", err)
 		}
 		b.refreshSyncIndexes()
+		// a level that cannot be refreshed sits this cycle out instead of
+		// holding up stable work
+		for _, l := range levels {
+			if err := b.refreshLevel(ctx, l); err != nil {
+				log.Warningf("[PB] level %s left out of this cycle: %v", l, err)
+			}
+		}
 		b.alpmMutex.Unlock()
 
 		if err := b.runQueue(ctx); err != nil {

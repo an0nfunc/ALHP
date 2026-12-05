@@ -68,6 +68,10 @@ func TestLevelNames(t *testing.T) { //nolint:paralleltest
 		if got := l.stable(); got != tt.stable {
 			t.Errorf("%s: stable() = %t", tt.name, got)
 		}
+		// a pre-release level has no sync handle until it is set up
+		if got := l.available(); got != tt.stable {
+			t.Errorf("%s: available() = %t", tt.name, got)
+		}
 		for _, c := range []struct{ what, got, want string }{
 			{"stateDir", l.stateDir(testRepoCore), tt.stateDir},
 			{"chrootBase", l.chrootBase(), tt.chroot},
@@ -236,6 +240,40 @@ func TestMetricRepo(t *testing.T) {
 		p := &ProtoPackage{Repo: testRepoCore, March: testMarchV3, FullRepo: testRepoCore + "-" + testMarchV3, level: tt.level}
 		if got := p.metricRepo(); got != tt.want {
 			t.Errorf("level %q: got %q, want %q", tt.level.String(), got, tt.want)
+		}
+	}
+}
+
+func TestLevelConnConfig(t *testing.T) {
+	t.Parallel()
+
+	const schema = "prebuild_testing"
+	for _, tt := range []struct {
+		name, connectTo string
+		wantErr         bool
+	}{
+		{name: "url", connectTo: "postgres://alhp@localhost:5432/alhp"},
+		{name: "keyword/value", connectTo: "host=localhost port=5432 user=alhp dbname=alhp"},
+		{name: "url with search_path", connectTo: "postgres://alhp@localhost/alhp?search_path=public"},
+		{name: "keyword/value with search_path", connectTo: "host=localhost dbname=alhp search_path=public"},
+		{name: "unparsable", connectTo: "host", wantErr: true},
+	} {
+		cfg, err := levelConnConfig(tt.connectTo, schema)
+		if tt.wantErr {
+			if err == nil {
+				t.Errorf("%s: no error", tt.name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tt.name, err)
+			continue
+		}
+		if got := cfg.RuntimeParams["search_path"]; got != schema {
+			t.Errorf("%s: search_path = %q, want %q", tt.name, got, schema)
+		}
+		if cfg.Database != "alhp" {
+			t.Errorf("%s: database = %q, the rest of the string was lost", tt.name, cfg.Database)
 		}
 	}
 }

@@ -1,11 +1,18 @@
 package main
 
 import (
+	"context"
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
 	"fmt"
 	"github.com/Jguer/go-alpm/v2"
+	"github.com/jackc/pgx/v4"
+	"github.com/jackc/pgx/v4/stdlib"
+	log "github.com/sirupsen/logrus"
 	"path/filepath"
 	"slices"
 	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/migrate"
 	"time"
 )
 
@@ -214,4 +221,77 @@ func prebuildMaxBuildTime() time.Duration {
 // prebuildKeep is how long a held build is kept after its tag left every repo.
 func prebuildKeep() time.Duration {
 	return confDuration(conf.Prebuild.Keep, defaultKeep, "prebuild.keep")
+}
+
+// levels are the configured pre-release levels that could be set up, testing
+// before staging. Empty when pre-building is off.
+var levels []*level
+
+// available reports whether the level has a sync handle for this cycle.
+func (l *level) available() bool {
+	return l.stable() || l.syncHandle != nil
+}
+
+// levelConnConfig is the configured connection with search_path set to schema.
+// pgconn passes it as a session default, so the level's client and ent's
+// migration, which works in CURRENT_SCHEMA(), only ever see the level's table.
+func levelConnConfig(connectTo, schema string) (*pgx.ConnConfig, error) {
+	cfg, err := pgx.ParseConfig(connectTo)
+	if err != nil {
+		return nil, err
+	}
+	cfg.RuntimeParams["search_path"] = schema
+	return cfg, nil
+}
+
+// openLevel creates the level's schema and package table and its client.
+func openLevel(ctx context.Context, l *level) error {
+	cfg, err := levelConnConfig(conf.DB.ConnectTo, l.schema())
+	if err != nil {
+		return err
+	}
+	sqlDB := stdlib.OpenDB(*cfg)
+	// the name is one of two constants, see prebuildLevels
+	if _, err := sqlDB.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+l.schema()); err != nil {
+		_ = sqlDB.Close()
+		return fmt.Errorf("error creating schema %s: %w", l.schema(), err)
+	}
+
+	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, sqlDB)))
+	if err := client.Schema.Create(ctx, migrate.WithDropIndex(true), migrate.WithDropColumn(true)); err != nil {
+		_ = client.Close()
+		return fmt.Errorf("automigrate of %s failed: %w", l.schema(), err)
+	}
+	l.entClient = client
+	return nil
+}
+
+// setupLevels prepares each configured level after its stable equivalent. A
+// level that cannot be set up is left out; stable work never waits on one.
+func (b *BuildManager) setupLevels(ctx context.Context) {
+	var ready []*level
+	for _, l := range levels {
+		err := openLevel(ctx, l)
+		if err == nil {
+			err = seedBuildNo(ctx, l.entClient)
+		}
+		if err == nil {
+			err = requeueTransient(ctx, l.entClient)
+		}
+		if err == nil {
+			b.alpmMutex.Lock()
+			err = b.refreshLevel(ctx, l)
+			b.alpmMutex.Unlock()
+		}
+		if err != nil {
+			log.Errorf("[PB] leaving out level %s: %v", l, err)
+			if l.entClient != nil {
+				_ = l.entClient.Close()
+				l.entClient = nil
+			}
+			continue
+		}
+		ready = append(ready, l)
+	}
+	levels = ready
 }

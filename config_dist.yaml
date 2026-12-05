@@ -98,6 +98,8 @@ release_sets:
 
 #prebuild:
 #  # pre-release repos to build ahead from (pgx only, read at startup); empty or absent disables pre-building
+#  # each level needs a sudoers entry for its chroot setup, for testing:
+#  # /usr/bin/cp /usr/share/devtools/pacman.conf.d/multilib-testing.conf <work>/chroot-testing/root/etc/pacman.conf
 #  levels: [staging, testing]
 #  # how long a cycle keeps starting pre-builds after its publish, default: 30m
 #  slice: "30m"

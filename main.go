@@ -59,6 +59,14 @@ func main() {
 		journalhook.Enable()
 	}
 
+	levelNames, err := prebuildLevels(conf.Prebuild.Levels, conf.DB.Driver)
+	if err != nil {
+		log.Fatalf("error in config: %v", err)
+	}
+	for _, name := range levelNames {
+		levels = append(levels, &level{name: name})
+	}
+
 	err = syscall.Setpriority(syscall.PRIO_PROCESS, 0, 5)
 	if err != nil {
 		log.Infof("failed to drop priority: %v", err)
@@ -92,11 +100,11 @@ func main() {
 		log.Panicf("automigrate failed: %v", err)
 	}
 
-	if err := seedBuildNo(ctx); err != nil {
+	if err := seedBuildNo(ctx, db); err != nil {
 		log.Panicf("seeding build numbers failed: %v", err)
 	}
 
-	if err := requeueTransient(ctx); err != nil {
+	if err := requeueTransient(ctx, db); err != nil {
 		log.Panicf("requeueing transient packages failed: %v", err)
 	}
 
@@ -129,7 +137,7 @@ func main() {
 	// -Syuu below would otherwise compete with for disk
 	sweepBuildDirs()
 
-	err = setupChroot(ctx)
+	err = setupChroot(ctx, nil)
 	if err != nil {
 		log.Panicf("unable to setup chroot: %v", err)
 	}
@@ -141,7 +149,7 @@ func main() {
 	}
 
 	alpmHandle, err = initALPM(filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot),
-		filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot, "/var/lib/pacman"))
+		filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot, "/var/lib/pacman"), pacmanConf)
 	if err != nil {
 		log.Panicf("error while ALPM-init: %v", err)
 	}
@@ -149,6 +157,7 @@ func main() {
 	buildManager.alpmMutex.Lock()
 	buildManager.refreshSyncIndexes()
 	buildManager.alpmMutex.Unlock()
+	buildManager.setupLevels(ctx)
 
 	// before syncWorker, so its first housekeeping has a pass result to ask. start
 	// returns before run begins: the watcher's clone has one git user at a time
@@ -208,8 +217,8 @@ killLoop:
 // A row carrying neither restarts at 1. That set is not empty: a build that
 // failed after a purge historically had both cleared and cannot be recovered.
 // recordFailedBuild no longer clears LastVersionBuild, so it does not grow.
-func seedBuildNo(ctx context.Context) error {
-	pkgs, err := db.DBPackage.Query().Where(
+func seedBuildNo(ctx context.Context, client *ent.Client) error {
+	pkgs, err := client.DBPackage.Query().Where(
 		dbpackage.Or(dbpackage.MaxVersionBaseIsNil(), dbpackage.MaxVersionBaseEQ("")),
 		dbpackage.Or(
 			dbpackage.And(dbpackage.RepoVersionNotNil(), dbpackage.RepoVersionNEQ("")),
@@ -259,8 +268,8 @@ func seedBuildNo(ctx context.Context) error {
 // alone, because a row interrupted mid-rebuild still has its previous version live
 // in the repo and isEligible needs to see it to decide whether to rebuild at all.
 // Signing is included only so the state cannot strand; nothing assigns it today.
-func requeueTransient(ctx context.Context) error {
-	requeued, err := db.DBPackage.Update().Where(
+func requeueTransient(ctx context.Context, client *ent.Client) error {
+	requeued, err := client.DBPackage.Update().Where(
 		dbpackage.StatusIn(dbpackage.StatusBuilding, dbpackage.StatusSigning),
 	).SetStatus(dbpackage.StatusQueued).ClearTagRev().Save(ctx)
 	if err != nil {

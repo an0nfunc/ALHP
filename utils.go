@@ -265,25 +265,27 @@ func sweepTargets(entries []os.DirEntry) (copies, locks []string) {
 func sweepBuildDirs() {
 	swept := 0
 
-	chroots := filepath.Join(conf.Basedir.Work, chrootDir)
-	// the two halves are independent, so a failed listing warns and the sweep goes
-	// on with whatever ReadDir still returned, rather than giving up on the rest. a
-	// missing directory is a workspace nothing has built in yet, not a fault.
-	entries, err := os.ReadDir(chroots)
-	if err != nil && !os.IsNotExist(err) {
-		log.Warningf("[SWEEP] cannot read %s: %v", chroots, err)
-	}
-	copies, locks := sweepTargets(entries)
-	for _, name := range locks {
-		_ = os.Remove(filepath.Join(chroots, name))
-	}
-	for _, name := range copies {
-		path := filepath.Join(chroots, name)
-		if err := cleanBuildDir("", path); err != nil {
-			log.Warningf("[SWEEP] cannot remove chroot %s: %v", path, err)
-			continue
+	for _, l := range append([]*level{nil}, levels...) {
+		chroots := filepath.Join(conf.Basedir.Work, l.chrootBase())
+		// the two halves are independent, so a failed listing warns and the sweep goes
+		// on with whatever ReadDir still returned, rather than giving up on the rest. a
+		// missing directory is a workspace nothing has built in yet, not a fault.
+		entries, err := os.ReadDir(chroots)
+		if err != nil && !os.IsNotExist(err) {
+			log.Warningf("[SWEEP] cannot read %s: %v", chroots, err)
 		}
-		swept++
+		copies, locks := sweepTargets(entries)
+		for _, name := range locks {
+			_ = os.Remove(filepath.Join(chroots, name))
+		}
+		for _, name := range copies {
+			path := filepath.Join(chroots, name)
+			if err := cleanBuildDir("", path); err != nil {
+				log.Warningf("[SWEEP] cannot remove chroot %s: %v", path, err)
+				continue
+			}
+			swept++
+		}
 	}
 
 	builds := filepath.Join(conf.Basedir.Work, buildDir)
@@ -732,13 +734,13 @@ func splitPkgRel(pkgrel string) (base string, buildNo int, err error) {
 	return pkgrel[:dot], buildNo, nil
 }
 
-func initALPM(root, dbpath string) (*alpm.Handle, error) {
+func initALPM(root, dbpath, confFile string) (*alpm.Handle, error) {
 	h, err := alpm.Initialize(root, dbpath)
 	if err != nil {
 		return nil, err
 	}
 
-	pacmanConfig, _, err := paconf.ParseFile(pacmanConf)
+	pacmanConfig, _, err := paconf.ParseFile(confFile)
 	if err != nil {
 		return nil, err
 	}
@@ -772,24 +774,25 @@ func initALPM(root, dbpath string) (*alpm.Handle, error) {
 	return h, nil
 }
 
-func setupChroot(ctx context.Context) error {
-	_, err := os.Stat(filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot))
+func setupChroot(ctx context.Context, l *level) error {
+	base := filepath.Join(conf.Basedir.Work, l.chrootBase())
+	_, err := os.Stat(filepath.Join(base, pristineChroot))
 	switch {
 	case err == nil:
-		cmd := exec.CommandContext(ctx, "arch-nspawn", "-C", pacmanConf, //nolint:gosec
-			filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot), "pacman", "-Syuu", "--noconfirm")
+		cmd := exec.CommandContext(ctx, "arch-nspawn", "-C", l.pacmanConf(), //nolint:gosec
+			filepath.Join(base, pristineChroot), "pacman", "-Syuu", "--noconfirm")
 		res, err := cmd.CombinedOutput()
 		log.Debug(string(res))
 		if err != nil {
 			return fmt.Errorf("error updating chroot: %w: %s", err, string(res))
 		}
 	case os.IsNotExist(err):
-		err = os.MkdirAll(filepath.Join(conf.Basedir.Work, chrootDir), 0o755)
+		err = os.MkdirAll(base, 0o755)
 		if err != nil {
 			return err
 		}
-		cmd := exec.CommandContext(ctx, "mkarchroot", "-C", pacmanConf, "-M", makepkgConf, //nolint:gosec
-			filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot), "base-devel", "multilib-devel")
+		cmd := exec.CommandContext(ctx, "mkarchroot", "-C", l.pacmanConf(), "-M", makepkgConf, //nolint:gosec
+			filepath.Join(base, pristineChroot), "base-devel", "multilib-devel")
 		res, err := cmd.CombinedOutput()
 		log.Debug(string(res))
 		if err != nil {
@@ -797,8 +800,8 @@ func setupChroot(ctx context.Context) error {
 		}
 
 		// copy pacman.conf into pristine chroot to enable multilib
-		cmd = exec.CommandContext(ctx, sudoBin, "/usr/bin/cp", pacmanConf, //nolint:gosec
-			filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot, "etc/pacman.conf"))
+		cmd = exec.CommandContext(ctx, sudoBin, "/usr/bin/cp", l.pacmanConf(), //nolint:gosec
+			filepath.Join(base, pristineChroot, "etc/pacman.conf"))
 		res, err = cmd.CombinedOutput()
 		log.Debug(string(res))
 		if err != nil {
@@ -807,7 +810,7 @@ func setupChroot(ctx context.Context) error {
 
 		// remove makepkg conf extension, they are covered by our custom makepkg
 		cmd = exec.CommandContext(ctx, sudoBin, rmChrootBin, //nolint:gosec
-			filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot, "etc/makepkg.conf.d"))
+			filepath.Join(base, pristineChroot, "etc/makepkg.conf.d"))
 		res, err = cmd.CombinedOutput()
 		log.Debug(string(res))
 		if err != nil {
