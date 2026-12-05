@@ -583,3 +583,56 @@ func supersededStaged(files []string, sets []releaseSet) (drop, pkgbases []strin
 	}
 	return drop, pkgbases
 }
+
+// keepsSoname reports whether a stale soname of pkgbase is still served by ALHP
+// in march: pkgbase is a member of a set the last pass found entirely old there,
+// and one of providers belongs to another member of that set. Without this every
+// soname rebuild would lose its consumers at the next cycle start, while ALHP
+// still serves the old library to the same users.
+//
+// Sets and EntirelyOld come from one stored result, because the indexes belong to
+// the list that pass classified and the current list may have been derived since.
+func (w *releaseWatcher) keepsSoname(march, pkgbase string, providers []string, idx *depIndex) bool {
+	if w == nil || idx == nil {
+		return false
+	}
+	w.mu.Lock()
+	res := w.result
+	w.mu.Unlock()
+	if res == nil {
+		return false
+	}
+
+	bases := make([]string, 0, len(providers))
+	for _, name := range providers {
+		if base, ok := idx.pkgbaseOf(name); ok {
+			bases = append(bases, base)
+		}
+	}
+	if !soNameKept(pkgbase, bases, res.Sets, res.EntirelyOld[march]) {
+		return false
+	}
+	log.Debugf("[RS] %s->%s served old with its release %s, keeping it linked against %v",
+		march, pkgbase, setsOf(pkgbase, res.Sets), providers)
+	return true
+}
+
+// soNameKept is keepsSoname's decision. old holds the indexes into sets of the
+// sets that are entirely old.
+func soNameKept(pkgbase string, providerBases []string, sets []releaseSet, old map[int]struct{}) bool {
+	for i := range old {
+		if i >= len(sets) {
+			continue
+		}
+		members := sets[i].Members
+		if _, ok := members[pkgbase]; !ok {
+			continue
+		}
+		for _, base := range providerBases {
+			if _, ok := members[base]; ok && base != pkgbase {
+				return true
+			}
+		}
+	}
+	return false
+}

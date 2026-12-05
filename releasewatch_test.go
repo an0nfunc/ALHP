@@ -730,3 +730,65 @@ func TestHoldDoesNotBlockReaders(t *testing.T) { //nolint:paralleltest
 		t.Errorf("passLocked stored %+v", w.result)
 	}
 }
+
+// a soname consumer and the provider released with it
+const (
+	consumer = "bar"
+	provider = "libfoo"
+)
+
+func TestSoNameKept(t *testing.T) {
+	t.Parallel()
+
+	pair := setOf(consumer, provider)
+	for _, tc := range []struct {
+		name      string
+		providers []string
+		sets      []releaseSet
+		old       []int
+		want      bool
+	}{
+		{"provider in the same entirely old set", []string{provider}, []releaseSet{pair}, []int{0}, true},
+		{"set not entirely old", []string{provider}, []releaseSet{pair}, nil, false},
+		{"provider not a member", []string{"libother"}, []releaseSet{pair}, []int{0}, false},
+		{"provider is the package itself", []string{consumer}, []releaseSet{pair}, []int{0}, false},
+		{"second of two sets", []string{provider}, []releaseSet{setOf(consumer, "baz"), pair}, []int{1}, true},
+		{"provider only in a set not entirely old", []string{provider}, []releaseSet{setOf(consumer, "baz"), pair}, []int{0}, false},
+	} {
+		old := make(map[int]struct{})
+		for _, i := range tc.old {
+			old[i] = struct{}{}
+		}
+		if got := soNameKept(consumer, tc.providers, tc.sets, old); got != tc.want {
+			t.Errorf("%s: got %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestKeepsSonameUsesPassSets(t *testing.T) {
+	t.Parallel()
+
+	idx := newDepIndex()
+	idx.add(provider, provider, []string{"libfoo.so=2-64"}, nil)
+	idx.add(consumer, consumer, nil, []string{"libfoo.so"})
+
+	w := newReleaseWatcher(t.TempDir())
+	w.result = &passResult{
+		Sets:        []releaseSet{setOf(consumer, provider)},
+		EntirelyOld: map[string]map[int]struct{}{testMarchV3: {0: {}}},
+	}
+	w.sets = []releaseSet{setOf("zlib", "minizip")}
+
+	if !w.keepsSoname(testMarchV3, consumer, []string{provider}, idx) {
+		t.Error("the set the pass found entirely old was not used")
+	}
+	if w.keepsSoname(testMarchV2, consumer, []string{provider}, idx) {
+		t.Error("kept in a march the set is not entirely old in")
+	}
+	if w.keepsSoname(testMarchV3, consumer, []string{provider}, nil) {
+		t.Error("kept without an index")
+	}
+	if newReleaseWatcher(t.TempDir()).keepsSoname(testMarchV3, consumer, []string{provider}, idx) {
+		t.Error("kept without a pass result")
+	}
+}

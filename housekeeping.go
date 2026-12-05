@@ -69,6 +69,11 @@ func housekeeping(ctx context.Context, repo, march string, provided providedSona
 		log.Warningf("[HK/%s] repo-db check failed: %v", fullRepo, err)
 	}
 
+	// a stale soname is not stale for the users of this repo while we still serve
+	// its provider old in this march, together with the rest of its release set
+	keepServed := releaseSetsMode() == releaseModeEnforce
+	idx := buildManager.depIndex.Load()
+
 	// one snapshot for the whole pass, matching provided
 	bounds := buildManager.bounds()
 
@@ -238,6 +243,16 @@ func housekeeping(ctx context.Context, repo, march string, provided providedSona
 				} else {
 					stale = recorded
 				}
+			}
+
+			if keepServed {
+				stale = slices.DeleteFunc(stale, func(m SonameMismatch) bool {
+					kept := buildManager.releases.keepsSoname(march, pkg.Pkgbase, m.Providers, idx)
+					if kept {
+						log.Debugf("[HK] %s->%s keeping despite %s", pkg.FullRepo, pkg.Pkgbase, m)
+					}
+					return kept
+				})
 			}
 
 			if len(stale) > 0 {
