@@ -102,7 +102,7 @@ func main() {
 
 	buildManager = &BuildManager{
 		repoPurge:    make(map[string]chan []*ProtoPackage),
-		repoAdd:      make(map[string]chan []*ProtoPackage),
+		repoAdd:      make(map[string]chan repoAddRequest),
 		repoFix:      make(map[string]chan repoDBFix),
 		repoWithdraw: make(map[string]chan withdrawRequest),
 		queueSignal:  make(chan struct{}),

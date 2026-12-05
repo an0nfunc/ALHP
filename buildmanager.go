@@ -57,6 +57,13 @@ type repoDBFix struct {
 	remove []string
 }
 
+// repoAddRequest asks a repo worker to publish staged builds.
+type repoAddRequest struct {
+	pkgs []*ProtoPackage
+	// done is closed once repo-add ran and the rows are written.
+	done chan struct{}
+}
+
 // withdrawRequest asks a repo worker to withdraw old packages of release sets.
 type withdrawRequest struct {
 	entries []withdrawal
@@ -67,7 +74,7 @@ type withdrawRequest struct {
 
 type BuildManager struct {
 	repoPurge    map[string]chan []*ProtoPackage
-	repoAdd      map[string]chan []*ProtoPackage
+	repoAdd      map[string]chan repoAddRequest
 	repoFix      map[string]chan repoDBFix
 	repoWithdraw map[string]chan withdrawRequest
 	releases     *releaseWatcher
@@ -433,7 +440,8 @@ func (b *BuildManager) bounds() boundIndex {
 func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 	for {
 		select {
-		case pkgL := <-b.repoAdd[repo]:
+		case req := <-b.repoAdd[repo]:
+			pkgL := req.pkgs
 			b.repoWG.Add(1)
 			repoLockFile := lockRepoShared()
 			toAdd := make([]string, 0)
@@ -474,6 +482,7 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 					log.Error(err)
 				}
 			}
+			close(req.done)
 
 			cmd = exec.CommandContext(ctx, "paccache", "-rc", filepath.Join(conf.Basedir.Repo, repo, "os", conf.Arch), "-k", "1") //nolint:gosec
 			res, err = cmd.CombinedOutput()
@@ -815,12 +824,7 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 
 		if ctx.Err() == nil {
 			b.cycle.enter(phasePublishing)
-			for _, repo := range repos {
-				err = movePackagesLive(ctx, repo)
-				if err != nil {
-					log.Errorf("[%s] error moving packages live: %v", repo, err)
-				}
-			}
+			b.publish(ctx)
 		} else {
 			return ctx.Err()
 		}
@@ -830,6 +834,74 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 		interval := time.Duration(*checkInterval) * time.Minute
 		b.cycle.waitUntil(time.Now().Add(interval))
 		time.Sleep(interval)
+	}
+}
+
+// publish moves the staged builds of every repo live and then applies the
+// release rules to what the repos list, so a member that was not ready is
+// withdrawn before the mirror push can ship it next to the rest of its set. The
+// mode is read once, so a reload in between cannot run a pass without the lock.
+func (b *BuildManager) publish(ctx context.Context) {
+	mode := releaseSetsMode()
+	if mode != releaseModeOff {
+		release := b.releases.hold()
+		defer release()
+	}
+
+	if mode != releaseModeOff {
+		sets := b.releases.currentSets()
+		for _, repo := range repos {
+			dropSuperseded(ctx, repo, sets, mode == releaseModeEnforce)
+		}
+	}
+
+	applied := make([]<-chan struct{}, 0, len(repos))
+	for _, repo := range repos {
+		done, err := movePackagesLive(ctx, repo)
+		if err != nil {
+			log.Errorf("[%s] error moving packages live: %v", repo, err)
+		}
+		applied = append(applied, done)
+	}
+	if !waitAll(ctx, applied...) {
+		return
+	}
+
+	if mode != releaseModeOff {
+		b.releases.passLocked(ctx, mode)
+	}
+}
+
+// dropSuperseded deletes the staged builds of fullRepo that were built for a
+// release Arch has since replaced, and requeues their rows. Without enforce it
+// only logs them.
+func dropSuperseded(ctx context.Context, fullRepo string, sets []releaseSet, enforce bool) {
+	files, err := filepath.Glob(filepath.Join(conf.Basedir.Work, waitingDir, fullRepo, "*.pkg.tar.zst"))
+	if err != nil {
+		log.Warningf("[RS/%s] unable to read %s: %v", fullRepo, waitingDir, err)
+		return
+	}
+	drop, pkgbases := supersededStaged(files, sets)
+	if !enforce {
+		for _, base := range pkgbases {
+			log.Infof("[RS] %s->%s staged build would be dropped, Arch released past it: %s", fullRepo, base, setsOf(base, sets))
+		}
+		return
+	}
+	for _, file := range drop {
+		discardPackage(file)
+	}
+
+	repo, march := splitFullRepo(fullRepo)
+	for _, base := range pkgbases {
+		log.Infof("[RS] %s->%s dropping staged build, Arch released past it: %s", fullRepo, base, setsOf(base, sets))
+		err := db.DBPackage.Update().Where(
+			dbpackage.Pkgbase(base), dbpackage.RepositoryEQ(repo), dbpackage.March(march),
+			dbpackage.StatusEQ(dbpackage.StatusBuilt),
+		).SetStatus(dbpackage.StatusQueued).ClearTagRev().Exec(ctx)
+		if err != nil {
+			log.Errorf("[RS] %s->%s error requeueing a dropped build: %v", fullRepo, base, err)
+		}
 	}
 }
 
@@ -876,6 +948,13 @@ func (b *BuildManager) genQueue(ctx context.Context, up *upstream) ([]*ProtoPack
 		return nil, fmt.Errorf("error scanning for state-files: %w", err)
 	}
 
+	// a member below its target would be dropped at the publish or withdrawn
+	// right after it, and without this rebuilt every cycle while the checkout lags
+	var sets []releaseSet
+	if releaseSetsMode() == releaseModeEnforce {
+		sets = b.releases.currentSets()
+	}
+
 	var pkgbuilds []*ProtoPackage
 	// state files whose pkgbase no longer resolves upstream. Reported once per repo
 	// at the end rather than per package per cycle: the condition is real and worth
@@ -903,6 +982,10 @@ func (b *BuildManager) genQueue(ctx context.Context, up *upstream) ([]*ProtoPack
 		state, err := parseState(string(rawState))
 		if err != nil {
 			log.Warningf("[QG] cannot parse statefile %s: %v", stateFile, err)
+			continue
+		}
+		if belowTarget(state.Pkgbase, state.PkgVer, sets) {
+			log.Debugf("[QG] %s at %s is below a release target, skipping", state.Pkgbase, state.PkgVer)
 			continue
 		}
 

@@ -239,7 +239,7 @@ func TestReleaseWatcherDerive(t *testing.T) { //nolint:paralleltest
 	r := newStateRepo(t)
 	now := time.Now()
 	released := now.Add(-time.Hour)
-	r.commit(authorAlice, released, map[string]string{"extra-x86_64/python": stateLine(setPython, "3.14.1-1")})
+	r.commit(authorAlice, released, map[string]string{"extra-x86_64/python": stateLine(setPython, "3.14.2-1")})
 	r.commit(authorAlice, released.Add(10*time.Second), map[string]string{
 		"extra-any/python-foo": stateLine(setPythonFoo, "2.4-1"),
 	})
@@ -254,7 +254,7 @@ func TestReleaseWatcherDerive(t *testing.T) { //nolint:paralleltest
 	if err := w.derive(t.Context(), idx, now); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{setPython: "3.14.1-1", setPythonFoo: "2.4-1"}
+	want := map[string]string{setPython: "3.14.2-1", setPythonFoo: "2.4-1"}
 	check := func(when string) {
 		t.Helper()
 		sets := w.currentSets()
@@ -575,5 +575,158 @@ func TestRunPass(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// stagedPackage writes a package whose .PKGINFO names pkgbase, or none when
+// pkgbase is empty, into dir.
+func stagedPackage(t *testing.T, dir, file, pkgbase string) string {
+	t.Helper()
+
+	path := filepath.Join(dir, file)
+	members := []tarMember{{Name: "usr/share/doc/README", Content: []byte("doc\n")}}
+	if pkgbase != "" {
+		members = []tarMember{{Name: pkginfoName, Content: pkginfo(Package(file).Name(), pkgbase)}}
+	}
+	writeTestPackage(t, path, members)
+	return path
+}
+
+func TestSupersededStaged(t *testing.T) {
+	t.Parallel()
+
+	const (
+		pyFoo      = "python-foo-1.0-1.1-x86_64.pkg.tar.zst"
+		pyFooDebug = "python-foo-debug-1.0-1.1-x86_64.pkg.tar.zst"
+		pyqt       = "pyqt"
+	)
+	target := func(base, ver string) []releaseSet {
+		return []releaseSet{{Members: map[string]string{base: ver, setPython: "3.14.1-1"}}}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		files     map[string]string // file -> pkgbase in its .PKGINFO
+		sets      []releaseSet
+		wantDrop  []string
+		wantBases []string
+	}{
+		{
+			name:      "built below the target, with its debug package",
+			files:     map[string]string{pyFoo: setPythonFoo, pyFooDebug: setPythonFoo},
+			sets:      target(setPythonFoo, "1.0-2"),
+			wantDrop:  []string{pyFoo, pyFooDebug},
+			wantBases: []string{setPythonFoo},
+		},
+		{
+			name:  "built at the target",
+			files: map[string]string{pyFoo: setPythonFoo, pyFooDebug: setPythonFoo},
+			sets:  target(setPythonFoo, "1.0-1"),
+		},
+		{
+			name: "split package",
+			files: map[string]string{
+				"pyqt6-1.0-1.1-x86_64.pkg.tar.zst":      pyqt,
+				"pyqt6-sip-1.0-1.1-x86_64.pkg.tar.zst":  pyqt,
+				"pyqt6-docs-1.0-1.1-any.pkg.tar.zst":    pyqt,
+				"unrelated-1.0-1.1-x86_64.pkg.tar.zst":  "unrelated",
+				"unreadable-1.0-1.1-x86_64.pkg.tar.zst": "",
+			},
+			sets: target(pyqt, "1.0-2"),
+			wantDrop: []string{
+				"pyqt6-1.0-1.1-x86_64.pkg.tar.zst", "pyqt6-docs-1.0-1.1-any.pkg.tar.zst",
+				"pyqt6-sip-1.0-1.1-x86_64.pkg.tar.zst",
+			},
+			wantBases: []string{pyqt},
+		},
+		{
+			name:  "a file without .PKGINFO is left alone",
+			files: map[string]string{"pyqt6-1.0-1.1-x86_64.pkg.tar.zst": ""},
+			sets:  target("pyqt6", "1.0-2"),
+		},
+		{
+			name:      "epoch below the target",
+			files:     map[string]string{"dmd-1:2.0-1.1-x86_64.pkg.tar.zst": "dmd"},
+			sets:      target("dmd", "1:2.0-2"),
+			wantDrop:  []string{"dmd-1:2.0-1.1-x86_64.pkg.tar.zst"},
+			wantBases: []string{"dmd"},
+		},
+		{
+			name:  "epoch above a target without one",
+			files: map[string]string{"dmd-1:2.0-1.1-x86_64.pkg.tar.zst": "dmd"},
+			sets:  target("dmd", "3.0-1"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			var files []string
+			for file, base := range tc.files {
+				files = append(files, stagedPackage(t, dir, file, base))
+			}
+			slices.Sort(files)
+
+			drop, bases := supersededStaged(files, tc.sets)
+			var got []string
+			for _, f := range drop {
+				got = append(got, filepath.Base(f))
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.wantDrop) {
+				t.Errorf("drop %v, want %v", got, tc.wantDrop)
+			}
+			if !slices.Equal(bases, tc.wantBases) {
+				t.Errorf("pkgbases %v, want %v", bases, tc.wantBases)
+			}
+		})
+	}
+}
+
+// not parallel: withWatchConf mutates the package-level conf
+func TestDropSupersededObserving(t *testing.T) { //nolint:paralleltest
+	withWatchConf(t, "")
+
+	const quux = "python-quux"
+	fullRepo := "extra-" + testMarchV4
+	dir := filepath.Join(conf.Basedir.Work, waitingDir, fullRepo)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staged := stagedPackage(t, dir, quux+"-4.2-1.1-x86_64.pkg.tar.zst", quux)
+
+	dropSuperseded(t.Context(), fullRepo, []releaseSet{{Members: map[string]string{quux: "4.2-2"}}}, false)
+
+	if _, err := os.Stat(staged); err != nil {
+		t.Errorf("an observing publish removed the staged build: %v", err)
+	}
+}
+
+// not parallel: withWatchConf mutates the package-level conf
+func TestHoldDoesNotBlockReaders(t *testing.T) { //nolint:paralleltest
+	withWatchConf(t, "")
+
+	w := newReleaseWatcher(filepath.Join(conf.Basedir.Work, watchDir))
+	w.sets = []releaseSet{setOf("A", "B")}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		release := w.hold()
+		if len(w.currentSets()) != 1 {
+			t.Error("currentSets under hold lost the list")
+		}
+		w.passLocked(t.Context(), releaseModeEnforce)
+		release()
+		w.hold()()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("hold blocked currentSets or passLocked")
+	}
+	if w.result == nil || len(w.result.Sets) != 1 {
+		t.Errorf("passLocked stored %+v", w.result)
 	}
 }

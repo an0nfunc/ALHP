@@ -561,3 +561,25 @@ func (w *releaseWatcher) run(ctx context.Context) {
 		w.pass(ctx, mode)
 	}
 }
+
+// supersededStaged returns the staged files of one waiting directory that belong
+// to a build superseded by a release, and their pkgbases. A file whose pkgbase
+// cannot be read is left for movePackagesLive to judge.
+func supersededStaged(files []string, sets []releaseSet) (drop, pkgbases []string) {
+	for _, file := range files {
+		pkg := Package(file)
+		base, err := pkg.Pkgbase()
+		if err != nil {
+			log.Debugf("[RS] leaving %s staged, pkgbase unreadable: %v", filepath.Base(file), err)
+			continue
+		}
+		if !superseded(base, pkg.Version(), sets) {
+			continue
+		}
+		drop = append(drop, file)
+		if !slices.Contains(pkgbases, base) {
+			pkgbases = append(pkgbases, base)
+		}
+	}
+	return drop, pkgbases
+}

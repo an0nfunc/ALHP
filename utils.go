@@ -428,11 +428,21 @@ func storeDebugPackage(pkg Package, march string) error {
 	return Copy(string(pkg), dest)
 }
 
-func movePackagesLive(ctx context.Context, fullRepo string) error {
+// nothingApplied is the applied channel of a call that queued nothing.
+func nothingApplied() <-chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}
+
+// movePackagesLive copies fullRepo's staged builds into the repo and queues their
+// repo-add. applied is closed once the repo worker wrote them, at once when
+// nothing was queued.
+func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan struct{}, err error) {
 	if _, err := os.Stat(filepath.Join(conf.Basedir.Work, waitingDir, fullRepo)); os.IsNotExist(err) {
-		return nil
+		return nothingApplied(), nil
 	} else if err != nil {
-		return err
+		return nil, err
 	}
 
 	march := strings.Join(strings.Split(fullRepo, "-")[1:], "-")
@@ -440,7 +450,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) error {
 
 	pkgFiles, err := filepath.Glob(filepath.Join(conf.Basedir.Work, waitingDir, fullRepo, "*.pkg.tar.zst"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	toAdd := make([]*ProtoPackage, 0)
@@ -474,7 +484,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) error {
 		}
 		if isDebug {
 			if err := storeDebugPackage(pkg, march); err != nil {
-				return err
+				return nil, err
 			}
 			debugPkgs++
 			discardPackage(file)
@@ -535,7 +545,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) error {
 		// leaves a .sig behind that nothing globs
 		dest := filepath.Join(conf.Basedir.Repo, fullRepo, "os", conf.Arch, filepath.Base(file))
 		if err := Copy(file, dest); err != nil {
-			return err
+			return nil, err
 		}
 		if err := Copy(file+".sig", dest+".sig"); err != nil {
 			// roll the package back out of the repo dir. repoDBHK re-adds anything
@@ -546,7 +556,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) error {
 			}
 			// a copy that failed mid-write leaves a truncated signature behind
 			_ = os.Remove(dest + ".sig")
-			return err
+			return nil, err
 		}
 		discardPackage(file)
 
@@ -559,11 +569,13 @@ func movePackagesLive(ctx context.Context, fullRepo string) error {
 		})
 	}
 
-	if len(toAdd) > 0 {
-		log.Infof("[%s] adding %d (%d with debug) packages", fullRepo, len(toAdd), debugPkgs)
-		buildManager.repoAdd[fullRepo] <- toAdd
+	if len(toAdd) == 0 {
+		return nothingApplied(), nil
 	}
-	return nil
+	log.Infof("[%s] adding %d (%d with debug) packages", fullRepo, len(toAdd), debugPkgs)
+	done := make(chan struct{})
+	buildManager.repoAdd[fullRepo] <- repoAddRequest{pkgs: toAdd, done: done}
+	return done, nil
 }
 
 func packages2slice(pkgs any) []string {
@@ -796,7 +808,7 @@ func syncMarchs(ctx context.Context) error {
 		for _, repo := range conf.Repos {
 			fRepo := fmt.Sprintf("%s-%s", repo, march)
 			repos = append(repos, fRepo)
-			buildManager.repoAdd[fRepo] = make(chan []*ProtoPackage, repoChanBuffer)
+			buildManager.repoAdd[fRepo] = make(chan repoAddRequest, repoChanBuffer)
 			buildManager.repoPurge[fRepo] = make(chan []*ProtoPackage, repoChanBuffer)
 			buildManager.repoFix[fRepo] = make(chan repoDBFix, repoChanBuffer)
 			buildManager.repoWithdraw[fRepo] = make(chan withdrawRequest, repoChanBuffer)
