@@ -710,3 +710,35 @@ func TestClassifySetupErr(t *testing.T) {
 		})
 	}
 }
+
+// not parallel: withConf mutates the package-level conf
+func TestIsBuilt(t *testing.T) { //nolint:paralleltest
+	withConf(t, nil)
+	conf.Basedir.Work = t.TempDir()
+
+	fullRepo := testRepoExt + "-" + testMarchV3
+	dir := filepath.Join(conf.Basedir.Work, waitingDir, fullRepo)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stage := func(file string) {
+		if err := os.WriteFile(filepath.Join(dir, file), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	row := &ProtoPackage{FullRepo: fullRepo, DBPackage: &ent.DBPackage{Packages: []string{testPkgLinux}}}
+
+	stage("linux-lts-6.12.1-1.1-x86_64.pkg.tar.zst")
+	if built, err := row.IsBuilt(); err != nil || built {
+		t.Errorf("a staged linux-lts made linux built: %t, %v", built, err)
+	}
+
+	stage("linux-6.12.1-1.1-x86_64.pkg.tar.zst")
+	if built, err := row.IsBuilt(); err != nil || !built {
+		t.Errorf("a staged linux did not make linux built: %t, %v", built, err)
+	}
+
+	if built, err := (&ProtoPackage{FullRepo: fullRepo}).IsBuilt(); err != nil || built {
+		t.Errorf("a package without a row counted as built: %t, %v", built, err)
+	}
+}

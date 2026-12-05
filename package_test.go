@@ -16,6 +16,7 @@ import (
 const (
 	testBaseRabbitmq   = "rabbitmq"
 	testPkgRabbitmqAdm = "rabbitmqadmin"
+	testPkgLinux       = "linux"
 )
 
 func pkginfo(pkgname, pkgbase string) []byte {
@@ -436,6 +437,39 @@ func TestWaitingMatches(t *testing.T) {
 			packages: []string{testBaseRabbitmq, testPkgRabbitmqAdm},
 			want:     true,
 		},
+		{
+			name:     "another pkgname sharing the prefix",
+			files:    []string{"/w/to_be_moved/extra-x86-64-v3/linux-lts-6.12.1-1.1-x86_64.pkg.tar.zst"},
+			packages: []string{testPkgLinux},
+			want:     false,
+		},
+		{
+			name:     "a debug package of the pkgname",
+			files:    []string{"/w/to_be_moved/extra-x86-64-v3/linux-debug-6.12.1-1.1-x86_64.pkg.tar.zst"},
+			packages: []string{testPkgLinux},
+			want:     false,
+		},
+		{
+			name:     "only the second package of a split row",
+			files:    []string{"/w/to_be_moved/extra-x86-64-v3/pyqt6-sip-1.0-1.1-x86_64.pkg.tar.zst"},
+			packages: []string{"pyqt6", "pyqt6-sip"},
+			want:     true,
+		},
+		{
+			name: "a stray file next to a real one",
+			files: []string{
+				"/w/to_be_moved/extra-x86-64-v3/notes.pkg.tar.zst",
+				artifact,
+			},
+			packages: []string{testPkgRabbitmqAdm},
+			want:     true,
+		},
+		{
+			name:     "an any package",
+			files:    []string{"/w/to_be_moved/extra-x86-64-v3/rabbitmqadmin-1:2.32.0-1-any.pkg.tar.zst"},
+			packages: []string{testPkgRabbitmqAdm},
+			want:     true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -446,5 +480,27 @@ func TestWaitingMatches(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestPackageNameVersion(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		file, name, version string
+	}{
+		{"/r/linux-lts-6.12.1-1.1-x86_64.pkg.tar.zst", "linux-lts", "6.12.1-1.1"},
+		{"/r/rabbitmqadmin-1:2.32.0-1-any.pkg.tar.zst", testPkgRabbitmqAdm, "1:2.32.0-1"},
+		{"/r/notes.pkg.tar.zst", "", ""},
+		{"/r/notes-1.pkg.tar.zst", "", ""},
+		{"/r/notes-1-1.pkg.tar.zst", "", ""},
+		{"", "", ""},
+	} {
+		if got := Package(tc.file).Name(); got != tc.name {
+			t.Errorf("Name(%q) = %q, want %q", tc.file, got, tc.name)
+		}
+		if got := Package(tc.file).Version(); got != tc.version {
+			t.Errorf("Version(%q) = %q, want %q", tc.file, got, tc.version)
+		}
 	}
 }

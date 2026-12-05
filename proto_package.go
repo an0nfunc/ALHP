@@ -1373,10 +1373,10 @@ func (p *ProtoPackage) IsBuilt() (bool, error) {
 		return false, nil
 	}
 
-	matches, err := filepath.Glob(filepath.Join(conf.Basedir.Work, waitingDir, p.FullRepo, p.DBPackage.Packages[0]+"*-x86_64.pkg.tar.zst"))
+	matches, err := filepath.Glob(filepath.Join(conf.Basedir.Work, waitingDir, p.FullRepo, "*.pkg.tar.zst"))
 	if err != nil {
 		return false, err
 	}
 
-	return len(matches) > 0, nil
+	return waitingMatches(matches, p.DBPackage.Packages), nil
 }

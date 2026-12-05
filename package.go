@@ -21,9 +21,17 @@ import (
 
 type Package string
 
+// minPkgFileFields is the dash-separated field count of name-version-release-arch.
+// A file with fewer is not a package file, and its name and version are "" so
+// a stray file in a scanned directory cannot panic the caller.
+const minPkgFileFields = 4
+
 // Name returns package's name
 func (pkg Package) Name() string {
 	fNameSplit := strings.Split(filepath.Base(string(pkg)), "-")
+	if len(fNameSplit) < minPkgFileFields {
+		return ""
+	}
 	return strings.Join(fNameSplit[:len(fNameSplit)-3], "-")
 }
 
@@ -74,6 +82,9 @@ func (pkg Package) FullRepo() *string {
 // Version returns version extracted from package
 func (pkg Package) Version() string {
 	fNameSplit := strings.Split(filepath.Base(string(pkg)), "-")
+	if len(fNameSplit) < minPkgFileFields {
+		return ""
+	}
 	return strings.Join(fNameSplit[len(fNameSplit)-3:len(fNameSplit)-1], "-")
 }
 
