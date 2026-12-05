@@ -76,8 +76,14 @@ type BuildManager struct {
 	// DBs declare. Rebuilt with sonameIndex and for the same reason: it
 	// describes one snapshot. Guarded by alpmMutex.
 	versionBounds boundIndex
-	building      []*ProtoPackage
-	buildingLock  *sync.RWMutex
+	// depIndex resolves the dependencies release sets are linked by. Not
+	// guarded by alpmMutex, which syncWorker holds for the whole chroot
+	// refresh, because the release watcher must never wait on it. A failed
+	// rebuild keeps the previous index: a stale one still links what it knows,
+	// where none would stop the watcher deriving sets at all.
+	depIndex     atomic.Pointer[depIndex]
+	building     []*ProtoPackage
+	buildingLock *sync.RWMutex
 	// stopped closes admission once shutdown starts. Guarded by buildingLock,
 	// which is what orders it against buildWG.Add; see waitForBuilds.
 	stopped     bool
@@ -387,6 +393,13 @@ func (b *BuildManager) refreshSyncIndexes() {
 		bounds = nil
 	}
 	b.versionBounds = bounds
+
+	deps, err := collectDepIndex(alpmHandle)
+	if err != nil {
+		log.Warningf("error collecting dependency index, keeping the previous one: %v", err)
+		return
+	}
+	b.depIndex.Store(deps)
 }
 
 // provided returns the soname index for the sync DB snapshot in use.

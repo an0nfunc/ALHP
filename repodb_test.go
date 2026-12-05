@@ -1,6 +1,11 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
+	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -132,5 +137,218 @@ func TestDiffRepoDB(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// descEntry renders one desc file the way repo-add writes it. An empty base
+// leaves %BASE% out.
+func descEntry(filename, name, base, version string) string {
+	out := "%FILENAME%\n" + filename + "\n\n%NAME%\n" + name + "\n\n"
+	if base != "" {
+		out += "%BASE%\n" + base + "\n\n"
+	}
+	return out + "%VERSION%\n" + version + "\n\n%DEPENDS%\nglibc\n\n"
+}
+
+func TestParseRepoDBListing(t *testing.T) {
+	t.Parallel()
+
+	const fullRepo = "extra-x86-64-v3"
+	out := descEntry("qt6-base-6.10.1-1.1-x86_64.pkg.tar.zst", "qt6-base", "qt6-base", "6.10.1-1.1") +
+		descEntry("qt6-xcb-private-headers-6.10.1-1.1-x86_64.pkg.tar.zst", "qt6-xcb-private-headers", "qt6-base", "6.10.1-1.1") +
+		descEntry(fileOther, "other", "", "1.0-1.1") +
+		descEntry("ldc-3:1.42.0-1.1-x86_64.pkg.tar.zst", "ldc", "ldc", "3:1.42.0-1.1")
+
+	want := []listedPkg{
+		{Name: "qt6-base", Base: "qt6-base", Version: "6.10.1-1.1",
+			Filename: "qt6-base-6.10.1-1.1-x86_64.pkg.tar.zst", FullRepo: fullRepo},
+		{Name: "qt6-xcb-private-headers", Base: "qt6-base", Version: "6.10.1-1.1",
+			Filename: "qt6-xcb-private-headers-6.10.1-1.1-x86_64.pkg.tar.zst", FullRepo: fullRepo},
+		{Name: "other", Base: "other", Version: "1.0-1.1", Filename: fileOther, FullRepo: fullRepo},
+		{Name: "ldc", Base: "ldc", Version: "3:1.42.0-1.1",
+			Filename: "ldc-3:1.42.0-1.1-x86_64.pkg.tar.zst", FullRepo: fullRepo},
+	}
+	if got := parseRepoDBListing(out, fullRepo); !slices.Equal(got, want) {
+		t.Errorf("got %+v\nwant %+v", got, want)
+	}
+	if got := parseRepoDBListing("", fullRepo); len(got) != 0 {
+		t.Errorf("empty input: got %+v", got)
+	}
+}
+
+// withRepoConf points conf at a temporary repo dir. Callers must not run in
+// parallel with each other.
+func withRepoConf(t *testing.T, repos ...string) {
+	t.Helper()
+
+	withConf(t, nil)
+	conf.Arch, conf.Repos = "x86_64", repos
+	conf.Basedir.Repo = t.TempDir()
+}
+
+// writeRepoDB writes a repo database as a plain tar at repoDBPath(fullRepo), with
+// one desc member per entry.
+func writeRepoDB(t *testing.T, fullRepo string, entries map[string]string) {
+	t.Helper()
+
+	var db bytes.Buffer
+	tw := tar.NewWriter(&db)
+	for _, dir := range slices.Sorted(maps.Keys(entries)) {
+		if err := tw.WriteHeader(&tar.Header{Name: dir + "/", Mode: 0o755, Typeflag: tar.TypeDir}); err != nil {
+			t.Fatal(err)
+		}
+		desc := entries[dir]
+		hdr := &tar.Header{Name: dir + "/desc", Mode: 0o644, Size: int64(len(desc)), Typeflag: tar.TypeReg}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(desc)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeRepoDBRaw(t, fullRepo, db.Bytes())
+}
+
+// writeRepoDBRaw replaces the database of fullRepo with arbitrary content.
+func writeRepoDBRaw(t *testing.T, fullRepo string, content []byte) {
+	t.Helper()
+
+	path := repoDBPath(fullRepo)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func listingNames(pkgs []listedPkg) []string {
+	out := make([]string, 0, len(pkgs))
+	for _, p := range pkgs {
+		out = append(out, p.FullRepo+"/"+p.Name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// not parallel: withRepoConf mutates the package-level conf
+func TestReadRepoListing(t *testing.T) { //nolint:paralleltest
+	const fullRepo = "core-x86-64-v3"
+	twoPkgs := map[string]string{
+		"nettle-3.10-1.1": descEntry("nettle-3.10-1.1-x86_64.pkg.tar.zst", "nettle", "nettle", "3.10-1.1"),
+		"gmp-6.3.0-2.1":   descEntry("gmp-6.3.0-2.1-x86_64.pkg.tar.zst", "gmp", "gmp", "6.3.0-2.1"),
+	}
+
+	for _, tc := range []struct {
+		name    string
+		setup   func(t *testing.T)
+		want    []string
+		wantErr bool
+	}{
+		{name: "no database", setup: func(*testing.T) {}},
+		{name: "database without members", setup: func(t *testing.T) {
+			t.Helper()
+			writeRepoDB(t, fullRepo, nil)
+		}},
+		{name: "two packages", setup: func(t *testing.T) {
+			t.Helper()
+			writeRepoDB(t, fullRepo, twoPkgs)
+		}, want: []string{fullRepo + "/gmp", fullRepo + "/nettle"}},
+		{name: "random bytes", setup: func(t *testing.T) {
+			t.Helper()
+			writeRepoDBRaw(t, fullRepo, []byte("\x8f\x02this is not an archive of any kind\x00\x17"))
+		}, wantErr: true},
+		{name: "zero bytes", setup: func(t *testing.T) {
+			t.Helper()
+			writeRepoDBRaw(t, fullRepo, nil)
+		}, wantErr: true},
+		{name: "directory in place of the database", setup: func(t *testing.T) {
+			t.Helper()
+			if err := os.MkdirAll(repoDBPath(fullRepo), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, wantErr: true},
+	} {
+		withRepoConf(t)
+		tc.setup(t)
+
+		got, err := readRepoListing(t.Context(), fullRepo)
+		switch {
+		case tc.wantErr && err == nil:
+			t.Errorf("%s: got %+v, want an error", tc.name, got)
+		case !tc.wantErr && err != nil:
+			t.Errorf("%s: %v", tc.name, err)
+		case !slices.Equal(listingNames(got), tc.want):
+			t.Errorf("%s: got %v, want %v", tc.name, listingNames(got), tc.want)
+		}
+	}
+}
+
+// not parallel: withRepoConf mutates the package-level conf
+func TestReadMarchListing(t *testing.T) { //nolint:paralleltest
+	const (
+		base = "qt6-base"
+		core = "core-" + testMarchV3
+		ext  = "extra-" + testMarchV3
+	)
+	splitPkgs := map[string]string{
+		"qt6-base-6.10.1-1.1": descEntry("qt6-base-6.10.1-1.1-x86_64.pkg.tar.zst", base, base, "6.10.1-1.1"),
+		"qt6-xcb-private-headers-6.10.1-1.1": descEntry("qt6-xcb-private-headers-6.10.1-1.1-x86_64.pkg.tar.zst",
+			"qt6-xcb-private-headers", base, "6.10.1-1.1"),
+	}
+
+	for _, tc := range []struct {
+		name    string
+		dbs     map[string]map[string]string
+		corrupt string
+		want    []string
+	}{
+		{
+			name: "one repo missing",
+			dbs:  map[string]map[string]string{ext: splitPkgs},
+			want: []string{ext + "/qt6-base", ext + "/qt6-xcb-private-headers"},
+		},
+		{
+			name: "pkgbase in two repos",
+			dbs: map[string]map[string]string{
+				core: {"qt6-base-6.10.0-1.1": descEntry("qt6-base-6.10.0-1.1-x86_64.pkg.tar.zst", base, base, "6.10.0-1.1")},
+				ext:  splitPkgs,
+			},
+			want: []string{core + "/qt6-base", ext + "/qt6-base", ext + "/qt6-xcb-private-headers"},
+		},
+		{
+			name:    "one repo corrupt",
+			dbs:     map[string]map[string]string{core: splitPkgs},
+			corrupt: ext,
+		},
+	} {
+		withRepoConf(t, "core", "extra")
+		for fullRepo, entries := range tc.dbs {
+			writeRepoDB(t, fullRepo, entries)
+		}
+		if tc.corrupt != "" {
+			writeRepoDBRaw(t, tc.corrupt, []byte("\x8f\x02corrupt"))
+		}
+
+		got, err := readMarchListing(t.Context(), testMarchV3)
+		if tc.corrupt != "" {
+			if err == nil {
+				t.Errorf("%s: got %v, want an error", tc.name, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if len(got) != 1 {
+			t.Errorf("%s: got %v, want one pkgbase", tc.name, got)
+		}
+		if names := listingNames(got[base]); !slices.Equal(names, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, names, tc.want)
+		}
 	}
 }

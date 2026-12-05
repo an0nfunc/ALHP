@@ -28,7 +28,8 @@ import (
 //
 // What is classified is what the repo databases list, not the DBPackage rows,
 // because the databases are what users get and the rows can disagree with them
-// (a repo-add that did not apply, a purge still queued). Nothing here does IO.
+// (a repo-add that did not apply, a purge still queued). Apart from building
+// the dependency index from the sync DBs, nothing here does IO.
 
 // stableChange is one change to a state file in a stable repo of state.git.
 type stableChange struct {
@@ -96,6 +97,37 @@ func (d *depIndex) add(pkgbase, pkgname string, provides, depends []string) {
 	for _, dep := range depends {
 		addTo(d.deps, pkgbase, depName(dep))
 	}
+}
+
+// collectDepIndex builds the index from all registered sync DBs.
+// Callers must hold buildManager.alpmMutex.
+func collectDepIndex(h *alpm.Handle) (*depIndex, error) {
+	dbs, err := h.SyncDBs()
+	if err != nil {
+		return nil, err
+	}
+
+	idx := newDepIndex()
+	for _, db := range dbs.Slice() {
+		err := db.PkgCache().ForEach(func(pkg alpm.IPackage) error {
+			depends := append(depNames(pkg.Depends()), depNames(pkg.OptionalDepends())...)
+			idx.add(cmp.Or(pkg.Base(), pkg.Name()), pkg.Name(), depNames(pkg.Provides()), depends)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return idx, nil
+}
+
+func depNames(deps alpm.IDependList) []string {
+	list := deps.Slice()
+	out := make([]string, 0, len(list))
+	for _, dep := range list {
+		out = append(out, dep.Name)
+	}
+	return out
 }
 
 func (d *depIndex) pkgbaseOf(pkgname string) (string, bool) {

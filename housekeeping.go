@@ -693,10 +693,12 @@ func diffRepoDB(fullRepo string, listed map[string]string, diskFiles map[string]
 	return fix, orphans
 }
 
-// fields of a repo db desc entry that repoDBEntries cares about
+// fields of a repo db desc entry that repoDBEntries and parseRepoDBListing read
 const (
 	dbDescFilename = "%FILENAME%"
 	dbDescName     = "%NAME%"
+	dbDescBase     = "%BASE%"
+	dbDescVersion  = "%VERSION%"
 )
 
 const (
@@ -753,6 +755,95 @@ func parseRepoDBDesc(out string) map[string]string {
 	flush()
 
 	return entries
+}
+
+// parseRepoDBListing reads the entries of concatenated desc files. An entry
+// without %BASE% is its own pkgbase.
+func parseRepoDBListing(out, fullRepo string) []listedPkg {
+	var pkgs []listedPkg
+	cur := listedPkg{FullRepo: fullRepo}
+	flush := func() {
+		if cur.Name != "" && cur.Filename != "" {
+			if cur.Base == "" {
+				cur.Base = cur.Name
+			}
+			pkgs = append(pkgs, cur)
+		}
+		cur = listedPkg{FullRepo: fullRepo}
+	}
+
+	lines := strings.Split(out, "\n")
+	for i, line := range lines {
+		if i+1 >= len(lines) {
+			break
+		}
+		switch line {
+		case dbDescFilename:
+			flush()
+			cur.Filename = lines[i+1]
+		case dbDescName:
+			cur.Name = lines[i+1]
+		case dbDescBase:
+			cur.Base = lines[i+1]
+		case dbDescVersion:
+			cur.Version = lines[i+1]
+		}
+	}
+	flush()
+
+	return pkgs
+}
+
+// readRepoListing lists the entries of a repo database. A database that does
+// not exist yet lists nothing, but one that exists and cannot be read is an
+// error, so a corrupt database never passes for an empty one. repoDBEntries'
+// rule cannot tell the two apart: bsdtar answers a corrupt file the way it
+// answers an empty archive, and lists a zero-byte file as an empty archive.
+func readRepoListing(ctx context.Context, fullRepo string) ([]listedPkg, error) {
+	dbFile := repoDBPath(fullRepo)
+	stat, err := os.Stat(dbFile)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !stat.Mode().IsRegular() || stat.Size() == 0 {
+		return nil, fmt.Errorf("%s is not a readable database", dbFile)
+	}
+
+	members, err := exec.CommandContext(ctx, "bsdtar", "-tf", dbFile).Output()
+	if err != nil {
+		return nil, fmt.Errorf("error listing %s: %w", dbFile, err)
+	}
+	if !slices.ContainsFunc(strings.Split(string(members), "\n"), func(m string) bool {
+		return strings.HasSuffix(m, "/desc")
+	}) {
+		return nil, nil
+	}
+
+	out, err := exec.CommandContext(ctx, "bsdtar", "-xOf", dbFile, "*/desc").Output()
+	if err != nil {
+		return nil, fmt.Errorf("error reading %s: %w", dbFile, err)
+	}
+	return parseRepoDBListing(string(out), fullRepo), nil
+}
+
+// readMarchListing lists every repo of one march by pkgbase. One unreadable
+// database makes the whole march unreadable, because a member it would have
+// listed would otherwise count as absent.
+func readMarchListing(ctx context.Context, march string) (marchListing, error) {
+	listing := make(marchListing)
+	for _, repo := range conf.Repos {
+		pkgs, err := readRepoListing(ctx, repo+"-"+march)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range pkgs {
+			listing[p.Base] = append(listing[p.Base], p)
+		}
+	}
+	return listing, nil
 }
 
 func logHK(ctx context.Context) error {
