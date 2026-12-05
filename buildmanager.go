@@ -343,7 +343,7 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 						doneQLock.Lock()
 						doneQ = append(doneQ, pkg)
 						doneQLock.Unlock()
-						b.metrics.queueSize.WithLabelValues(pkg.FullRepo, "queued").Dec()
+						b.metrics.queueSize.WithLabelValues(pkg.metricRepo(), "queued").Dec()
 						continue
 					}
 
@@ -384,17 +384,17 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 				b.buildWG.Add(1)
 				b.buildingLock.Unlock()
 				queueNoMatch = false
-				b.metrics.queueSize.WithLabelValues(pkg.FullRepo, "queued").Dec()
-				b.metrics.queueSize.WithLabelValues(pkg.FullRepo, "building").Inc()
+				b.metrics.queueSize.WithLabelValues(pkg.metricRepo(), "queued").Dec()
+				b.metrics.queueSize.WithLabelValues(pkg.metricRepo(), "building").Inc()
 
 				go func(pkg *ProtoPackage) {
 					defer b.buildWG.Done()
 					dur, err := pkg.build(ctx, upstr)
-					b.metrics.queueSize.WithLabelValues(pkg.FullRepo, "building").Dec()
+					b.metrics.queueSize.WithLabelValues(pkg.metricRepo(), "building").Dec()
 					switch {
 					case err == nil:
 						log.Infof("[Q] build successful: %s->%s (%s)", pkg.FullRepo, pkg.Pkgbase, dur)
-						b.metrics.queueSize.WithLabelValues(pkg.FullRepo, "built").Inc()
+						b.metrics.queueSize.WithLabelValues(pkg.metricRepo(), "built").Inc()
 					case ctx.Err() != nil:
 						// A SIGTERM says nothing about the package, so it must not delete
 						// the published build, for the same reason build()'s isolation-setup
@@ -406,7 +406,10 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 							pkg.FullRepo, pkg.Pkgbase)
 					case !errors.Is(err, ErrorNotEligible):
 						log.Warningf("[Q] error building package %s->%s in %s: %s", pkg.FullRepo, pkg.Pkgbase, dur, err)
-						b.repoPurge[pkg.FullRepo] <- []*ProtoPackage{pkg}
+						// a failed pre-build says nothing about the published package
+						if pkg.level.stable() {
+							b.repoPurge[pkg.FullRepo] <- []*ProtoPackage{pkg}
+						}
 					}
 					doneQLock.Lock()
 					b.buildingLock.Lock()
@@ -1416,7 +1419,7 @@ func (b *BuildManager) genQueue(ctx context.Context, up *upstream) ([]*ProtoPack
 				log.Warningf("[QG] error updating dbpackage %s: %v", state.Pkgbase, err)
 			}
 			pkgbuilds = append(pkgbuilds, pkg)
-			b.metrics.queueSize.WithLabelValues(pkg.FullRepo, "queued").Inc()
+			b.metrics.queueSize.WithLabelValues(pkg.metricRepo(), "queued").Inc()
 		}
 	}
 

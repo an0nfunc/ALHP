@@ -95,6 +95,8 @@ type ProtoPackage struct {
 	// stagedFile is the waiting dir file PkgFiles was copied from. Set only on
 	// what movePackagesLive queues, one file per package.
 	stagedFile string
+	// level is where the build runs and where its results go; nil is stable.
+	level *level
 }
 
 var (
@@ -195,7 +197,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	}
 	defer func() {
 		log.Debugf("removing chroot %s", chroot)
-		err := cleanBuildDir(buildFolder, filepath.Join(conf.Basedir.Work, chrootDir, chroot))
+		err := cleanBuildDir(buildFolder, filepath.Join(conf.Basedir.Work, p.level.chrootBase(), chroot))
 		if err != nil {
 			log.Errorf("error removing builddir %s and chroot %s: %v", buildFolder, chroot, err)
 		}
@@ -255,11 +257,13 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	if Contains(p.Srcinfo.MakeDepends, "ghc") || Contains(p.Srcinfo.MakeDepends, "haskell-ghc") ||
 		Contains(p.Srcinfo.Depends, "ghc") || Contains(p.Srcinfo.Depends, "haskell-ghc") {
 		p.DBPackage = p.DBPackage.Update().SetStatus(dbpackage.StatusSkipped).SetSkipReason("haskell").SetTagRev(p.State.TagRev).SaveX(ctx)
-		buildManager.repoPurge[p.FullRepo] <- []*ProtoPackage{p}
+		if p.level.stable() {
+			buildManager.repoPurge[p.FullRepo] <- []*ProtoPackage{p}
+		}
 		return time.Since(start), ErrorNotEligible
 	}
 
-	isLatest, local, syncVersion, err := p.isMirrorLatest(alpmHandle)
+	isLatest, local, syncVersion, err := p.isMirrorLatest(p.level.handle())
 	if err != nil {
 		var multipleStateFilesError MultipleStateFilesError
 		var unableToSatisfyError UnableToSatisfyError
@@ -327,7 +331,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		}
 		// counted before the branch below, so the attempt that most conclusively
 		// could not be verified is not the one the counter misses
-		buildManager.metrics.boundRewritesRefused.WithLabelValues(p.FullRepo).Inc()
+		buildManager.metrics.boundRewritesRefused.WithLabelValues(p.metricRepo()).Inc()
 		if errors.Is(err, errPkgbuildDirty) {
 			// Neither the original nor a proven rewrite, so building it would
 			// publish something nothing has vetted. Wrapped in ErrorNotEligible so
@@ -441,7 +445,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		// package and hang it again on the next pass
 		cause := context.Cause(buildCtx)
 		if metric, skipReason, killed := killReason(cause); killed {
-			buildManager.metrics.buildsKilled.WithLabelValues(p.FullRepo, metric).Inc()
+			buildManager.metrics.buildsKilled.WithLabelValues(p.metricRepo(), metric).Inc()
 			if fErr := p.recordFailedBuild(ctx, start, out.String(), skipReason); fErr != nil {
 				return time.Since(start), fErr
 			}
@@ -495,7 +499,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		return time.Since(start), fmt.Errorf("error scanning builddir for artifacts: %w", err)
 	}
 
-	staged, err := stageArtifacts(copyFiles, filepath.Join(conf.Basedir.Work, waitingDir, p.FullRepo))
+	staged, err := stageArtifacts(copyFiles, p.level.targetDir(p.FullRepo))
 	if err != nil {
 		return time.Since(start), err
 	}
@@ -504,8 +508,8 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	// the build itself succeeded, so any log from an earlier failure is stale.
 	// Removed before the soname check below, which can return early: leaving it
 	// behind lets logHK requeue the package and undo that check's escalation.
-	if _, err := os.Stat(filepath.Join(conf.Basedir.Repo, logDir, p.March, p.Pkgbase+".log")); err == nil {
-		err := os.Remove(filepath.Join(conf.Basedir.Repo, logDir, p.March, p.Pkgbase+".log"))
+	if _, err := os.Stat(filepath.Join(p.level.logDir(p.March), p.Pkgbase+".log")); err == nil {
+		err := os.Remove(filepath.Join(p.level.logDir(p.March), p.Pkgbase+".log"))
 		if err != nil {
 			// the caller purges the published version, so a staged build left
 			// here would be published by the next cycle as if it had succeeded
@@ -544,8 +548,8 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		}
 
 		buildManager.alpmMutex.Lock()
-		provided := buildManager.sonameIndex
-		stale, staleErr := staleAgainstDeps(scan, p.srcinfoDepends(), alpmHandle, provided)
+		provided := p.level.provided()
+		stale, staleErr := staleAgainstDeps(scan, p.srcinfoDepends(), p.level.handle(), provided)
 		buildManager.alpmMutex.Unlock()
 
 		switch {
@@ -581,7 +585,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	// the artifact is what ALHP ships today, so withholding it would cost users a
 	// package to fix nothing
 	if n := p.checkArtifactBounds(); n > 0 {
-		buildManager.metrics.defeatedBoundEntries.WithLabelValues(p.FullRepo, "artifact").Add(float64(n))
+		buildManager.metrics.defeatedBoundEntries.WithLabelValues(p.metricRepo(), "artifact").Add(float64(n))
 	}
 
 	updatePkg := p.DBPackage.Update().
@@ -609,10 +613,10 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 // recordFailedBuild writes the build log to the log directory and marks the package
 // as failed. skipReason is kept for operator visibility; an empty value clears it.
 func (p *ProtoPackage) recordFailedBuild(ctx context.Context, start time.Time, buildLog, skipReason string) error {
-	if err := os.MkdirAll(filepath.Join(conf.Basedir.Repo, logDir, p.March), 0o755); err != nil {
+	if err := os.MkdirAll(p.level.logDir(p.March), 0o755); err != nil {
 		return fmt.Errorf("error creating logdir: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(conf.Basedir.Repo, logDir, p.March, p.Pkgbase+".log"), //nolint:gosec
+	if err := os.WriteFile(filepath.Join(p.level.logDir(p.March), p.Pkgbase+".log"), //nolint:gosec
 		[]byte(strings.ToValidUTF8(buildLog, "")), 0o644); err != nil {
 		return fmt.Errorf("error writing to logdir: %w", err)
 	}
@@ -1065,8 +1069,9 @@ func (p *ProtoPackage) isAvailable(ctx context.Context, h *alpm.Handle) bool {
 	case p.DBPackage != nil && len(p.DBPackage.Packages) > 0:
 		pkg, err = dbs.FindSatisfier(p.DBPackage.Packages[0])
 	default:
-		cmd := exec.CommandContext(ctx, "unbuffer", "pacsift", "--exact", "--base="+p.Pkgbase, "--repo="+p.Repo.String(), //nolint:gosec
-			"--sysroot="+filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot))
+		cmd := exec.CommandContext(ctx, "unbuffer", "pacsift", "--exact", "--base="+p.Pkgbase, //nolint:gosec
+			"--repo="+p.level.syncDBName(p.Repo.String()),
+			"--sysroot="+filepath.Join(conf.Basedir.Work, p.level.chrootBase(), pristineChroot))
 		var res []byte
 		res, err = cmd.Output()
 		if err != nil {
@@ -1113,8 +1118,8 @@ func (p *ProtoPackage) isAvailable(ctx context.Context, h *alpm.Handle) bool {
 		return false
 	}
 
-	if pkg.DB().Name() != p.Repo.String() || pkg.Base() != p.Pkgbase {
-		log.Debugf("%s: repo (%s!=%s) or pkgbase (%s!=%s) does not match", p.Pkgbase, pkg.DB().Name(), p.Repo.String(), pkg.Base(), p.Pkgbase)
+	if want := p.level.syncDBName(p.Repo.String()); pkg.DB().Name() != want || pkg.Base() != p.Pkgbase {
+		log.Debugf("%s: repo (%s!=%s) or pkgbase (%s!=%s) does not match", p.Pkgbase, pkg.DB().Name(), want, pkg.Base(), p.Pkgbase)
 		return false
 	}
 
@@ -1146,21 +1151,7 @@ func (p *ProtoPackage) GitVersion(h *alpm.Handle) (string, error) {
 
 	stateFiles, _ := Glob(filepath.Join(conf.Basedir.Work, stateDir, "**/"+p.Pkgbase))
 
-	var fStateFiles []string
-	for _, stateFile := range stateFiles {
-		_, subRepo, _, err := stateFileMeta(stateFile)
-		if err != nil {
-			continue
-		}
-
-		if subRepo != nil {
-			continue
-		}
-
-		if !Contains(fStateFiles, stateFile) {
-			fStateFiles = append(fStateFiles, stateFile)
-		}
-	}
+	fStateFiles := depStateFiles(stateFiles, p.level)
 
 	if len(fStateFiles) > 1 {
 		log.Infof("%s: multiple statefiles found, try resolving from mirror", p.Pkgbase)
@@ -1177,12 +1168,16 @@ func (p *ProtoPackage) GitVersion(h *alpm.Handle) (string, error) {
 		}
 
 		for _, stateFile := range fStateFiles {
-			repo, _, _, err := stateFileMeta(stateFile)
+			repo, subRepo, _, err := stateFileMeta(stateFile)
 			if err != nil {
 				continue
 			}
 
-			if iPackage.DB().Name() == repo {
+			fileLevel := &level{}
+			if subRepo != nil {
+				fileLevel.name = *subRepo
+			}
+			if iPackage.DB().Name() == fileLevel.syncDBName(repo) {
 				fStateFiles = []string{stateFile}
 				break
 			}
@@ -1281,7 +1276,8 @@ func (p *ProtoPackage) genSrcinfo(ctx context.Context) error {
 }
 
 func (p *ProtoPackage) findPkgFiles() error {
-	pkgs, err := os.ReadDir(filepath.Join(conf.Basedir.Repo, p.FullRepo, "os", conf.Arch))
+	dir := p.level.filesDir(p.FullRepo)
+	pkgs, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
@@ -1305,7 +1301,7 @@ func (p *ProtoPackage) findPkgFiles() error {
 			matches := rePkgFile.FindStringSubmatch(file.Name())
 
 			if len(matches) > 1 && Contains(realPkgs, matches[1]) {
-				fPkg = append(fPkg, filepath.Join(conf.Basedir.Repo, p.FullRepo, "os", conf.Arch, file.Name()))
+				fPkg = append(fPkg, filepath.Join(dir, file.Name()))
 			}
 		}
 	}
@@ -1319,13 +1315,14 @@ func (p *ProtoPackage) toDBPackage(ctx context.Context, create bool) error {
 		return nil
 	}
 
-	dbPkg, err := db.DBPackage.Query().Where(
+	client := p.level.client()
+	dbPkg, err := client.DBPackage.Query().Where(
 		dbpackage.Pkgbase(p.Pkgbase),
 		dbpackage.March(p.March),
 		dbpackage.RepositoryEQ(p.Repo),
 	).Only(ctx)
 	if err != nil && ent.IsNotFound(err) && create {
-		dbPkg, err = db.DBPackage.Create().
+		dbPkg, err = client.DBPackage.Create().
 			SetPkgbase(p.Pkgbase).
 			SetMarch(p.March).
 			SetRepository(p.Repo).
@@ -1376,6 +1373,7 @@ func (p *ProtoPackage) isMirrorLatest(h *alpm.Handle) (latest bool, foundPkg *al
 		svn2gitVer, err := (&ProtoPackage{ //nolint:exhaustruct
 			Pkgbase: pkg.Base(),
 			March:   p.March,
+			level:   p.level,
 		}).GitVersion(h)
 		if err != nil {
 			return false, nil, "", err
@@ -1396,8 +1394,20 @@ func (p *ProtoPackage) isMirrorLatest(h *alpm.Handle) (latest bool, foundPkg *al
 	return true, nil, "", nil
 }
 
+// PkgbaseEquals compares queue entries. The sensitive form tells levels apart,
+// since one pkgbase is often in a testing and a staging repo at once.
 func (p *ProtoPackage) PkgbaseEquals(p2 *ProtoPackage, marchSensitive bool) bool {
-	return (marchSensitive && (p.Pkgbase == p2.Pkgbase && p.FullRepo == p2.FullRepo)) || (!marchSensitive && p.Pkgbase == p2.Pkgbase)
+	return (marchSensitive && (p.Pkgbase == p2.Pkgbase && p.FullRepo == p2.FullRepo && p.level.String() == p2.level.String())) ||
+		(!marchSensitive && p.Pkgbase == p2.Pkgbase)
+}
+
+// metricRepo is the repo label of the build's metrics: FullRepo for stable, so
+// those series do not change, <repo>-<level>-<march> otherwise.
+func (p *ProtoPackage) metricRepo() string {
+	if p.level.stable() {
+		return p.FullRepo
+	}
+	return p.Repo.String() + "-" + p.level.name + "-" + p.March
 }
 
 func (p *ProtoPackage) IsBuilt() (bool, error) {
@@ -1405,7 +1415,7 @@ func (p *ProtoPackage) IsBuilt() (bool, error) {
 		return false, nil
 	}
 
-	matches, err := filepath.Glob(filepath.Join(conf.Basedir.Work, waitingDir, p.FullRepo, "*.pkg.tar.zst"))
+	matches, err := filepath.Glob(filepath.Join(p.level.targetDir(p.FullRepo), "*.pkg.tar.zst"))
 	if err != nil {
 		return false, err
 	}

@@ -140,7 +140,7 @@ func buildCommand(ctx context.Context, p *ProtoPackage, buildID, makepkgFile str
 		makechrootpkgBin, "-c",
 		"-D", filepath.Join(conf.Basedir.Work, makepkgDir),
 		"-l", chrootName(buildID),
-		"-r", filepath.Join(conf.Basedir.Work, chrootDir),
+		"-r", filepath.Join(conf.Basedir.Work, p.level.chrootBase()),
 		"--", "-m", "--noprogressbar",
 		"--config", filepath.Join(conf.Basedir.Work, makepkgDir, fmt.Sprintf(makepkgFile, p.March)),
 	}

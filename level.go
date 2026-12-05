@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"github.com/Jguer/go-alpm/v2"
 	"path/filepath"
 	"slices"
+	"somegit.dev/ALHP/ALHP.GO/ent"
 	"time"
 )
 
@@ -27,10 +29,71 @@ const (
 // so a ProtoPackage that sets none builds for the published repos.
 type level struct {
 	name string
+	// the level's package table, sync handle and soname index; nil until the
+	// level is set up, and never read for stable, which uses the globals
+	entClient   *ent.Client
+	syncHandle  *alpm.Handle
+	sonameIndex providedSonames
 }
 
 func (l *level) stable() bool {
 	return l == nil || l.name == ""
+}
+
+func (l *level) String() string {
+	if l.stable() {
+		return ""
+	}
+	return l.name
+}
+
+func (l *level) client() *ent.Client {
+	if l.stable() {
+		return db
+	}
+	return l.entClient
+}
+
+func (l *level) handle() *alpm.Handle {
+	if l.stable() {
+		return alpmHandle
+	}
+	return l.syncHandle
+}
+
+// provided is the soname index of the level's sync DBs. Callers hold
+// alpmMutex, as for buildManager.sonameIndex.
+func (l *level) provided() providedSonames {
+	if l.stable() {
+		return buildManager.sonameIndex
+	}
+	return l.sonameIndex
+}
+
+// depStateFiles narrows the state files found for one pkgbase to those of the
+// first level in l.order() that has any, deduplicated. A file's level is its
+// sub-repo; sub-repos outside the order (unstable, i686) never count.
+func depStateFiles(files []string, l *level) []string {
+	byLevel := make(map[string][]string)
+	for _, file := range files {
+		_, subRepo, _, err := stateFileMeta(file)
+		if err != nil {
+			continue
+		}
+		name := ""
+		if subRepo != nil {
+			name = *subRepo
+		}
+		if !slices.Contains(byLevel[name], file) {
+			byLevel[name] = append(byLevel[name], file)
+		}
+	}
+	for _, name := range l.order() {
+		if len(byLevel[name]) > 0 {
+			return byLevel[name]
+		}
+	}
+	return nil
 }
 
 // stateDir is the state.git directory of repo at this level.

@@ -148,3 +148,94 @@ func TestPrebuildConfig(t *testing.T) { //nolint:paralleltest
 		}
 	}
 }
+
+func TestDepStateFiles(t *testing.T) {
+	t.Parallel()
+
+	const (
+		stableCore = "/state/core-x86_64/foo"
+		stableExt  = "/state/extra-x86_64/foo"
+		inTesting  = "/state/core-testing-x86_64/foo"
+		inStaging  = "/state/core-staging-x86_64/foo"
+		inKDE      = "/state/kde-unstable-x86_64/foo"
+	)
+	stagingLevel, testingLevel := &level{name: levelStaging}, &level{name: levelTesting}
+
+	tests := []struct {
+		name  string
+		files []string
+		view  *level
+		want  []string
+	}{
+		{"only staging, from staging", []string{inStaging}, stagingLevel, []string{inStaging}},
+		{"only staging, from testing", []string{inStaging}, testingLevel, nil},
+		{"only staging, from stable", []string{inStaging}, nil, nil},
+		{"staging and testing, from staging", []string{inTesting, inStaging}, stagingLevel, []string{inStaging}},
+		{"staging and testing, from testing", []string{inTesting, inStaging}, testingLevel, []string{inTesting}},
+		{"staging and testing, from stable", []string{inTesting, inStaging}, nil, nil},
+		{"all three, from staging", []string{stableCore, inTesting, inStaging}, stagingLevel, []string{inStaging}},
+		{"all three, from testing", []string{stableCore, inTesting, inStaging}, testingLevel, []string{inTesting}},
+		{"all three, from stable", []string{stableCore, inTesting, inStaging}, &level{}, []string{stableCore}},
+		{"only stable, from staging", []string{stableCore}, stagingLevel, []string{stableCore}},
+		{"only stable, from testing", []string{stableCore}, testingLevel, []string{stableCore}},
+		{"only stable, from stable", []string{stableCore}, nil, []string{stableCore}},
+		{"none, from staging", nil, stagingLevel, nil},
+		{"none, from stable", nil, nil, nil},
+		{"kde-unstable only, from staging", []string{inKDE}, stagingLevel, nil},
+		{"kde-unstable only, from stable", []string{inKDE}, nil, nil},
+		{"two stable repos, from staging", []string{stableCore, stableExt}, stagingLevel, []string{stableCore, stableExt}},
+		{"two stable repos, from stable", []string{stableCore, stableExt, stableCore}, nil, []string{stableCore, stableExt}},
+	}
+	for _, tt := range tests {
+		if got := depStateFiles(tt.files, tt.view); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestQueueIdentity(t *testing.T) {
+	t.Parallel()
+
+	at := func(l *level) *ProtoPackage {
+		return &ProtoPackage{Pkgbase: testPkgbase, FullRepo: testRepoCore + "-" + testMarchV3, level: l}
+	}
+	tests := []struct {
+		name      string
+		a, b      *ProtoPackage
+		sensitive bool
+		want      bool
+	}{
+		{"testing and staging", at(&level{name: levelTesting}), at(&level{name: levelStaging}), true, false},
+		{"same level", at(&level{name: levelTesting}), at(&level{name: levelTesting}), true, true},
+		{"nil level is stable", at(nil), at(&level{}), true, true},
+		{"stable and testing", at(nil), at(&level{name: levelTesting}), true, false},
+		{"insensitive ignores the level", at(&level{name: levelTesting}), at(&level{name: levelStaging}), false, true},
+	}
+	for _, tt := range tests {
+		if got := tt.a.PkgbaseEquals(tt.b, tt.sensitive); got != tt.want {
+			t.Errorf("%s: got %t, want %t", tt.name, got, tt.want)
+		}
+		if got := ContainsPkg([]*ProtoPackage{tt.a}, tt.b, tt.sensitive); got != tt.want {
+			t.Errorf("%s: ContainsPkg got %t, want %t", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestMetricRepo(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		level *level
+		want  string
+	}{
+		{nil, "core-x86-64-v3"},
+		{&level{}, "core-x86-64-v3"},
+		{&level{name: levelTesting}, "core-testing-x86-64-v3"},
+		{&level{name: levelStaging}, "core-staging-x86-64-v3"},
+	} {
+		p := &ProtoPackage{Repo: testRepoCore, March: testMarchV3, FullRepo: testRepoCore + "-" + testMarchV3, level: tt.level}
+		if got := p.metricRepo(); got != tt.want {
+			t.Errorf("level %q: got %q, want %q", tt.level.String(), got, tt.want)
+		}
+	}
+}
