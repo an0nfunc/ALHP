@@ -110,6 +110,12 @@ type Conf struct {
 		SignatureRecheckInterval string `yaml:"signature_recheck_interval"`
 		StuckBuiltTimeout        string `yaml:"stuck_built_timeout"`
 	}
+	ReleaseSets struct {
+		Mode     string
+		Interval string
+		BurstGap string `yaml:"burst_gap"`
+		Lookback string
+	} `yaml:"release_sets"`
 	MaxCloneRetries uint64 `yaml:"max_clone_retries"`
 	Metrics         struct {
 		Port uint32
