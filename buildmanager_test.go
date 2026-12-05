@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
+	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/c2h5oh/datasize"
 	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 )
 
 const (
@@ -160,5 +165,96 @@ func TestSchedulerReadsDoNotTouchDBPackage(t *testing.T) {
 	}
 	if !buildingBlocks([]*ProtoPackage{unprofiled}, candidate) {
 		t.Error("an unprofiled in-flight build must block a same-pkgbase candidate on another march")
+	}
+}
+
+func TestSplitFullRepo(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		fullRepo string
+		repo     dbpackage.Repository
+		march    string
+	}{
+		{"core-" + testMarchV3, dbpackage.RepositoryCore, testMarchV3},
+		{"extra-" + testMarchV2, dbpackage.RepositoryExtra, testMarchV2},
+		{"multilib-" + testMarchV4, dbpackage.RepositoryMultilib, testMarchV4},
+	} {
+		repo, march := splitFullRepo(tc.fullRepo)
+		if repo != tc.repo || march != tc.march {
+			t.Errorf("splitFullRepo(%q) = %q, %q, want %q, %q", tc.fullRepo, repo, march, tc.repo, tc.march)
+		}
+		if err := dbpackage.RepositoryValidator(repo); err != nil {
+			t.Errorf("splitFullRepo(%q): %v", tc.fullRepo, err)
+		}
+	}
+}
+
+func TestStillListed(t *testing.T) {
+	t.Parallel()
+
+	repo := testRepoExt + "-" + testMarchV3
+	const mesa = "mesa"
+	e := withdrawal{FullRepo: repo, Pkgbase: mesa, Pkgs: []listedPkg{
+		listed(mesa, mesa, relOld, repo),
+		listed("vulkan-radeon", mesa, relOld, repo),
+		listed("opencl-mesa", mesa, relOld, repo),
+	}}
+	listing := []listedPkg{
+		// still at the classified version
+		listed(mesa, mesa, relOld, repo),
+		// replaced by a newer build since
+		listed("vulkan-radeon", mesa, relNew, repo),
+		// opencl-mesa is no longer listed at all; this one belongs to another pkgbase
+		listed("opencl-mesa", "mesa-split", relOld, repo),
+	}
+
+	got := stillListed(listing, e)
+	if len(got) != 1 || got[0].Name != mesa || got[0].Version != relOld {
+		t.Errorf("got %+v, want only mesa at %s", got, relOld)
+	}
+}
+
+func TestWithdrawnFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join("/srv", "repo", "extra-"+testMarchV3, "os", "x86_64")
+	pkgs := []listedPkg{
+		// Name and Version disagree with the file on purpose: only Filename counts
+		{Name: "something-else", Base: "julia", Version: "9.9-9", Filename: "julia-1:2.0-1.1-x86_64.pkg.tar.zst"},
+		{Name: "julia-docs", Base: "julia", Version: "1:2.0-1.1", Filename: "julia-docs-1:2.0-1.1-any.pkg.tar.zst"},
+	}
+
+	want := []string{
+		filepath.Join(dir, "julia-1:2.0-1.1-x86_64.pkg.tar.zst"),
+		filepath.Join(dir, "julia-1:2.0-1.1-x86_64.pkg.tar.zst.sig"),
+		filepath.Join(dir, "julia-docs-1:2.0-1.1-any.pkg.tar.zst"),
+		filepath.Join(dir, "julia-docs-1:2.0-1.1-any.pkg.tar.zst.sig"),
+	}
+	if got := withdrawnFiles(dir, pkgs); !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestWaitAll(t *testing.T) {
+	t.Parallel()
+
+	closed := make(chan struct{})
+	close(closed)
+	if !waitAll(t.Context(), closed, nil, closed) {
+		t.Error("closed and nil channels did not count as done")
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	result := make(chan bool, 1)
+	go func() { result <- waitAll(ctx, closed, make(chan struct{})) }()
+	select {
+	case ok := <-result:
+		if ok {
+			t.Error("an open channel counted as done")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("waitAll did not return on a canceled context")
 	}
 }

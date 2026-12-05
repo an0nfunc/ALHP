@@ -58,6 +58,9 @@ const (
 	// SkipReasonKernelRelease marks a kernel build refused because its release
 	// still carries our pkgrel, which prebuilt module packages cannot load on.
 	SkipReasonKernelRelease = "kernel release carries build number"
+	// SkipReasonSteppedAside marks a package withdrawn because Arch released it
+	// together with packages we do not serve at the new version yet.
+	SkipReasonSteppedAside = "stepped aside for a release"
 )
 
 // killSkipReasons is every skip reason killReason can persist. Housekeeping's

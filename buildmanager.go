@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/ent/predicate"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,11 +57,21 @@ type repoDBFix struct {
 	remove []string
 }
 
+// withdrawRequest asks a repo worker to withdraw old packages of release sets.
+type withdrawRequest struct {
+	entries []withdrawal
+	// done is closed once the worker is through with the request, whatever the
+	// outcome, so a pass can read the database afterwards.
+	done chan struct{}
+}
+
 type BuildManager struct {
-	repoPurge map[string]chan []*ProtoPackage
-	repoAdd   map[string]chan []*ProtoPackage
-	repoFix   map[string]chan repoDBFix
-	repoWG    *sync.WaitGroup
+	repoPurge    map[string]chan []*ProtoPackage
+	repoAdd      map[string]chan []*ProtoPackage
+	repoFix      map[string]chan repoDBFix
+	repoWithdraw map[string]chan withdrawRequest
+	releases     *releaseWatcher
+	repoWG       *sync.WaitGroup
 	// buildWG tracks in-flight build goroutines so shutdown can let their
 	// deferred cleanup run. Without it main returns as soon as repoWG drains,
 	// the process exits, and every build's chroot copy and build tree is left
@@ -109,6 +120,9 @@ type BuildManager struct {
 		defeatedBoundPackages *prometheus.GaugeVec
 		boundRewritesRefused  *prometheus.CounterVec
 		defeatedBoundEntries  *prometheus.CounterVec
+		releaseSets           *prometheus.GaugeVec
+		releaseWithdrawals    *prometheus.CounterVec
+		releaseStuck          *prometheus.CounterVec
 	}
 }
 
@@ -504,6 +518,13 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 			}
 			unlockRepo(repoLockFile)
 			b.repoWG.Done()
+		case req := <-b.repoWithdraw[repo]:
+			b.repoWG.Add(1)
+			repoLockFile := lockRepoShared()
+			withdrawListed(ctx, repo, req.entries)
+			unlockRepo(repoLockFile)
+			b.repoWG.Done()
+			close(req.done)
 		case pkgL := <-b.repoPurge[repo]:
 			for _, pkg := range pkgL {
 				if _, err := os.Stat(repoDBPath(pkg.FullRepo)); err != nil {
@@ -573,6 +594,134 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 				b.repoWG.Done()
 			}
 		}
+	}
+}
+
+// splitFullRepo splits a <repo>-<march> name into the keys of its rows. Repo
+// names carry no dash, marches do.
+func splitFullRepo(fullRepo string) (repo dbpackage.Repository, march string) {
+	r, march, _ := strings.Cut(fullRepo, "-")
+	return dbpackage.Repository(r), march
+}
+
+// stillListed returns the packages of e that listing still carries at the
+// version they were classified old at. A newer build of the same pkgname is not
+// what was classified, so it stays.
+func stillListed(listing []listedPkg, e withdrawal) []listedPkg {
+	var out []listedPkg
+	for _, p := range listing {
+		if p.Base != e.Pkgbase || p.FullRepo != e.FullRepo {
+			continue
+		}
+		if slices.ContainsFunc(e.Pkgs, func(o listedPkg) bool { return o.Name == p.Name && o.Version == p.Version }) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// withdrawnFiles names the package files and signatures of pkgs in repoDir by the
+// %FILENAME% the database lists, which a name rebuilt from the version would
+// miss for an epoch or an any-arch split package.
+func withdrawnFiles(repoDir string, pkgs []listedPkg) []string {
+	files := make([]string, 0, 2*len(pkgs))
+	for _, p := range pkgs {
+		file := filepath.Join(repoDir, filepath.Base(p.Filename))
+		files = append(files, file, file+".sig")
+	}
+	return files
+}
+
+// waitAll waits for every non-nil channel to close. It reports false when ctx
+// ends first.
+func waitAll(ctx context.Context, chans ...<-chan struct{}) bool {
+	for _, c := range chans {
+		if c == nil {
+			continue
+		}
+		select {
+		case <-c:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return true
+}
+
+// withdrawListed removes from fullRepo the packages of entries that its database
+// still lists at the classified version, and steps the rows of every pkgbase
+// that is then no longer listed aside. It reads the database itself because a
+// publish or another withdrawal may have changed it since the pass read it.
+func withdrawListed(ctx context.Context, fullRepo string, entries []withdrawal) {
+	listing, err := readRepoListing(ctx, fullRepo)
+	if err != nil {
+		log.Warningf("[RS/%s] not withdrawing, database unreadable: %v", fullRepo, err)
+		return
+	}
+
+	var remove []listedPkg
+	for _, e := range entries {
+		remove = append(remove, stillListed(listing, e)...)
+	}
+	if len(remove) > 0 {
+		names := make([]string, 0, len(remove))
+		for _, p := range remove {
+			if !slices.Contains(names, p.Name) {
+				names = append(names, p.Name)
+			}
+		}
+		args := append([]string{"-s", "-v", repoDBPath(fullRepo)}, names...)
+		cmd := exec.CommandContext(ctx, "repo-remove", args...)
+		res, err := cmd.CombinedOutput()
+		log.Debug(string(res))
+		if err != nil {
+			log.Warningf("[RS/%s] repo-remove of %v failed, nothing withdrawn: %v: %s", fullRepo, names, err, res)
+			return
+		}
+
+		repoDir := filepath.Join(conf.Basedir.Repo, fullRepo, "os", conf.Arch)
+		for _, file := range withdrawnFiles(repoDir, remove) {
+			if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+				log.Warningf("[RS/%s] unable to delete withdrawn %s: %v", fullRepo, file, err)
+			}
+		}
+		if err := updateLastUpdated(); err != nil {
+			log.Warningf("error updating lastupdate: %v", err)
+		}
+
+		if listing, err = readRepoListing(ctx, fullRepo); err != nil {
+			log.Warningf("[RS/%s] database unreadable after withdrawing, rows left as they are: %v", fullRepo, err)
+			return
+		}
+	}
+
+	repo, march := splitFullRepo(fullRepo)
+	for _, e := range entries {
+		if slices.ContainsFunc(listing, func(p listedPkg) bool { return p.Base == e.Pkgbase }) {
+			continue
+		}
+		stepAside(ctx, repo, march, e.Pkgbase)
+	}
+}
+
+// stepAside records on the rows of pkgbase that nothing of it is published any
+// more. Only a latest row is requeued: a failed build stays failed, so it is not
+// retried for the same version. A failed update leaves a latest row untouched,
+// which housekeeping requeues once it finds its files missing.
+func stepAside(ctx context.Context, repo dbpackage.Repository, march, pkgbase string) {
+	rows := []predicate.DBPackage{dbpackage.Pkgbase(pkgbase), dbpackage.RepositoryEQ(repo), dbpackage.March(march)}
+	err := db.DBPackage.Update().Where(append(slices.Clone(rows), dbpackage.StatusEQ(dbpackage.StatusLatest))...).
+		SetStatus(dbpackage.StatusQueued).
+		SetSkipReason(SkipReasonSteppedAside).
+		ClearSonames().
+		ClearRepoVersion().
+		ClearTagRev().
+		Exec(ctx)
+	if err == nil {
+		err = db.DBPackage.Update().Where(rows...).ClearRepoVersion().ClearTagRev().Exec(ctx)
+	}
+	if err != nil {
+		log.Errorf("[RS] %s-%s->%s error updating rows after withdrawing: %v", repo, march, pkgbase, err)
 	}
 }
 

@@ -67,6 +67,22 @@ func (b *BuildManager) setupMetrics(port uint32) {
 		Help: "Conflicts/replaces bound entries defeated by our build numbers, by where they were seen",
 	}, []string{labelRepository, "source"})
 
+	// a set left mixed shows here without reading the journal
+	b.metrics.releaseSets = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "release_sets",
+		Help: "Tracked release sets by whether we serve them entirely old, mixed, or with nothing old",
+	}, []string{"march", "state"})
+
+	b.metrics.releaseWithdrawals = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "release_withdrawals_total",
+		Help: "Packages withdrawn because a release they belong to is not served completely",
+	}, []string{labelRepository})
+
+	b.metrics.releaseStuck = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "release_withdrawals_stuck_total",
+		Help: "Packages still listed after withdrawing them",
+	}, []string{labelRepository})
+
 	b.cycle = newCycleTracker(promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "build_cycle_phase",
 		Help: "Build cycle phase, 1 for the current phase and 0 for the others",

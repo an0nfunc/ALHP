@@ -53,7 +53,12 @@ const (
 	logSep    = "\x1f"
 )
 
-var reStableDir = regexp.MustCompile(`^(core|extra|multilib)-(x86_64|any)$`)
+var (
+	reStableDir = regexp.MustCompile(`^(core|extra|multilib)-(x86_64|any)$`)
+	// badModes holds the invalid modes already warned about, since the mode is
+	// read every interval and every cycle.
+	badModes sync.Map
+)
 
 // releaseSetsMode falls back to observe for a value it does not know, so a typo
 // never withdraws anything.
@@ -64,7 +69,9 @@ func releaseSetsMode() string {
 	case releaseModeEnforce, releaseModeObserve, releaseModeOff:
 		return mode
 	default:
-		log.Warningf("invalid release_sets.mode %q, falling back to %s", mode, releaseModeObserve)
+		if _, warned := badModes.LoadOrStore(mode, struct{}{}); !warned {
+			log.Warningf("invalid release_sets.mode %q, falling back to %s", mode, releaseModeObserve)
+		}
 		return releaseModeObserve
 	}
 }
@@ -160,11 +167,17 @@ func parseStableLog(out string, since time.Time) []stableChange {
 // releaseWatcher holds the release sets derived from its clone of state.git.
 type releaseWatcher struct {
 	dir string
+	io  passIO
 
-	// mu guards sets, which is replaced and never modified. It is held for a
-	// read or a swap only, never across git, a database read or a channel wait.
-	mu   sync.Mutex
-	sets []releaseSet
+	// mu guards sets and result, which are replaced and never modified. It is
+	// held for a read or a swap only, never across git, a database read or a
+	// channel wait, and never together with passMu by anything that waits.
+	mu     sync.Mutex
+	sets   []releaseSet
+	result *passResult
+
+	// passMu serializes passes and publishes for their whole length.
+	passMu sync.Mutex
 
 	// what sets was derived from, touched only by the goroutine deriving
 	head         string
@@ -174,7 +187,7 @@ type releaseWatcher struct {
 }
 
 func newReleaseWatcher(dir string) *releaseWatcher {
-	return &releaseWatcher{dir: dir}
+	return &releaseWatcher{dir: dir, io: passIO{read: readMarchListings, withdraw: requestWithdrawals}}
 }
 
 // fetch creates the clone when it is missing and fetches the state repo's head
@@ -269,4 +282,282 @@ func (w *releaseWatcher) currentSets() []releaseSet {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.sets
+}
+
+// passIO is what a pass reads and changes, so the pass itself can be tested
+// against listings in memory.
+type passIO struct {
+	// read returns the listings of the readable marches only.
+	read func(ctx context.Context) map[string]marchListing
+	// withdraw returns once the withdrawals were applied or given up on.
+	withdraw func(ctx context.Context, w []withdrawal)
+}
+
+// passResult is what one pass found. Sets is the list it classified, and the
+// indexes in EntirelyOld point into it.
+type passResult struct {
+	Sets []releaseSet
+	// Withdrawn were requested and are no longer listed, Stuck are still listed.
+	Withdrawn []withdrawal
+	Stuck     []withdrawal
+	// Wanted is what the rules demand in a pass that does not enforce them.
+	Wanted      []withdrawal
+	EntirelyOld map[string]map[int]struct{}
+	// Mixed and Settled count per readable march the sets still mixed and the
+	// sets with no old member when the pass ended.
+	Mixed   map[string]int
+	Settled map[string]int
+}
+
+// runPass applies the rules to what the repos list, withdraws what they demand,
+// and applies them again to what is listed then, until no rule fires or a round
+// of withdrawals changed nothing. A withdrawal that did not apply is never built
+// on: the next round reads it as still listed.
+func runPass(ctx context.Context, sets []releaseSet, marches []string, io passIO, enforce bool) passResult {
+	res := passResult{Sets: sets}
+	if ctx.Err() != nil {
+		return res
+	}
+	listings := io.read(ctx)
+
+	type key struct{ fullRepo, pkgbase string }
+	requested := make(map[key]withdrawal)
+	for ctx.Err() == nil {
+		demanded := applyRules(sets, marches, listings)
+		if len(demanded) == 0 {
+			break
+		}
+		if !enforce {
+			res.Wanted = demanded
+			break
+		}
+
+		io.withdraw(ctx, demanded)
+		if ctx.Err() != nil {
+			break
+		}
+		listings = io.read(ctx)
+
+		applied := 0
+		for _, w := range demanded {
+			requested[key{w.FullRepo, w.Pkgbase}] = w
+			if listed, known := listedIn(listings, w); known {
+				applied += len(w.Pkgs) - len(listed)
+			}
+		}
+		if applied == 0 {
+			break
+		}
+	}
+
+	for _, w := range requested {
+		listed, known := listedIn(listings, w)
+		switch {
+		case !known:
+			log.Warningf("[RS] %s->%s withdrawal requested, outcome unknown: its march could not be read again", w.FullRepo, w.Pkgbase)
+		case len(listed) > 0:
+			res.Stuck = append(res.Stuck, w)
+			log.Errorf("[RS] %s->%s still listed after withdrawing it: %s", w.FullRepo, w.Pkgbase, setsOf(w.Pkgbase, sets))
+		default:
+			res.Withdrawn = append(res.Withdrawn, w)
+			log.Infof("[RS] %s->%s withdrawn: %s", w.FullRepo, w.Pkgbase, setsOf(w.Pkgbase, sets))
+		}
+	}
+	sortWithdrawals(res.Withdrawn)
+	sortWithdrawals(res.Stuck)
+
+	res.EntirelyOld = entirelyOld(sets, marches, listings)
+	res.Mixed, res.Settled = make(map[string]int), make(map[string]int)
+	for _, march := range marches {
+		if _, ok := listings[march]; ok {
+			res.Mixed[march], res.Settled[march] = 0, 0
+		}
+	}
+	for _, s := range sets {
+		for march, members := range classes(s, marches, listings) {
+			switch old, _, _ := countClasses(members); {
+			case old == 0:
+				res.Settled[march]++
+			case old < len(members):
+				res.Mixed[march]++
+			}
+		}
+	}
+	return res
+}
+
+// listedIn returns the packages of w that listings still carries, and false when
+// the march of w could not be read.
+func listedIn(listings map[string]marchListing, w withdrawal) ([]listedPkg, bool) {
+	_, march := splitFullRepo(w.FullRepo)
+	listing, ok := listings[march]
+	if !ok {
+		return nil, false
+	}
+	return stillListed(listing[w.Pkgbase], w), true
+}
+
+// setsOf names the sets pkgbase is a member of, for logs.
+func setsOf(pkgbase string, sets []releaseSet) string {
+	var labels []string
+	for _, s := range sets {
+		if _, ok := s.Members[pkgbase]; ok {
+			labels = append(labels, "{"+s.label()+"}")
+		}
+	}
+	return "released with " + strings.Join(labels, ", ")
+}
+
+// readMarchListings reads every march of conf.March, leaving out the ones whose
+// databases cannot be read.
+func readMarchListings(ctx context.Context) map[string]marchListing {
+	listings := make(map[string]marchListing, len(conf.March))
+	for _, march := range conf.March {
+		listing, err := readMarchListing(ctx, march)
+		if err != nil {
+			log.Warningf("[RS] leaving %s alone, its databases cannot be read: %v", march, err)
+			continue
+		}
+		listings[march] = listing
+	}
+	return listings
+}
+
+// requestWithdrawals hands ws to the repo workers, one request per repo, and
+// waits until they are through with them.
+func requestWithdrawals(ctx context.Context, ws []withdrawal) {
+	byRepo := make(map[string][]withdrawal)
+	for _, w := range ws {
+		byRepo[w.FullRepo] = append(byRepo[w.FullRepo], w)
+	}
+	var dones []<-chan struct{}
+	for fullRepo, entries := range byRepo {
+		ch, ok := buildManager.repoWithdraw[fullRepo]
+		if !ok {
+			log.Warningf("[RS] no repo worker for %s", fullRepo)
+			continue
+		}
+		done := make(chan struct{})
+		select {
+		case ch <- withdrawRequest{entries: entries, done: done}:
+			dones = append(dones, done)
+		case <-ctx.Done():
+			return
+		}
+	}
+	waitAll(ctx, dones...)
+}
+
+// hold takes the pass mutex and a shared repo lock. A pass and a publish hold
+// both from start to end, so the mirror push only ever ships the state a pass
+// ends in.
+func (w *releaseWatcher) hold() (release func()) {
+	w.passMu.Lock()
+	lock := lockRepoShared()
+	return func() {
+		unlockRepo(lock)
+		w.passMu.Unlock()
+	}
+}
+
+// passLocked runs a pass for a caller that holds what hold takes. Nothing it
+// calls takes the pass mutex.
+func (w *releaseWatcher) passLocked(ctx context.Context, mode string) {
+	if mode == releaseModeOff {
+		return
+	}
+	res := runPass(ctx, w.currentSets(), slices.Clone(conf.March), w.io, mode == releaseModeEnforce)
+	// a pass cut short by shutdown may have read nothing, keep the last full one
+	if ctx.Err() != nil {
+		return
+	}
+
+	w.mu.Lock()
+	prev := w.result
+	w.result = &res
+	w.mu.Unlock()
+
+	// once per withdrawal rather than once per pass: observe runs for days
+	for _, wd := range newlyWanted(prev, res.Wanted) {
+		log.Infof("[RS] %s->%s would be withdrawn: %s", wd.FullRepo, wd.Pkgbase, setsOf(wd.Pkgbase, res.Sets))
+	}
+
+	if buildManager == nil || buildManager.metrics.releaseSets == nil {
+		return
+	}
+	for march, mixed := range res.Mixed {
+		buildManager.metrics.releaseSets.WithLabelValues(march, "old").Set(float64(len(res.EntirelyOld[march])))
+		buildManager.metrics.releaseSets.WithLabelValues(march, "mixed").Set(float64(mixed))
+		buildManager.metrics.releaseSets.WithLabelValues(march, "settled").Set(float64(res.Settled[march]))
+	}
+	for _, wd := range res.Withdrawn {
+		buildManager.metrics.releaseWithdrawals.WithLabelValues(wd.FullRepo).Add(float64(len(wd.Pkgs)))
+	}
+	for _, wd := range res.Stuck {
+		buildManager.metrics.releaseStuck.WithLabelValues(wd.FullRepo).Add(float64(len(wd.Pkgs)))
+	}
+}
+
+// newlyWanted returns the entries of cur that the previous pass did not want yet.
+func newlyWanted(prev *passResult, cur []withdrawal) []withdrawal {
+	if prev == nil {
+		return cur
+	}
+	var out []withdrawal
+	for _, w := range cur {
+		if !slices.ContainsFunc(prev.Wanted, func(p withdrawal) bool {
+			return p.FullRepo == w.FullRepo && p.Pkgbase == w.Pkgbase
+		}) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func (w *releaseWatcher) pass(ctx context.Context, mode string) {
+	release := w.hold()
+	defer release()
+	w.passLocked(ctx, mode)
+}
+
+// start derives the sets from the clone as it is and runs one pass, so the
+// first housekeeping after a restart already has a result to ask.
+func (w *releaseWatcher) start(ctx context.Context) {
+	mode := releaseSetsMode()
+	if mode == releaseModeOff {
+		return
+	}
+	if _, err := os.Stat(w.dir); err != nil {
+		return
+	}
+	if err := w.derive(ctx, buildManager.depIndex.Load(), time.Now()); err != nil {
+		log.Warningf("[RS] unable to derive release sets: %v", err)
+		return
+	}
+	w.pass(ctx, mode)
+}
+
+// run fetches, derives and runs a pass every interval until ctx ends. A failed
+// fetch or derivation still runs the pass on the list in force, which catches
+// what changed in the repos meanwhile.
+func (w *releaseWatcher) run(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(releaseSetsInterval()):
+		}
+
+		mode := releaseSetsMode()
+		if mode == releaseModeOff {
+			continue
+		}
+		if err := w.fetch(ctx); err != nil {
+			log.Warningf("[RS] unable to fetch the state repo: %v", err)
+		}
+		if err := w.derive(ctx, buildManager.depIndex.Load(), time.Now()); err != nil {
+			log.Warningf("[RS] unable to derive release sets: %v", err)
+		}
+		w.pass(ctx, mode)
+	}
 }

@@ -104,6 +104,7 @@ func main() {
 		repoPurge:    make(map[string]chan []*ProtoPackage),
 		repoAdd:      make(map[string]chan []*ProtoPackage),
 		repoFix:      make(map[string]chan repoDBFix),
+		repoWithdraw: make(map[string]chan withdrawRequest),
 		queueSignal:  make(chan struct{}),
 		alpmMutex:    new(sync.RWMutex),
 		building:     []*ProtoPackage{},
@@ -146,6 +147,12 @@ func main() {
 	buildManager.alpmMutex.Lock()
 	buildManager.refreshSyncIndexes()
 	buildManager.alpmMutex.Unlock()
+
+	// before syncWorker, so its first housekeeping has a pass result to ask. start
+	// returns before run begins: the watcher's clone has one git user at a time
+	buildManager.releases = newReleaseWatcher(filepath.Join(conf.Basedir.Work, watchDir))
+	buildManager.releases.start(ctx)
+	go buildManager.releases.run(ctx)
 
 	go func() {
 		_ = buildManager.syncWorker(ctx)

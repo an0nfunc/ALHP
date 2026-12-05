@@ -292,6 +292,12 @@ type withdrawal struct {
 	Pkgs     []listedPkg
 }
 
+func sortWithdrawals(ws []withdrawal) {
+	slices.SortFunc(ws, func(a, b withdrawal) int {
+		return cmp.Or(cmp.Compare(a.FullRepo, b.FullRepo), cmp.Compare(a.Pkgbase, b.Pkgbase))
+	})
+}
+
 // marchLevel reads the feature level off a march name.
 func marchLevel(march string) (level int, ok bool) {
 	rest, found := strings.CutPrefix(march, "x86-64-v")
@@ -410,9 +416,7 @@ func applyRules(sets []releaseSet, marches []string, listings map[string]marchLi
 		slices.SortFunc(w.Pkgs, func(a, b listedPkg) int { return cmp.Compare(a.Name, b.Name) })
 		out = append(out, w)
 	}
-	slices.SortFunc(out, func(a, b withdrawal) int {
-		return cmp.Or(cmp.Compare(a.FullRepo, b.FullRepo), cmp.Compare(a.Pkgbase, b.Pkgbase))
-	})
+	sortWithdrawals(out)
 	return out
 }
 

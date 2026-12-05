@@ -799,8 +799,9 @@ func syncMarchs(ctx context.Context) error {
 			buildManager.repoAdd[fRepo] = make(chan []*ProtoPackage, repoChanBuffer)
 			buildManager.repoPurge[fRepo] = make(chan []*ProtoPackage, repoChanBuffer)
 			buildManager.repoFix[fRepo] = make(chan repoDBFix, repoChanBuffer)
+			buildManager.repoWithdraw[fRepo] = make(chan withdrawRequest, repoChanBuffer)
 			// workers are started once every channel exists: repoWorker selects
-			// on all three maps, and writing them while one runs races it
+			// on all four maps, and writing them while one runs races it
 			startWorkers = append(startWorkers, fRepo)
 
 			if _, err := os.Stat(filepath.Join(conf.Basedir.Repo, fRepo, "os", conf.Arch)); os.IsNotExist(err) {

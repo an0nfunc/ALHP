@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -326,5 +328,252 @@ func TestReleaseSetsConfig(t *testing.T) { //nolint:paralleltest
 		if got := releaseSetsMode(); got != want {
 			t.Errorf("mode %q gave %q, want %q", raw, got, want)
 		}
+	}
+}
+
+// memRepos backs a passIO with listings in memory. withdraw removes what it is
+// asked to, except for the pkgbases in refuse.
+type memRepos struct {
+	listings map[string]marchListing
+	refuse   []string
+	reads    int
+	rounds   [][]string
+}
+
+func (m *memRepos) io() passIO {
+	return passIO{
+		read: func(context.Context) map[string]marchListing {
+			m.reads++
+			out := make(map[string]marchListing, len(m.listings))
+			for march, listing := range m.listings {
+				out[march] = make(marchListing, len(listing))
+				for base, pkgs := range listing {
+					out[march][base] = slices.Clone(pkgs)
+				}
+			}
+			return out
+		},
+		withdraw: func(_ context.Context, ws []withdrawal) {
+			m.rounds = append(m.rounds, withdrawalKeys(ws))
+			for _, w := range ws {
+				if !slices.Contains(m.refuse, w.Pkgbase) {
+					withdrawFrom(m.listings, w)
+				}
+			}
+		},
+	}
+}
+
+func TestNewlyWanted(t *testing.T) {
+	t.Parallel()
+
+	known := withdrawal{FullRepo: "extra-" + testMarchV4, Pkgbase: "A"}
+	fresh := withdrawal{FullRepo: "extra-" + testMarchV4, Pkgbase: "B"}
+	otherRepo := withdrawal{FullRepo: "core-" + testMarchV4, Pkgbase: "A"}
+	cur := []withdrawal{known, fresh, otherRepo}
+
+	if got := withdrawalKeys(newlyWanted(nil, cur)); len(got) != len(cur) {
+		t.Errorf("without a previous pass got %v, want all of them", got)
+	}
+	prev := &passResult{Wanted: []withdrawal{known}}
+	want := withdrawalKeys([]withdrawal{fresh, otherRepo})
+	if got := withdrawalKeys(newlyWanted(prev, cur)); !slices.Equal(got, want) {
+		t.Errorf("after a pass that wanted %v got %v, want %v", withdrawalKeys(prev.Wanted), got, want)
+	}
+}
+
+func TestPassKeepsResultWhenCanceled(t *testing.T) { //nolint:paralleltest
+	withWatchConf(t, "")
+
+	w := newReleaseWatcher(filepath.Join(conf.Basedir.Work, watchDir))
+	w.sets = []releaseSet{setOf("A", "B")}
+	last := &passResult{Sets: w.sets}
+	w.result = last
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	w.pass(ctx, releaseModeEnforce)
+
+	if w.result != last {
+		t.Error("a canceled pass replaced the stored result")
+	}
+}
+
+func TestRunPass(t *testing.T) {
+	t.Parallel()
+
+	v2, v3 := testMarchV2, testMarchV3
+	marches := []string{v2, v3}
+	extra := func(march, base string) string { return testRepoExt + "-" + march + "/" + base }
+
+	for _, tc := range []struct {
+		name          string
+		sets          []releaseSet
+		listings      map[string]marchListing
+		refuse        []string
+		enforce       bool
+		canceled      bool
+		wantRounds    [][]string
+		wantReads     int
+		wantWithdrawn []string
+		wantStuck     []string
+		wantWanted    []string
+		wantMixed     map[string]int
+		wantSettled   map[string]int
+		wantOld       map[string][]int
+	}{
+		{
+			name: "nothing mixed",
+			sets: []releaseSet{setOf("A", "B")},
+			listings: map[string]marchListing{
+				v2: {}, v3: listingOf(v3, marchClasses{"A": classOld, "B": classOld}),
+			},
+			enforce:     true,
+			wantReads:   1,
+			wantMixed:   map[string]int{v2: 0, v3: 0},
+			wantSettled: map[string]int{v2: 1, v3: 0},
+			wantOld:     map[string][]int{v3: {0}},
+		},
+		{
+			name: "one round",
+			sets: []releaseSet{setOf("A", "B", "C")},
+			listings: map[string]marchListing{
+				v2: {}, v3: listingOf(v3, marchClasses{"B": classOld, "C": classOld}),
+			},
+			enforce:       true,
+			wantRounds:    [][]string{{extra(v3, "B"), extra(v3, "C")}},
+			wantReads:     2,
+			wantWithdrawn: []string{extra(v3, "B"), extra(v3, "C")},
+			wantMixed:     map[string]int{v2: 0, v3: 0},
+			wantSettled:   map[string]int{v2: 1, v3: 1},
+		},
+		{
+			name: "overlapping sets follow up in the same pass",
+			sets: []releaseSet{setOf("A", "B"), setOf("B", "C")},
+			listings: map[string]marchListing{
+				v2: {}, v3: listingOf(v3, marchClasses{"B": classOld, "C": classOld}),
+			},
+			enforce:       true,
+			wantRounds:    [][]string{{extra(v3, "B")}, {extra(v3, "C")}},
+			wantReads:     3,
+			wantWithdrawn: []string{extra(v3, "B"), extra(v3, "C")},
+			wantMixed:     map[string]int{v2: 0, v3: 0},
+			wantSettled:   map[string]int{v2: 2, v3: 2},
+		},
+		{
+			name: "a refused withdrawal is not followed up",
+			sets: []releaseSet{setOf("A", "B"), setOf("B", "C")},
+			listings: map[string]marchListing{
+				v2: {}, v3: listingOf(v3, marchClasses{"B": classOld, "C": classOld}),
+			},
+			refuse:      []string{"B"},
+			enforce:     true,
+			wantRounds:  [][]string{{extra(v3, "B")}},
+			wantReads:   2,
+			wantStuck:   []string{extra(v3, "B")},
+			wantMixed:   map[string]int{v2: 0, v3: 1},
+			wantSettled: map[string]int{v2: 2, v3: 0},
+			wantOld:     map[string][]int{v3: {1}},
+		},
+		{
+			name: "one of two refused",
+			sets: []releaseSet{setOf("A", "B", "C")},
+			listings: map[string]marchListing{
+				v2: {}, v3: listingOf(v3, marchClasses{"B": classOld, "C": classOld}),
+			},
+			refuse:        []string{"C"},
+			enforce:       true,
+			wantRounds:    [][]string{{extra(v3, "B"), extra(v3, "C")}, {extra(v3, "C")}},
+			wantReads:     3,
+			wantWithdrawn: []string{extra(v3, "B")},
+			wantStuck:     []string{extra(v3, "C")},
+			wantMixed:     map[string]int{v2: 0, v3: 1},
+			wantSettled:   map[string]int{v2: 1, v3: 0},
+		},
+		{
+			name: "rule 2 follows rule 1",
+			sets: []releaseSet{setOf("A", "B")},
+			listings: map[string]marchListing{
+				v2: listingOf(v2, marchClasses{"A": classOld, "B": classOld}),
+				v3: listingOf(v3, marchClasses{"A": classNew, "B": classOld}),
+			},
+			enforce:       true,
+			wantRounds:    [][]string{{extra(v3, "B")}, {extra(v2, "A"), extra(v2, "B")}},
+			wantReads:     3,
+			wantWithdrawn: []string{extra(v2, "A"), extra(v2, "B"), extra(v3, "B")},
+			wantMixed:     map[string]int{v2: 0, v3: 0},
+			wantSettled:   map[string]int{v2: 1, v3: 1},
+		},
+		{
+			name: "not enforcing",
+			sets: []releaseSet{setOf("A", "B")},
+			listings: map[string]marchListing{
+				v2: {}, v3: listingOf(v3, marchClasses{"A": classNew, "B": classOld}),
+			},
+			wantReads:   1,
+			wantWanted:  []string{extra(v3, "B")},
+			wantMixed:   map[string]int{v2: 0, v3: 1},
+			wantSettled: map[string]int{v2: 1, v3: 0},
+		},
+		{
+			name: "canceled",
+			sets: []releaseSet{setOf("A", "B")},
+			listings: map[string]marchListing{
+				v2: {}, v3: listingOf(v3, marchClasses{"A": classNew, "B": classOld}),
+			},
+			enforce:  true,
+			canceled: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			m := &memRepos{listings: tc.listings, refuse: tc.refuse}
+			before := describe(marches, []string{"A", "B", "C"}, tc.listings)
+			ctx := t.Context()
+			if tc.canceled {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+
+			res := runPass(ctx, tc.sets, marches, m.io(), tc.enforce)
+
+			if !slices.EqualFunc(m.rounds, tc.wantRounds, slices.Equal) {
+				t.Errorf("rounds %v, want %v", m.rounds, tc.wantRounds)
+			}
+			if m.reads != tc.wantReads {
+				t.Errorf("%d reads, want %d", m.reads, tc.wantReads)
+			}
+			if got := withdrawalKeys(res.Withdrawn); !slices.Equal(got, tc.wantWithdrawn) {
+				t.Errorf("withdrawn %v, want %v", got, tc.wantWithdrawn)
+			}
+			if got := withdrawalKeys(res.Stuck); !slices.Equal(got, tc.wantStuck) {
+				t.Errorf("stuck %v, want %v", got, tc.wantStuck)
+			}
+			if got := withdrawalKeys(res.Wanted); !slices.Equal(got, tc.wantWanted) {
+				t.Errorf("wanted %v, want %v", got, tc.wantWanted)
+			}
+			if len(res.Sets) != len(tc.sets) || (len(tc.sets) > 0 && &res.Sets[0] != &tc.sets[0]) {
+				t.Error("Sets is not the list passed in")
+			}
+			if !tc.enforce || tc.canceled {
+				if after := describe(marches, []string{"A", "B", "C"}, tc.listings); after != before {
+					t.Errorf("listing changed from %s to %s", before, after)
+				}
+			}
+			if !maps.Equal(res.Mixed, tc.wantMixed) {
+				t.Errorf("mixed %v, want %v", res.Mixed, tc.wantMixed)
+			}
+			if !maps.Equal(res.Settled, tc.wantSettled) {
+				t.Errorf("settled %v, want %v", res.Settled, tc.wantSettled)
+			}
+			for _, march := range marches {
+				got := slices.Sorted(maps.Keys(res.EntirelyOld[march]))
+				if !slices.Equal(got, tc.wantOld[march]) {
+					t.Errorf("entirely old in %s: %v, want %v", march, got, tc.wantOld[march])
+				}
+			}
+		})
 	}
 }
