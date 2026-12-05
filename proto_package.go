@@ -482,6 +482,17 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 			return time.Since(start), errors.New("known build error detected")
 		}
 
+		// makepkg could not fetch a source, which says nothing about the package:
+		// ErrorNotEligible keeps the published build, and the version is tried
+		// again. Bounded, because a source that is gone fails this way every time.
+		if failure := reSourceError.FindString(out.String()); failure != "" &&
+			buildManager.sourceRetries.again(p.sourceKey(), maxSourceRetries) {
+			p.DBPackage.Update().SetStatus(dbpackage.StatusQueued).ExecX(ctx)
+			log.Warningf("[P] %s->%s->%s will be built again: %s", p.metricRepo(), p.Pkgbase, p.Version,
+				strings.TrimPrefix(failure, "==> ERROR: "))
+			return time.Since(start), ErrorNotEligible
+		}
+
 		if fErr := p.recordFailedBuild(ctx, start, out.String(), noSkipReason); fErr != nil {
 			return time.Since(start), fErr
 		}
@@ -489,6 +500,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	}
 
 	buildManager.isolationFailures.Store(0)
+	buildManager.sourceRetries.forget(p.sourceKey())
 
 	Rusage, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage)
 	if !ok {
@@ -1461,6 +1473,13 @@ func (p *ProtoPackage) metricRepo() string {
 		return p.FullRepo
 	}
 	return p.Repo.String() + "-" + p.level.name + "-" + p.March
+}
+
+// sourceKey names one upstream version of the package in one repo for the count
+// of its failed source downloads. From the srcinfo, because p.Version carries a
+// new build number on every attempt and would never reach the limit.
+func (p *ProtoPackage) sourceKey() string {
+	return p.metricRepo() + "/" + p.Pkgbase + "/" + constructVersion(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
 }
 
 func (p *ProtoPackage) IsBuilt() (bool, error) {

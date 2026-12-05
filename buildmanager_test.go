@@ -783,3 +783,82 @@ func TestSliceDeadlines(t *testing.T) {
 		}
 	}
 }
+
+func TestRetryCounter(t *testing.T) {
+	t.Parallel()
+
+	const limit = 3
+	var c retryCounter
+	for i := range limit {
+		if !c.again("a", limit) {
+			t.Errorf("failure %d of a was not retried", i+1)
+		}
+	}
+	if c.again("a", limit) {
+		t.Error("a was retried past the limit")
+	}
+	if !c.again("a", limit) {
+		t.Error("a did not start over after running out")
+	}
+
+	if !c.again("b", 1) {
+		t.Error("b shares the count of a")
+	}
+	c.forget("b")
+	if !c.again("b", 1) {
+		t.Error("b did not start over after forget")
+	}
+	if c.again("b", 1) {
+		t.Error("b was retried past the limit")
+	}
+}
+
+func TestSourceError(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		log  string
+		want string
+	}{
+		{
+			name: "git source",
+			log: "  -> Cloning dde-control-center git repo...\n" +
+				"error: RPC failed; curl 56 Recv failure: Connection reset by peer\n" +
+				"fatal: early EOF\n" +
+				"==> ERROR: Failure while downloading dde-control-center git repo\n" +
+				"    Aborting...\n" +
+				"==> ERROR: Could not download sources.\n",
+			want: "==> ERROR: Failure while downloading dde-control-center git repo",
+		},
+		{
+			name: "file source",
+			log: "  -> Downloading foo-1.0.tar.gz...\n" +
+				"curl: (28) Operation timed out\n" +
+				"==> ERROR: Failure while downloading https://example.org/foo-1.0.tar.gz\n" +
+				"    Aborting...\n",
+			want: "==> ERROR: Failure while downloading https://example.org/foo-1.0.tar.gz",
+		},
+		{
+			name: "checksum mismatch",
+			log: "==> Validating source files with sha256sums...\n" +
+				"    foo-1.0.tar.gz ... FAILED\n" +
+				"==> ERROR: One or more files did not pass the validity check!\n" +
+				"==> ERROR: Could not download sources.\n",
+		},
+		{
+			name: "failed check",
+			log: "==> ERROR: A failure occurred in check().\n" +
+				"    Aborting...\n",
+		},
+		{
+			name: "quoted by a build",
+			log: "echo '==> ERROR: Failure while downloading x'\n" +
+				"  ==> ERROR: Failure while downloading x\n",
+		},
+	} {
+		if got := reSourceError.FindString(tt.log); got != tt.want {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}

@@ -33,6 +33,10 @@ const repoChanBuffer = 1000
 // from upstream forever.
 const maxIsolationFailures = 5
 
+// maxSourceRetries is how often one version is built again after makepkg could
+// not fetch a source, before the failure is recorded like any other.
+const maxSourceRetries = 3
+
 // buildShutdownTimeout bounds how long shutdown waits for in-flight builds to
 // run their own cleanup. It has to stay comfortably under the unit's
 // TimeoutStopSec, since overrunning that trades a few orphaned directories for a
@@ -44,6 +48,36 @@ const buildShutdownTimeout = 60 * time.Second
 // on failure, so a hung pull would stall the cycle for nothing. The startup clone
 // stays unbounded, since a deadline there would turn a hang into a Fatalf.
 const stateRepoPullTimeout = 5 * time.Minute
+
+// retryCounter counts failures per key. In memory only: a restart grants every
+// key its retries again, which costs less than a database column for a rare
+// event.
+type retryCounter struct {
+	mu    sync.Mutex
+	tries map[string]int
+}
+
+// again counts one more failure of key and reports whether it may be retried.
+// A key past limit starts over, so a version requeued later gets its retries.
+func (c *retryCounter) again(key string, limit int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tries == nil {
+		c.tries = make(map[string]int)
+	}
+	c.tries[key]++
+	if c.tries[key] > limit {
+		delete(c.tries, key)
+		return false
+	}
+	return true
+}
+
+func (c *retryCounter) forget(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.tries, key)
+}
 
 // repoDBPath is the pacman db of a repo-march.
 func repoDBPath(fullRepo string) string {
@@ -177,6 +211,7 @@ type BuildManager struct {
 	// sudoers edit) puts every eligible package back every cycle, each doing a
 	// fresh checkout from gitlab.archlinux.org before failing at the same place.
 	isolationFailures atomic.Int64
+	sourceRetries     retryCounter
 	cycle             *cycleTracker
 	metrics           struct {
 		queueSize             *prometheus.GaugeVec

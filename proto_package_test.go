@@ -902,3 +902,32 @@ func TestBuildCap(t *testing.T) {
 		}
 	}
 }
+
+// Every attempt at one upstream version gets a new build number, and the retry
+// limit only works if they all count against the same key.
+func TestSourceKeyAcrossAttempts(t *testing.T) { //nolint:paralleltest
+	var counter retryCounter
+	keys := make(map[string]struct{})
+	for attempt := 1; attempt <= maxSourceRetries+1; attempt++ {
+		pkgbuild, err := os.CreateTemp(t.TempDir(), "")
+		if err != nil {
+			t.Fatal("unable to setup temp. PKGBUILD")
+		}
+		if _, err := pkgbuild.WriteString(PkgbuildTest); err != nil {
+			t.Fatal("unable to write to temp. PKGBUILD")
+		}
+		_ = pkgbuild.Close()
+
+		p := &ProtoPackage{Pkgbase: "gnome-todo", FullRepo: "extra-x86-64-v3", Pkgbuild: pkgbuild.Name()}
+		if err := p.increasePkgRel(t.Context(), attempt); err != nil {
+			t.Fatalf("attempt %d: increasePkgRel: %v", attempt, err)
+		}
+		keys[p.sourceKey()] = struct{}{}
+		if got, want := counter.again(p.sourceKey(), maxSourceRetries), attempt <= maxSourceRetries; got != want {
+			t.Errorf("attempt %d (version %s): retried %t, want %t", attempt, p.Version, got, want)
+		}
+	}
+	if len(keys) != 1 {
+		t.Errorf("attempts at one upstream version used %d keys: %v", len(keys), keys)
+	}
+}
