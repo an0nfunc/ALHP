@@ -492,21 +492,11 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		return time.Since(start), fmt.Errorf("error scanning builddir for artifacts: %w", err)
 	}
 
-	holdingDir := filepath.Join(conf.Basedir.Work, waitingDir, p.FullRepo)
-	for _, file := range copyFiles {
-		err = os.MkdirAll(holdingDir, 0o755)
-		if err != nil {
-			return time.Since(start), fmt.Errorf("error creating %s: %w", holdingDir, err)
-		}
-		err = copy.Copy(file, filepath.Join(holdingDir, filepath.Base(file)))
-		if err != nil {
-			return time.Since(start), fmt.Errorf("error while copying file to %s: %w", filepath.Join(holdingDir, filepath.Base(file)), err)
-		}
-
-		if filepath.Ext(file) != ".sig" {
-			p.PkgFiles = append(p.PkgFiles, filepath.Join(holdingDir, filepath.Base(file)))
-		}
+	staged, err := stageArtifacts(copyFiles, filepath.Join(conf.Basedir.Work, waitingDir, p.FullRepo))
+	if err != nil {
+		return time.Since(start), err
 	}
+	p.PkgFiles = append(p.PkgFiles, staged...)
 
 	// the build itself succeeded, so any log from an earlier failure is stale.
 	// Removed before the soname check below, which can return early: leaving it
@@ -514,6 +504,11 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	if _, err := os.Stat(filepath.Join(conf.Basedir.Repo, logDir, p.March, p.Pkgbase+".log")); err == nil {
 		err := os.Remove(filepath.Join(conf.Basedir.Repo, logDir, p.March, p.Pkgbase+".log"))
 		if err != nil {
+			// the caller purges the published version, so a staged build left
+			// here would be published by the next cycle as if it had succeeded
+			if dErr := p.discardArtifacts(); dErr != nil {
+				log.Errorf("[P] %s->%s error discarding artifacts: %v", p.FullRepo, p.Pkgbase, dErr)
+			}
 			return time.Since(start), fmt.Errorf("error removing log: %w", err)
 		}
 	}
@@ -693,6 +688,40 @@ func (p *ProtoPackage) discardArtifacts() error {
 	}
 	p.PkgFiles = nil
 	return nil
+}
+
+// stageArtifacts copies files into holdingDir and returns the staged package
+// paths, signatures left out. A failure removes everything it copied, since a
+// failed build reaches the purge of the published version and a partial staging
+// would then be published in its place.
+func stageArtifacts(files []string, holdingDir string) (pkgFiles []string, err error) {
+	if err = os.MkdirAll(holdingDir, 0o755); err != nil {
+		return nil, fmt.Errorf("error creating %s: %w", holdingDir, err)
+	}
+
+	created := make([]string, 0, len(files))
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, file := range created {
+			if rErr := os.Remove(file); rErr != nil && !os.IsNotExist(rErr) {
+				log.Errorf("unable to remove partially staged %s: %v", file, rErr)
+			}
+		}
+	}()
+
+	for _, file := range files {
+		dest := filepath.Join(holdingDir, filepath.Base(file))
+		created = append(created, dest)
+		if err = copy.Copy(file, dest); err != nil {
+			return nil, fmt.Errorf("error while copying file to %s: %w", dest, err)
+		}
+		if filepath.Ext(file) != ".sig" {
+			pkgFiles = append(pkgFiles, dest)
+		}
+	}
+	return pkgFiles, nil
 }
 
 type setupOutcome int

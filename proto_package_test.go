@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"strings"
 	"syscall"
@@ -741,4 +742,86 @@ func TestIsBuilt(t *testing.T) { //nolint:paralleltest
 	if built, err := (&ProtoPackage{FullRepo: fullRepo}).IsBuilt(); err != nil || built {
 		t.Errorf("a package without a row counted as built: %t, %v", built, err)
 	}
+}
+
+func TestStageArtifacts(t *testing.T) {
+	t.Parallel()
+
+	const (
+		first  = "foo-1.0-1.1-x86_64.pkg.tar.zst"
+		second = "foo-docs-1.0-1.1-any.pkg.tar.zst"
+	)
+	sources := func(t *testing.T, missing string) []string {
+		t.Helper()
+
+		dir := t.TempDir()
+		var files []string
+		for _, name := range []string{first, first + ".sig", second} {
+			path := filepath.Join(dir, name)
+			files = append(files, path)
+			if name == missing {
+				continue
+			}
+			if err := os.WriteFile(path, []byte(name), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return files
+	}
+	staged := func(t *testing.T, dir string) []string {
+		t.Helper()
+
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return names
+	}
+
+	t.Run("all copied", func(t *testing.T) {
+		t.Parallel()
+
+		holding := filepath.Join(t.TempDir(), waitingDir)
+		got, err := stageArtifacts(sources(t, ""), holding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{filepath.Join(holding, first), filepath.Join(holding, second)}
+		if !slices.Equal(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+		if names := staged(t, holding); !slices.Equal(names, []string{first, first + ".sig", second}) {
+			t.Errorf("staged %v", names)
+		}
+	})
+
+	for _, missing := range []string{first + ".sig", second} {
+		t.Run("missing "+missing, func(t *testing.T) {
+			t.Parallel()
+
+			holding := t.TempDir()
+			if _, err := stageArtifacts(sources(t, missing), holding); err == nil {
+				t.Fatal("no error for a missing source")
+			}
+			if names := staged(t, holding); len(names) != 0 {
+				t.Errorf("a failed staging left %v behind", names)
+			}
+		})
+	}
+
+	t.Run("holding dir not creatable", func(t *testing.T) {
+		t.Parallel()
+
+		parent := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(parent, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stageArtifacts(sources(t, ""), filepath.Join(parent, waitingDir)); err == nil {
+			t.Error("no error for a holding dir below a regular file")
+		}
+	})
 }
