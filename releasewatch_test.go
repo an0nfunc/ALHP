@@ -9,6 +9,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v2"
 )
 
 const (
@@ -790,5 +792,22 @@ func TestKeepsSonameUsesPassSets(t *testing.T) {
 	}
 	if newReleaseWatcher(t.TempDir()).keepsSoname(testMarchV3, consumer, []string{provider}, idx) {
 		t.Error("kept without a pass result")
+	}
+}
+
+func TestConfigDistReleaseSets(t *testing.T) {
+	t.Parallel()
+
+	raw, err := os.ReadFile("config_dist.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c Conf
+	if err := yaml.Unmarshal(raw, &c); err != nil {
+		t.Fatal(err)
+	}
+	got := c.ReleaseSets
+	if got.Mode != releaseModeEnforce || got.Interval != "5m" || got.BurstGap != "2m" || got.Lookback != "336h" {
+		t.Errorf("config_dist.yaml release_sets = %+v", got)
 	}
 }

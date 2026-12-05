@@ -196,8 +196,10 @@ build (e.g. `chromium`).
 You can always check on the progress of the current build cycle on the [package status page](https://status.alhp.dev).
 Please refrain from opening issues caused by packages currently in queue/not yet built/not yet moved to the repo.
 Please keep in mind that large rebuilds such as `openssl` or `python` can take days to complete on our current build
-hardware. Upgrading while such a rebuild is in progress can leave ALHP and Arch packages at mismatched versions, which
-is tracked in [#281](https://somegit.dev/ALHP/ALHP.GO/issues/281).
+hardware. When Arch releases a group of packages that depend on each other (such a rebuild, or a kernel with its
+modules), ALHP withdraws its outdated builds of that group as soon as you would otherwise get them next to new builds of
+the rest ([#281](https://somegit.dev/ALHP/ALHP.GO/issues/281)). pacman then installs Arch's builds of those packages
+until ALHP's are published, so expect them to be downloaded twice.
 
 ### Debug symbols
 

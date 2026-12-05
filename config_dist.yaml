@@ -79,5 +79,22 @@ housekeeping:
   # accepts any time.ParseDuration string (e.g. "1h", "30m"), default: 1h
   stuck_built_timeout: "1h"
 
+release_sets:
+  # what to do when Arch releases packages that belong together (a rebuild, a
+  # kernel with its modules) and users would get our outdated builds of some
+  # of them next to new builds of the rest: enforce withdraws those outdated
+  # builds, observe only logs what it would withdraw, off disables the check.
+  # default: enforce
+  mode: enforce
+  # how often the state repo is checked for new releases
+  # accepts any time.ParseDuration string, at least 1m, default: 5m
+  interval: "5m"
+  # longest pause between two changes by one packager that still counts as one
+  # release. accepts any time.ParseDuration string, default: 2m
+  burst_gap: "2m"
+  # how far back releases are tracked, has to exceed the longest build cycle
+  # accepts any time.ParseDuration string, default: 336h
+  lookback: "336h"
+
 metrics:
   port: 9568
