@@ -1176,6 +1176,10 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 		}
 		debugHK()
 		sweepNetns(ctx)
+		// before the queue, so promotion in this cycle sees its result
+		if err := heldHK(ctx); err != nil {
+			log.Warningf("[PB] held-build housekeeping failed: %v", err)
+		}
 
 		// fetch updates between sync runs
 		b.cycle.enter(phaseUpdatingChroot)

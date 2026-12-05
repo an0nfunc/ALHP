@@ -17,8 +17,10 @@ import (
 // A held build is a pre-build kept unpublished until Arch releases its tag.
 // Why one was deleted, as the prebuild_dropped_total reason label.
 const (
-	dropSoname   = "soname"
-	dropUnusable = "unusable"
+	dropReasonSuperseded   = "superseded"
+	dropReasonSoname       = "soname"
+	dropReasonAlreadyBuilt = "already_built"
+	dropReasonUnusable     = "unusable"
 )
 
 type heldOutcome int
@@ -50,13 +52,13 @@ type heldJudgement struct {
 func (j heldJudgement) outcome() (what heldOutcome, reason string) {
 	switch {
 	case !j.filesOK, !j.numberClear:
-		return heldDrop, dropUnusable
+		return heldDrop, dropReasonUnusable
 	case j.syncErr != nil:
 		return heldWait, "waiting for mirror"
 	case j.depBehind != "":
 		return heldWait, "waiting for " + j.depBehind
 	case len(j.stale) > 0:
-		return heldDrop, dropSoname
+		return heldDrop, dropReasonSoname
 	default:
 		return heldPromote, ""
 	}
@@ -356,7 +358,7 @@ func (b *BuildManager) promote(ctx context.Context, pkg *ProtoPackage, held held
 		case stepMove:
 			if err := moveHeld(own, pkg.level.targetDir(pkg.FullRepo)); err != nil {
 				log.Errorf("[PB] %s->%s error staging the %s build, dropping it: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
-				b.dropHeld(ctx, held, own, dropUnusable)
+				b.dropHeld(ctx, held, own, dropReasonUnusable)
 				return false
 			}
 		case stepFinish:
@@ -415,4 +417,65 @@ func moveHeld(files []string, dir string) error {
 		}
 	}
 	return nil
+}
+
+// skipReasonLeft marks a held build whose tag is in no repo; the row's updated
+// time is when that was first seen.
+const skipReasonLeft = "left its repo"
+
+type heldFate int
+
+const (
+	fateKeep heldFate = iota
+	// fateMark records that the tag is in no repo, which starts prebuild.keep
+	fateMark
+	fateDrop
+)
+
+// heldState is what decides whether a held build is still wanted.
+type heldState struct {
+	tag string
+	// the pkgbase's current state tag in each configured level
+	levelTags []string
+	// the pkgbase's state tag in stable, and the tag its stable row carries
+	stableStateTag, stableRowTag string
+	// zero while the row carries no mark
+	missingSince time.Time
+}
+
+// fate keeps a held build while its tag is in a level or in stable. A tag in no
+// repo is kept for keep after it was first seen missing, which covers the
+// commits between Arch taking a package out of one repo and putting it into the
+// next. Once stable built the tag itself, the held build is dropped at once.
+func (h *heldState) fate(now time.Time, keep time.Duration) (what heldFate, reason string) {
+	switch {
+	case h.stableRowTag == h.tag:
+		return fateDrop, dropReasonAlreadyBuilt
+	case h.present():
+		return fateKeep, ""
+	case h.missingSince.IsZero():
+		return fateMark, ""
+	case now.Sub(h.missingSince) > keep:
+		return fateDrop, dropReasonSuperseded
+	default:
+		return fateKeep, ""
+	}
+}
+
+// present reports whether the tag is in a level or in stable's state.
+func (h *heldState) present() bool {
+	return slices.Contains(h.levelTags, h.tag) || h.stableStateTag == h.tag
+}
+
+// orphanHeld returns the files of a held directory that no built row owns,
+// signatures included. A file whose package information cannot be read is
+// owned by nobody: nothing can publish it.
+func orphanHeld(files []string, owned map[string]struct{}) []string {
+	var orphans []string
+	for _, file := range files {
+		if _, ok := owned[file]; !ok {
+			orphans = append(orphans, file)
+		}
+	}
+	return orphans
 }

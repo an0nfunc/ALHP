@@ -46,14 +46,14 @@ func TestHeldOutcome(t *testing.T) {
 		want       heldOutcome
 		wantReason string
 	}{
-		{"files missing", heldJudgement{numberClear: true}, heldDrop, dropUnusable},
-		{"number not clear", heldJudgement{filesOK: true}, heldDrop, dropUnusable},
+		{"files missing", heldJudgement{numberClear: true}, heldDrop, dropReasonUnusable},
+		{"number not clear", heldJudgement{filesOK: true}, heldDrop, dropReasonUnusable},
 		{"sync DBs unreadable", heldJudgement{filesOK: true, numberClear: true, syncErr: syncErr}, heldWait, "waiting for mirror"},
 		{"dependency behind", heldJudgement{filesOK: true, numberClear: true, depBehind: "libfoo==2-1"}, heldWait,
 			"waiting for libfoo==2-1"},
-		{"soname mismatch", heldJudgement{filesOK: true, numberClear: true, stale: mismatch}, heldDrop, dropSoname},
+		{"soname mismatch", heldJudgement{filesOK: true, numberClear: true, stale: mismatch}, heldDrop, dropReasonSoname},
 		{"promote", heldJudgement{filesOK: true, numberClear: true}, heldPromote, ""},
-		{"files missing and mirror behind", heldJudgement{numberClear: true, depBehind: "libfoo==2-1"}, heldDrop, dropUnusable},
+		{"files missing and mirror behind", heldJudgement{numberClear: true, depBehind: "libfoo==2-1"}, heldDrop, dropReasonUnusable},
 		{"mirror behind and soname mismatch", heldJudgement{filesOK: true, numberClear: true, depBehind: "libfoo==2-1", stale: mismatch},
 			heldWait, "waiting for libfoo==2-1"},
 	}
@@ -249,5 +249,67 @@ func TestPromotionSteps(t *testing.T) {
 
 	if got := promotionSteps(); !slices.Equal(got, []promotionStep{stepOwn, stepMove, stepFinish}) {
 		t.Errorf("got %v", got)
+	}
+}
+
+func TestHeldFate(t *testing.T) {
+	t.Parallel()
+
+	const (
+		keep    = 24 * time.Hour
+		tag     = "abc"
+		otherTg = "def"
+	)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name       string
+		h          heldState
+		want       heldFate
+		wantReason string
+	}{
+		{"in its own level", heldState{tag: tag, levelTags: []string{tag, ""}}, fateKeep, ""},
+		{"in another level", heldState{tag: tag, levelTags: []string{otherTg, tag}}, fateKeep, ""},
+		{"in stable's state", heldState{tag: tag, levelTags: []string{otherTg}, stableStateTag: tag}, fateKeep, ""},
+		{"stable row already has it", heldState{tag: tag, levelTags: []string{tag}, stableStateTag: tag, stableRowTag: tag},
+			fateDrop, dropReasonAlreadyBuilt},
+		{"nowhere without a mark", heldState{tag: tag, levelTags: []string{otherTg}, stableStateTag: otherTg}, fateMark, ""},
+		{"nowhere with a young mark", heldState{tag: tag, missingSince: now.Add(-time.Hour)}, fateKeep, ""},
+		{"nowhere with a mark exactly keep old", heldState{tag: tag, missingSince: now.Add(-keep)}, fateKeep, ""},
+		{"nowhere with an older mark", heldState{tag: tag, missingSince: now.Add(-keep - time.Second)}, fateDrop, dropReasonSuperseded},
+		{"reappeared with a mark", heldState{tag: tag, levelTags: []string{tag}, missingSince: now.Add(-2 * keep)}, fateKeep, ""},
+	}
+	for _, tt := range tests {
+		got, reason := tt.h.fate(now, keep)
+		if got != tt.want || reason != tt.wantReason {
+			t.Errorf("%s: got %d %q, want %d %q", tt.name, got, reason, tt.want, tt.wantReason)
+		}
+	}
+}
+
+func TestOrphanHeld(t *testing.T) {
+	t.Parallel()
+
+	const dir = "/held"
+	pkgFile, dbgFile := filepath.Join(dir, heldFile), filepath.Join(dir, heldDbgFile)
+	stray := filepath.Join(dir, "bar-1.0-1.1-x86_64.pkg.tar.zst")
+	bad := filepath.Join(dir, "foo-doc-1.0-2.1-x86_64.pkg.tar.zst")
+	owned := map[string]struct{}{pkgFile: {}, pkgFile + ".sig": {}, dbgFile: {}, dbgFile + ".sig": {}}
+
+	tests := []struct {
+		name  string
+		files []string
+		want  []string
+	}{
+		{"all owned", []string{pkgFile, pkgFile + ".sig"}, nil},
+		{"debug package of a built row", []string{pkgFile, dbgFile, dbgFile + ".sig"}, nil},
+		{"an unowned package", []string{pkgFile, stray}, []string{stray}},
+		{"an unowned signature", []string{pkgFile, stray + ".sig"}, []string{stray + ".sig"}},
+		{"an unreadable file", []string{pkgFile, bad}, []string{bad}},
+		{"empty directory", nil, nil},
+	}
+	for _, tt := range tests {
+		if got := orphanHeld(tt.files, owned); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		}
 	}
 }
