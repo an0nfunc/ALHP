@@ -116,6 +116,12 @@ type Conf struct {
 		BurstGap string `yaml:"burst_gap"`
 		Lookback string
 	} `yaml:"release_sets"`
+	Prebuild struct {
+		Levels       []string
+		Slice        string
+		MaxBuildTime string `yaml:"max_build_time"`
+		Keep         string
+	} `yaml:"prebuild"`
 	MaxCloneRetries uint64 `yaml:"max_clone_retries"`
 	Metrics         struct {
 		Port uint32

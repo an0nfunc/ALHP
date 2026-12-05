@@ -96,5 +96,15 @@ release_sets:
   # accepts any time.ParseDuration string, default: 336h
   lookback: "336h"
 
+#prebuild:
+#  # pre-release repos to build ahead from (pgx only, read at startup); empty or absent disables pre-building
+#  levels: [staging, testing]
+#  # how long a cycle keeps starting pre-builds after its publish, default: 30m
+#  slice: "30m"
+#  # pre-builds expected or found to run longer are left to the build at release, "0" disables, default: 1h
+#  max_build_time: "1h"
+#  # how long an unpublished pre-build is kept after its version left every repo, default: 24h
+#  keep: "24h"
+
 metrics:
   port: 9568
