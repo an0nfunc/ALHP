@@ -490,71 +490,193 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 				if _, err := os.Stat(repoDBPath(pkg.FullRepo)); err != nil {
 					continue
 				}
-				if len(pkg.PkgFiles) == 0 {
-					if err := pkg.findPkgFiles(); err != nil {
-						log.Warningf("[%s/%s] unable to find files: %v", pkg.FullRepo, pkg.Pkgbase, err)
-						continue
-					} else if len(pkg.PkgFiles) == 0 {
-						if pkg.DBPackage != nil {
-							err = pkg.DBPackage.Update().ClearRepoVersion().ClearTagRev().Exec(ctx)
-							if err != nil {
-								log.Error(err)
-							}
-						}
-						continue
-					}
-				}
-
-				var realPkgs []string
-				seen := make(map[string]struct{})
-				for _, filePath := range pkg.PkgFiles {
-					if _, err := os.Stat(filePath); err != nil {
-						continue
-					}
-					name := Package(filePath).Name()
-					if _, dup := seen[name]; dup {
-						continue
-					}
-					seen[name] = struct{}{}
-					realPkgs = append(realPkgs, name)
-				}
-
-				if len(realPkgs) == 0 {
-					continue
-				}
-
 				b.repoWG.Add(1)
 				repoLockFile := lockRepoShared()
-				args := make([]string, 0, 3+len(realPkgs))
-				args = append(args, "-s", "-v", repoDBPath(pkg.FullRepo))
-				args = append(args, realPkgs...)
-				cmd := exec.CommandContext(ctx, "repo-remove", args...)
-				res, err := cmd.CombinedOutput()
-				log.Debug(string(res))
-				if err != nil && cmd.ProcessState.ExitCode() == 1 {
-					log.Warningf("error while deleting package %s: %s", pkg.Pkgbase, string(res))
-				}
-
-				if pkg.DBPackage != nil {
-					err = pkg.DBPackage.Update().ClearRepoVersion().ClearTagRev().Exec(ctx)
-					if err != nil {
-						log.Error(err)
-					}
-				}
-
-				for _, file := range pkg.PkgFiles {
-					_ = os.Remove(file)
-					_ = os.Remove(file + ".sig")
-				}
-				err = updateLastUpdated()
-				if err != nil {
-					log.Warningf("error updating lastupdate: %v", err)
-				}
+				purgePackage(ctx, pkg)
 				unlockRepo(repoLockFile)
 				b.repoWG.Done()
 			}
 		}
 	}
+}
+
+// purgePackage removes pkg from its repo. repo-remove removes all names or
+// none, so the files and the row are only let go of once the database no longer
+// lists any of them; until then the package stays published and whoever sent
+// the purge acts again. Only what belongs to the pkgbase is touched: a stale row
+// can still list a pkgname another pkgbase has since taken over. A file whose
+// pkgbase cannot be read goes too unless an entry the purge does not own lists
+// it, since repoDBHK would re-add it and fail its batch on it every cycle.
+func purgePackage(ctx context.Context, pkg *ProtoPackage) {
+	listing, err := readRepoListing(ctx, pkg.FullRepo)
+	if err != nil {
+		log.Warningf("[%s] not purging, database unreadable: %v", pkg.FullRepo, err)
+		return
+	}
+	owned := purgeEntries(pkg, listing)
+
+	files := slices.Clone(pkg.PkgFiles)
+	var unreadable []string
+	if base := purgeBase(pkg); base != "" {
+		// read before repo-remove: files left behind once the database lets go of
+		// them would be re-added by repoDBHK
+		repoDir := filepath.Join(conf.Basedir.Repo, pkg.FullRepo, "os", conf.Arch)
+		dirEntries, err := os.ReadDir(repoDir)
+		if err != nil {
+			log.Warningf("[%s] not purging, %s unreadable: %v", pkg.FullRepo, repoDir, err)
+			return
+		}
+		entries := make([]string, 0, len(dirEntries))
+		for _, e := range dirEntries {
+			if !e.IsDir() {
+				entries = append(entries, e.Name())
+			}
+		}
+		// the carried files are checked too: housekeeping fills them by pkgname
+		candidates := slices.DeleteFunc(files, func(file string) bool {
+			_, err := os.Stat(file)
+			return os.IsNotExist(err)
+		})
+		for _, name := range filesOf(entries, purgeNames(pkg, owned)) {
+			candidates = append(candidates, filepath.Join(repoDir, name))
+		}
+		slices.Sort(candidates)
+		files, unreadable = ownFiles(slices.Compact(candidates), base)
+	}
+
+	names := make([]string, 0, len(owned))
+	for _, p := range owned {
+		names = append(names, p.Name)
+	}
+	if len(names) > 0 {
+		args := append([]string{"-s", "-v", repoDBPath(pkg.FullRepo)}, names...)
+		cmd := exec.CommandContext(ctx, "repo-remove", args...)
+		res, err := cmd.CombinedOutput()
+		log.Debug(string(res))
+		if err != nil {
+			log.Warningf("[%s] repo-remove of %v failed, nothing purged: %v: %s", pkg.FullRepo, names, err, res)
+			return
+		}
+	}
+
+	foreign := foreignFiles(listing, owned)
+	for _, file := range unreadable {
+		if _, listed := foreign[filepath.Base(file)]; listed {
+			log.Warningf("[%s] leaving %s, its pkgbase cannot be read and another pkgbase's entry lists it",
+				pkg.FullRepo, file)
+			continue
+		}
+		log.Warningf("[%s] deleting %s, its pkgbase cannot be read and no other entry lists it", pkg.FullRepo, file)
+		files = append(files, file)
+	}
+	for _, file := range files {
+		for _, path := range []string{file, file + ".sig"} {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				log.Warningf("[%s] unable to delete purged %s: %v", pkg.FullRepo, path, err)
+			}
+		}
+	}
+
+	if pkg.DBPackage != nil {
+		if err := pkg.DBPackage.Update().ClearRepoVersion().ClearTagRev().Exec(ctx); err != nil {
+			log.Error(err)
+		}
+	}
+	if len(names) > 0 {
+		if err := updateLastUpdated(); err != nil {
+			log.Warningf("error updating lastupdate: %v", err)
+		}
+	}
+}
+
+// purgeBase returns the pkgbase a purge is about, the row's or else the
+// request's own, and "" when the request only carries files.
+func purgeBase(pkg *ProtoPackage) string {
+	if pkg.DBPackage != nil {
+		return pkg.DBPackage.Pkgbase
+	}
+	return pkg.Pkgbase
+}
+
+// purgeEntries returns the database entries the request owns: with a pkgbase
+// every entry recorded under it, without one the entries of exactly the files
+// it carries, so another version of the same pkgname is not touched.
+func purgeEntries(pkg *ProtoPackage, listing []listedPkg) []listedPkg {
+	base := purgeBase(pkg)
+	var owned []listedPkg
+	for _, p := range listing {
+		if base != "" && p.Base == base ||
+			base == "" && slices.ContainsFunc(pkg.PkgFiles, func(f string) bool { return filepath.Base(f) == p.Filename }) {
+			owned = append(owned, p)
+		}
+	}
+	return owned
+}
+
+// purgeNames returns the pkgnames whose files in the repo directory are
+// candidates for deletion: those of the row, the srcinfo, the carried files and
+// the owned entries, deduplicated and sorted.
+func purgeNames(pkg *ProtoPackage, owned []listedPkg) []string {
+	var names []string
+	if pkg.DBPackage != nil {
+		names = append(names, pkg.DBPackage.Packages...)
+	}
+	if pkg.Srcinfo != nil {
+		for i := range pkg.Srcinfo.Packages {
+			names = append(names, pkg.Srcinfo.Packages[i].Pkgname)
+		}
+	}
+	for _, file := range pkg.PkgFiles {
+		names = append(names, Package(file).Name())
+	}
+	for _, p := range owned {
+		names = append(names, p.Name)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// foreignFiles returns the file names listed by the entries of listing that the
+// purge does not own.
+func foreignFiles(listing, owned []listedPkg) map[string]struct{} {
+	files := make(map[string]struct{})
+	for _, p := range listing {
+		if !slices.Contains(owned, p) {
+			files[p.Filename] = struct{}{}
+		}
+	}
+	return files
+}
+
+// ownFiles splits files by the pkgbase their own .PKGINFO records: those of
+// pkgbase, and those that could not be read. A file of another pkgbase is in
+// neither.
+func ownFiles(files []string, pkgbase string) (own, unreadable []string) {
+	for _, file := range files {
+		base, err := Package(file).Pkgbase()
+		switch {
+		case err != nil:
+			unreadable = append(unreadable, file)
+		case base == pkgbase:
+			own = append(own, file)
+		}
+	}
+	return own, unreadable
+}
+
+// filesOf returns the package files in entries, file names of one repo
+// directory, whose pkgname is one of names. Signatures are left out.
+func filesOf(entries, names []string) []string {
+	var files []string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry, ".sig") {
+			continue
+		}
+		if m := rePkgFile.FindStringSubmatch(entry); len(m) > 1 && slices.Contains(names, m[1]) {
+			files = append(files, entry)
+		}
+	}
+	return files
 }
 
 // addStaged runs repo-add on the files of req and settles each by whether the

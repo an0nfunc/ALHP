@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Morganamilo/go-srcinfo"
 	"github.com/c2h5oh/datasize"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
@@ -307,7 +308,6 @@ func TestSettleAdded(t *testing.T) {
 
 	repo := testRepoExt + "-" + testMarchV3
 	const (
-		kernel    = "linux"
 		kernelLTS = "linux-lts"
 		compiler  = "ldc"
 	)
@@ -341,7 +341,7 @@ func TestSettleAdded(t *testing.T) {
 		},
 		{
 			name:    "listed at a newer version",
-			listing: []listedPkg{listed(kernel, kernel, relNew, repo)},
+			listing: []listedPkg{listed(testPkgLinux, testPkgLinux, relNew, repo)},
 			file:    "linux-1.0-1.1-x86_64.pkg.tar.zst",
 			want:    addSuperseded,
 		},
@@ -366,7 +366,7 @@ func TestSettleAdded(t *testing.T) {
 		{
 			name: "an any file",
 			listing: []listedPkg{{
-				Name: "linux-docs", Base: kernel, Version: relNew, FullRepo: repo,
+				Name: "linux-docs", Base: testPkgLinux, Version: relNew, FullRepo: repo,
 				Filename: "linux-docs-1.0-2.1-any.pkg.tar.zst",
 			}},
 			file: "linux-docs-1.0-2.1-any.pkg.tar.zst",
@@ -389,7 +389,7 @@ func TestSettleAdded(t *testing.T) {
 		},
 		{
 			name:    "a newer prefix of the pkgname",
-			listing: []listedPkg{listed(kernel, kernel, relNew, repo)},
+			listing: []listedPkg{listed(testPkgLinux, testPkgLinux, relNew, repo)},
 			file:    "linux-lts-1.0-1.1-x86_64.pkg.tar.zst",
 			want:    addMissing,
 		},
@@ -455,6 +455,180 @@ func TestRowsListed(t *testing.T) {
 			t.Parallel()
 
 			got := slices.Sorted(maps.Keys(rowsListed(tc.listing, tc.pkgs)))
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPurgeBase(t *testing.T) {
+	t.Parallel()
+
+	const gcc = "gcc"
+	for _, tc := range []struct {
+		name string
+		pkg  *ProtoPackage
+		want string
+	}{
+		{"the row wins", &ProtoPackage{Pkgbase: "gcc-old", DBPackage: &ent.DBPackage{Pkgbase: gcc}}, gcc},
+		{"the request without a row", &ProtoPackage{Pkgbase: gcc}, gcc},
+		{"neither", &ProtoPackage{PkgFiles: []string{"/r/gcc-1.0-1.1-x86_64.pkg.tar.zst"}}, ""},
+	} {
+		if got := purgeBase(tc.pkg); got != tc.want {
+			t.Errorf("%s: purgeBase() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestPurgeEntries(t *testing.T) {
+	t.Parallel()
+
+	repo := testRepoExt + "-" + testMarchV3
+	const (
+		baseA = "a"
+		aLibs = "a-libs"
+		taken = "p"
+		loose = "x"
+	)
+	listing := []listedPkg{
+		listed(baseA, baseA, relOld, repo),
+		listed(aLibs, baseA, relOld, repo),
+		listed(taken, "b", relOld, repo),
+		listed(loose, loose, relNew, repo),
+	}
+	names := func(pkgs []listedPkg) []string {
+		out := make([]string, 0, len(pkgs))
+		for _, p := range pkgs {
+			out = append(out, p.Name)
+		}
+		return out
+	}
+
+	row := &ProtoPackage{DBPackage: &ent.DBPackage{Pkgbase: baseA, Packages: []string{baseA, taken}}}
+	if got := names(purgeEntries(row, listing)); !slices.Equal(got, []string{baseA, aLibs}) {
+		t.Errorf("row of %s: owned %v, want [%s %s]", baseA, got, baseA, aLibs)
+	}
+
+	carried := &ProtoPackage{PkgFiles: []string{filepath.Join("/srv/repo", repo, "os/x86_64", "x-"+relOld+"-x86_64.pkg.tar.zst")}}
+	if got := purgeEntries(carried, listing); len(got) != 0 {
+		t.Errorf("a carried file owned %v, an entry of another version", got)
+	}
+	carried.PkgFiles = []string{filepath.Join("/srv/repo", repo, "os/x86_64", "x-"+relNew+"-x86_64.pkg.tar.zst")}
+	if got := names(purgeEntries(carried, listing)); !slices.Equal(got, []string{loose}) {
+		t.Errorf("a carried file owned %v, want [%s]", got, loose)
+	}
+
+	if got := purgeEntries(row, nil); len(got) != 0 {
+		t.Errorf("nothing listed: owned %v", got)
+	}
+}
+
+func TestPurgeNames(t *testing.T) {
+	t.Parallel()
+
+	repo := testRepoExt + "-" + testMarchV3
+	const (
+		gcc     = "gcc"
+		gccLibs = "gcc-libs"
+		gccAda  = "gcc-ada"
+		gccGo   = "gcc-go"
+		gccObjc = "gcc-objc"
+	)
+	pkg := &ProtoPackage{
+		DBPackage: &ent.DBPackage{Packages: []string{gccLibs, gcc}},
+		Srcinfo:   &srcinfo.Srcinfo{Packages: []srcinfo.Package{{Pkgname: gcc}, {Pkgname: gccAda}}},
+		PkgFiles:  []string{filepath.Join("/srv/repo", repo, "os/x86_64", gccGo+"-"+relOld+"-x86_64.pkg.tar.zst")},
+	}
+	owned := []listedPkg{listed(gccAda, gcc, relOld, repo), listed(gccObjc, gcc, relOld, repo)}
+
+	want := []string{gcc, gccAda, gccGo, gccLibs, gccObjc}
+	if got := purgeNames(pkg, owned); !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if got := purgeNames(&ProtoPackage{}, nil); len(got) != 0 {
+		t.Errorf("nothing to go by: got %v", got)
+	}
+}
+
+func TestFilesOf(t *testing.T) {
+	t.Parallel()
+
+	const (
+		older = "linux-6.12.1-1.1-x86_64.pkg.tar.zst"
+		newer = "linux-6.12.2-1.1-x86_64.pkg.tar.zst"
+		docs  = "linux-docs-6.12.2-1.1-any.pkg.tar.zst"
+	)
+	entries := []string{
+		older, older + ".sig", newer, newer + ".sig", docs,
+		"linux-lts-6.12.2-1.1-x86_64.pkg.tar.zst", "linux-lts-6.12.2-1.1-x86_64.pkg.tar.zst.sig",
+		"extra-x86-64-v3.db", testPkgLinux,
+	}
+
+	if got, want := filesOf(entries, []string{testPkgLinux}), []string{older, newer}; !slices.Equal(got, want) {
+		t.Errorf("linux: got %v, want %v", got, want)
+	}
+	if got, want := filesOf(entries, []string{"linux-docs"}), []string{docs}; !slices.Equal(got, want) {
+		t.Errorf("linux-docs: got %v, want %v", got, want)
+	}
+	if got := filesOf(entries, nil); len(got) != 0 {
+		t.Errorf("no names: got %v", got)
+	}
+}
+
+func TestOwnFiles(t *testing.T) {
+	t.Parallel()
+
+	const (
+		ownBase   = "vim"
+		ownFile   = "vim-9.1-1.1-x86_64.pkg.tar.zst"
+		otherFile = "vim-runtime-9.1-1.1-x86_64.pkg.tar.zst"
+		badFile   = "gvim-9.1-1.1-x86_64.pkg.tar.zst"
+	)
+	dir := t.TempDir()
+	files := []string{
+		stagedPackage(t, dir, ownFile, ownBase),
+		stagedPackage(t, dir, otherFile, "vim-other"),
+		stagedPackage(t, dir, badFile, ""),
+	}
+
+	own, unreadable := ownFiles(files, ownBase)
+	if !slices.Equal(own, []string{filepath.Join(dir, ownFile)}) {
+		t.Errorf("own = %v", own)
+	}
+	if !slices.Equal(unreadable, []string{filepath.Join(dir, badFile)}) {
+		t.Errorf("unreadable = %v", unreadable)
+	}
+}
+
+func TestForeignFiles(t *testing.T) {
+	t.Parallel()
+
+	repo := testRepoExt + "-" + testMarchV3
+	const (
+		vim   = "vim"
+		other = "gvim"
+	)
+	ownEntry := listed(vim, vim, relOld, repo)
+	otherEntry := listed(other, "vim-other", relOld, repo)
+
+	for _, tc := range []struct {
+		name    string
+		listing []listedPkg
+		owned   []listedPkg
+		want    []string
+	}{
+		{"an owned entry protects nothing", []listedPkg{ownEntry}, []listedPkg{ownEntry}, nil},
+		{
+			"an entry of another pkgbase protects its file",
+			[]listedPkg{ownEntry, otherEntry}, []listedPkg{ownEntry}, []string{otherEntry.Filename},
+		},
+		{"an empty listing protects nothing", nil, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := slices.Sorted(maps.Keys(foreignFiles(tc.listing, tc.owned)))
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
