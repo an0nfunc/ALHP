@@ -15,6 +15,7 @@ import (
 	"slices"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/ent/predicate"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,6 +47,62 @@ const stateRepoPullTimeout = 5 * time.Minute
 // repoDBPath is the pacman db of a repo-march.
 func repoDBPath(fullRepo string) string {
 	return filepath.Join(conf.Basedir.Repo, fullRepo, "os", conf.Arch, fullRepo) + ".db.tar.xz"
+}
+
+// staleDBLock reports whether the repo-add lock at path is left over: no
+// process with the pid it records runs repo-add or repo-remove. procRoot is
+// "/proc" outside tests. The command line is checked, not only the pid, since
+// a pid recorded before a reboot can belong to anything now.
+func staleDBLock(path, procRoot string) (bool, error) {
+	content, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	pid, err := strconv.Atoi(strings.TrimSpace(string(content)))
+	if err != nil || pid <= 0 {
+		return true, nil
+	}
+	cmdline, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cmdline"))
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for arg := range strings.SplitSeq(string(cmdline), "\x00") {
+		if base := filepath.Base(arg); base == "repo-add" || base == "repo-remove" {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// clearStaleDBLocks removes the stale lock of every <repo>-<march> database.
+// A repo-add killed with SIGKILL, by the unit's TimeoutStopSec or any other
+// hard stop, leaves its lock behind, and every later repo-add then fails on it.
+func clearStaleDBLocks() {
+	for _, march := range conf.March {
+		for _, repo := range conf.Repos {
+			lock := repoDBPath(repo+"-"+march) + ".lck"
+			stale, err := staleDBLock(lock, "/proc")
+			if err != nil {
+				log.Errorf("unable to judge repo-add lock %s, leaving it: %v", lock, err)
+				continue
+			}
+			if !stale {
+				continue
+			}
+			if err := os.Remove(lock); err != nil && !os.IsNotExist(err) {
+				log.Errorf("unable to remove stale repo-add lock %s: %v", lock, err)
+				continue
+			}
+			log.Warningf("removed stale repo-add lock %s", lock)
+		}
+	}
 }
 
 // repoDBFix repairs a repo db that disagrees with the packages on disk.
@@ -440,12 +497,26 @@ func (b *BuildManager) bounds() boundIndex {
 }
 
 func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
+	// exec.CommandContext answers a cancellation with SIGKILL, which repo-add
+	// cannot trap to remove its lock. Detached from ctx, a command finishes or
+	// gets systemd's SIGTERM (KillMode=control-group), on which repo-add removes
+	// its lock and leaves the database unmodified, which the worker handles like
+	// any other failure. Requests left in the channels are dropped: housekeeping
+	// and the startup pass find purges, fixes and withdrawals again, and repoDBHK
+	// lists the copies of a dropped add at the next cycle, so the next publish
+	// marks their rows.
+	opCtx := context.WithoutCancel(ctx)
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
+		case <-ctx.Done():
+			return
 		case req := <-b.repoAdd[repo]:
 			b.repoWG.Add(1)
 			repoLockFile := lockRepoShared()
-			b.addStaged(ctx, repo, req)
+			b.addStaged(opCtx, repo, req)
 			unlockRepo(repoLockFile)
 			b.repoWG.Done()
 		case fix := <-b.repoFix[repo]:
@@ -455,7 +526,7 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 
 			if len(fix.remove) > 0 {
 				args := append([]string{"-s", "-v", dbFile}, fix.remove...)
-				cmd := exec.CommandContext(ctx, "repo-remove", args...)
+				cmd := exec.CommandContext(opCtx, "repo-remove", args...)
 				res, err := cmd.CombinedOutput()
 				log.Debug(string(res))
 				if err != nil {
@@ -465,7 +536,7 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 
 			if len(fix.readd) > 0 {
 				args := append([]string{"-s", "-v", "-p", "-n", dbFile}, fix.readd...)
-				cmd := exec.CommandContext(ctx, "repo-add", args...)
+				cmd := exec.CommandContext(opCtx, "repo-add", args...)
 				res, err := cmd.CombinedOutput()
 				log.Debug(string(res))
 				if err != nil {
@@ -481,7 +552,7 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 		case req := <-b.repoWithdraw[repo]:
 			b.repoWG.Add(1)
 			repoLockFile := lockRepoShared()
-			withdrawListed(ctx, repo, req.entries)
+			withdrawListed(opCtx, repo, req.entries)
 			unlockRepo(repoLockFile)
 			b.repoWG.Done()
 			close(req.done)
@@ -492,7 +563,7 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 				}
 				b.repoWG.Add(1)
 				repoLockFile := lockRepoShared()
-				purgePackage(ctx, pkg)
+				purgePackage(opCtx, pkg)
 				unlockRepo(repoLockFile)
 				b.repoWG.Done()
 			}

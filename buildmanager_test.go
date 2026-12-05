@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"os"
@@ -631,6 +632,61 @@ func TestForeignFiles(t *testing.T) {
 			got := slices.Sorted(maps.Keys(foreignFiles(tc.listing, tc.owned)))
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStaleDBLock(t *testing.T) {
+	t.Parallel()
+
+	const pid = "4242"
+	for _, tc := range []struct {
+		name    string
+		lock    *string
+		cmdline *string
+		mode    os.FileMode
+		want    bool
+		wantErr bool
+	}{
+		{name: "no lock file"},
+		{name: "a pid without a process", lock: new(pid + "\n"), want: true},
+		{name: "a running repo-add", lock: new(pid + "\n"), cmdline: new("bash\x00/usr/bin/repo-add\x00-s\x00-v\x00x.db.tar.xz\x00")},
+		{name: "a running repo-remove", lock: new(pid + "\n"), cmdline: new("/bin/bash\x00/usr/bin/repo-remove\x00x.db.tar.xz\x00")},
+		{name: "a recycled pid", lock: new(pid + "\n"), cmdline: new("sleep\x00100\x00"), want: true},
+		{name: "an empty lock", lock: new(""), want: true},
+		{name: "not a pid", lock: new("abc\n"), want: true},
+		{name: "unreadable", lock: new(pid + "\n"), mode: 0o200, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if tc.mode != 0 && os.Geteuid() == 0 {
+				t.Skip("root reads any file")
+			}
+			dir, procRoot := t.TempDir(), t.TempDir()
+			lock := filepath.Join(dir, "extra-x86-64-v3.db.tar.xz.lck")
+			if tc.lock != nil {
+				mode := cmp.Or(tc.mode, 0o600)
+				if err := os.WriteFile(lock, []byte(*tc.lock), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.cmdline != nil {
+				if err := os.MkdirAll(filepath.Join(procRoot, pid), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(procRoot, pid, "cmdline"), []byte(*tc.cmdline), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			stale, err := staleDBLock(lock, procRoot)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("staleDBLock() error = %v, want error %t", err, tc.wantErr)
+			}
+			if stale != tc.want {
+				t.Errorf("staleDBLock() = %t, want %t", stale, tc.want)
 			}
 		})
 	}

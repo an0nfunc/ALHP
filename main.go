@@ -133,6 +133,8 @@ func main() {
 	if err != nil {
 		log.Panicf("unable to setup chroot: %v", err)
 	}
+	// before syncMarchs starts the repo workers, so no lock found is one of ours
+	clearStaleDBLocks()
 	err = syncMarchs(ctx)
 	if err != nil {
 		log.Panicf("error syncing marchs: %v", err)
