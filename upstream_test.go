@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sethvargo/go-retry"
 )
 
 // testRef is the tag the tests clone and fetch.
@@ -1044,4 +1046,28 @@ func processesMentioning(t *testing.T, s string) []string {
 	}
 
 	return found
+}
+
+func TestWithMaxDuration(t *testing.T) {
+	t.Parallel()
+
+	constant := func(wait time.Duration, stop bool) retry.Backoff {
+		return func(uint64) (time.Duration, bool) { return wait, stop }
+	}
+
+	if wait, stop := withMaxDuration(time.Hour, constant(time.Minute, false))(0); stop || wait != time.Minute {
+		t.Errorf("wait inside the limit: got %s, stop %t", wait, stop)
+	}
+	if wait, stop := withMaxDuration(time.Hour, constant(2*time.Hour, false))(0); stop || wait > time.Hour || wait < 59*time.Minute {
+		t.Errorf("wait past the limit: got %s, stop %t, want what is left of the hour", wait, stop)
+	}
+	if _, stop := withMaxDuration(time.Hour, constant(time.Minute, true))(0); !stop {
+		t.Error("next stopped, backoff did not stop")
+	}
+
+	expired := withMaxDuration(time.Nanosecond, constant(time.Minute, false))
+	time.Sleep(time.Millisecond)
+	if _, stop := expired(0); !stop {
+		t.Error("limit has passed, backoff did not stop")
+	}
 }

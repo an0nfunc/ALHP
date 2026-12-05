@@ -366,6 +366,27 @@ func retryAfter(h http.Header) (time.Duration, bool) {
 	return time.Duration(s) * time.Second, true
 }
 
+// withMaxDuration stops retrying once limit has passed since it was built and
+// cuts the last wait to what is left. The context deadline go-retry suggests
+// for this would also cut a running attempt short.
+func withMaxDuration(limit time.Duration, next retry.Backoff) retry.Backoff {
+	start := time.Now()
+	return func(attempt uint64) (time.Duration, bool) {
+		left := limit - time.Since(start)
+		if left <= 0 {
+			return 0, true
+		}
+		wait, stop := next(attempt)
+		if stop {
+			return 0, true
+		}
+		if wait <= 0 || wait > left {
+			wait = left
+		}
+		return wait, false
+	}
+}
+
 // tree returns a checkout of pkgbase at ref under the cache dir. Callers copy it
 // before building, since builds edit the PKGBUILD in place.
 func (u *upstream) tree(ctx context.Context, pkgbase, ref string) (string, error) {
@@ -376,9 +397,9 @@ func (u *upstream) tree(ctx context.Context, pkgbase, ref string) (string, error
 	return u.cached(u.trees, upstreamKey(pkgbase, ref), func() (string, error) {
 		dir := filepath.Join(u.cacheDir, pkgbase, ref)
 		url := fmt.Sprintf("%s/%s.git", u.baseURL, gitlabProject(pkgbase))
-		// built here because WithMaxDuration's clock starts when it is built. It
+		// built here because withMaxDuration's clock starts when it is built. It
 		// never interrupts a running attempt, hence the per-attempt deadline.
-		backoff := retry.WithMaxRetries(u.maxRetries, retry.WithMaxDuration(u.maxDuration,
+		backoff := retry.WithMaxRetries(u.maxRetries, withMaxDuration(u.maxDuration,
 			retry.WithCappedDuration(u.maxDelay, retry.NewFibonacci(u.baseDelay))))
 
 		err := retry.Do(ctx, backoff, func(ctx context.Context) error {
