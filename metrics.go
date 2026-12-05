@@ -93,6 +93,16 @@ func (b *BuildManager) setupMetrics(port uint32) {
 		Help: "Builds held back until Arch releases their version",
 	}, []string{"level", "march"})
 
+	b.metrics.prebuildPromoted = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "prebuild_promoted_total",
+		Help: "Held builds published once Arch released their version",
+	}, []string{labelRepository})
+
+	b.metrics.prebuildDropped = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "prebuild_dropped_total",
+		Help: "Held builds deleted, by reason",
+	}, []string{"level", "reason"})
+
 	b.cycle = newCycleTracker(promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "build_cycle_phase",
 		Help: "Build cycle phase, 1 for the current phase and 0 for the others",

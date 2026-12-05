@@ -1,0 +1,253 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+)
+
+const (
+	heldTag     = "1.0-2"
+	heldBase    = "foo"
+	heldFile    = "foo-1.0-2.1-x86_64.pkg.tar.zst"
+	heldLibFile = "foo-libs-1.0-2.1-x86_64.pkg.tar.zst"
+	heldDbgFile = "foo-debug-1.0-2.1-x86_64.pkg.tar.zst"
+	depGlibc    = "glibc"
+)
+
+// heldPackage writes a package of pkgbase into dir whose .PKGINFO carries the
+// given extra lines.
+func heldPackage(t *testing.T, dir, file, pkgbase string, lines ...string) string {
+	t.Helper()
+
+	body := "pkgname = " + Package(file).Name() + "\npkgbase = " + pkgbase + "\npkgver = 1.0-2.1\n" +
+		strings.Join(lines, "\n") + "\n"
+	path := filepath.Join(dir, file)
+	writeTestPackage(t, path, []tarMember{{Name: pkginfoName, Content: []byte(body)}})
+	return path
+}
+
+func TestHeldOutcome(t *testing.T) {
+	t.Parallel()
+
+	mismatch := []SonameMismatch{{Version: "2"}}
+	syncErr := errors.New("sync DB unreadable")
+	tests := []struct {
+		name       string
+		j          heldJudgement
+		want       heldOutcome
+		wantReason string
+	}{
+		{"files missing", heldJudgement{numberClear: true}, heldDrop, dropUnusable},
+		{"number not clear", heldJudgement{filesOK: true}, heldDrop, dropUnusable},
+		{"sync DBs unreadable", heldJudgement{filesOK: true, numberClear: true, syncErr: syncErr}, heldWait, "waiting for mirror"},
+		{"dependency behind", heldJudgement{filesOK: true, numberClear: true, depBehind: "libfoo==2-1"}, heldWait,
+			"waiting for libfoo==2-1"},
+		{"soname mismatch", heldJudgement{filesOK: true, numberClear: true, stale: mismatch}, heldDrop, dropSoname},
+		{"promote", heldJudgement{filesOK: true, numberClear: true}, heldPromote, ""},
+		{"files missing and mirror behind", heldJudgement{numberClear: true, depBehind: "libfoo==2-1"}, heldDrop, dropUnusable},
+		{"mirror behind and soname mismatch", heldJudgement{filesOK: true, numberClear: true, depBehind: "libfoo==2-1", stale: mismatch},
+			heldWait, "waiting for libfoo==2-1"},
+	}
+	for _, tt := range tests {
+		got, reason := tt.j.outcome()
+		if got != tt.want || reason != tt.wantReason {
+			t.Errorf("%s: got %d %q, want %d %q", tt.name, got, reason, tt.want, tt.wantReason)
+		}
+	}
+}
+
+func TestPickHeld(t *testing.T) {
+	t.Parallel()
+
+	otherTag := "1.0-1"
+	tag := heldTag
+	testingLevel, stagingLevel := &level{name: levelTesting}, &level{name: levelStaging}
+	built := func(l *level, tag *string) heldRow {
+		return heldRow{level: l, row: &ent.DBPackage{Status: dbpackage.StatusBuilt, TagRev: tag}}
+	}
+	queued := heldRow{level: testingLevel, row: &ent.DBPackage{Status: dbpackage.StatusQueued, TagRev: &tag}}
+
+	tests := []struct {
+		name   string
+		rows   []heldRow
+		want   *level
+		wantOK bool
+	}{
+		{"built with the tag", []heldRow{built(testingLevel, &tag)}, testingLevel, true},
+		{"built with another tag", []heldRow{built(testingLevel, &otherTag)}, nil, false},
+		{"built without a tag", []heldRow{built(testingLevel, nil)}, nil, false},
+		{"the tag on a row that is not built", []heldRow{queued}, nil, false},
+		{"two levels with the tag", []heldRow{built(testingLevel, &tag), built(stagingLevel, &tag)}, testingLevel, true},
+		{"no rows", nil, nil, false},
+	}
+	for _, tt := range tests {
+		got, ok := pickHeld(tt.rows, heldTag)
+		if ok != tt.wantOK || (ok && got.level != tt.want) {
+			t.Errorf("%s: got %v %t", tt.name, got.level, ok)
+		}
+	}
+}
+
+func TestHeldFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	own := heldPackage(t, dir, heldFile, heldBase)
+	dbg := heldPackage(t, dir, heldDbgFile, heldBase, "xdata = pkgtype=debug")
+	other := heldPackage(t, dir, "bar-1.0-1.1-x86_64.pkg.tar.zst", "bar")
+	bad := filepath.Join(dir, "foo-doc-1.0-2.1-x86_64.pkg.tar.zst")
+	if err := os.WriteFile(bad, []byte("not a package"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{own, own + ".sig", dbg, dbg + ".sig", other, bad}
+
+	gotOwn, gotBad := heldFiles(files, heldBase)
+	if !slices.Equal(gotOwn, []string{own, dbg}) {
+		t.Errorf("own = %v", gotOwn)
+	}
+	if !slices.Equal(gotBad, []string{bad}) {
+		t.Errorf("unreadable = %v", gotBad)
+	}
+}
+
+func TestHeldComplete(t *testing.T) {
+	t.Parallel()
+
+	const dir = "/held"
+	pkgFile, libFile, dbgFile := filepath.Join(dir, heldFile), filepath.Join(dir, heldLibFile), filepath.Join(dir, heldDbgFile)
+	names := []string{heldBase, "foo-libs"}
+	own := []string{pkgFile, libFile, dbgFile}
+	sigs := []string{pkgFile + ".sig", libFile + ".sig", dbgFile + ".sig"}
+
+	tests := []struct {
+		name  string
+		own   []string
+		sigs  []string
+		names []string
+		want  bool
+	}{
+		{"all there", own, sigs, names, true},
+		{"one split package missing", []string{pkgFile, dbgFile}, sigs, names, false},
+		{"a runtime signature missing", own, []string{pkgFile + ".sig", dbgFile + ".sig"}, names, false},
+		{"the debug signature missing", own, sigs[:2], names, false},
+		{"no debug package", own[:2], sigs[:2], names, true},
+		{"no names", own, sigs, nil, false},
+	}
+	for _, tt := range tests {
+		if got := heldComplete(tt.own, tt.sigs, tt.names); got != tt.want {
+			t.Errorf("%s: got %t", tt.name, got)
+		}
+	}
+}
+
+func TestHeldDepends(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	single := heldPackage(t, dir, heldFile, heldBase, "depend = glibc", "makedepend = cmake")
+	lib := heldPackage(t, dir, heldLibFile, heldBase, "depend = glibc>=2.38", "depend = libbar.so=2-64", "depend = zlib")
+	bare := heldPackage(t, dir, "foo-data-1.0-2.1-any.pkg.tar.zst", heldBase)
+	dbg := heldPackage(t, dir, heldDbgFile, heldBase, "xdata = pkgtype=debug", "depend = only-in-debug")
+	bad := filepath.Join(dir, "foo-doc-1.0-2.1-x86_64.pkg.tar.zst")
+	if err := os.WriteFile(bad, []byte("not a package"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name    string
+		files   []string
+		want    []string
+		wantErr bool
+	}{
+		{"one package", []string{single}, []string{"cmake", depGlibc}, false},
+		{"split packages, versions stripped", []string{single, lib}, []string{"cmake", depGlibc, "libbar.so", "zlib"}, false},
+		{"no depends", []string{bare}, nil, false},
+		{"debug package not read", []string{single, dbg}, []string{"cmake", depGlibc}, false},
+		{"unreadable", []string{single, bad}, nil, true},
+	}
+	for _, tt := range tests {
+		got, err := heldDepends(tt.files)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("%s: err = %v", tt.name, err)
+			continue
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestNewTakeover(t *testing.T) {
+	t.Parallel()
+
+	rss, ioIn, ioOut, uTime, sTime, dur := int64(1), int64(2), int64(3), int64(4), int64(5), int64(6)
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	tag := "abc123"
+	state := &StateInfo{Pkgbase: heldBase, PkgVer: heldTag, TagVer: heldTag, TagRev: tag}
+	sonames := []string{"libbar.so.2-64"}
+
+	full := &ent.DBPackage{
+		Packages: []string{heldBase, "foo-libs"}, MaxVersionBase: heldTag, BuildNo: 3,
+		Lto: dbpackage.LtoAutoDisabled, LastVersionBuild: "1.0-2.3", BuildTimeStart: start,
+		MaxRss: &rss, IoIn: &ioIn, IoOut: &ioOut, UTime: &uTime, STime: &sTime, BuildDuration: &dur,
+	}
+	got := newTakeover(full, state, sonames)
+	want := takeover{
+		packages: full.Packages, counter: buildCounter{heldTag, 3}, version: heldTag, tagRev: tag, sonames: sonames,
+		lto: dbpackage.LtoAutoDisabled, lastVersionBuild: "1.0-2.3", buildTimeStart: start,
+		maxRSS: &rss, ioIn: &ioIn, ioOut: &ioOut, uTime: &uTime, sTime: &sTime, buildDuration: &dur,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("with statistics: got %+v, want %+v", got, want)
+	}
+
+	bare := &ent.DBPackage{Packages: []string{heldBase}, MaxVersionBase: heldTag, BuildNo: 1, Lto: dbpackage.LtoEnabled,
+		LastVersionBuild: relNew, BuildTimeStart: start}
+	got = newTakeover(bare, state, nil)
+	want = takeover{packages: bare.Packages, counter: buildCounter{heldTag, 1}, version: heldTag, tagRev: tag,
+		lto: dbpackage.LtoEnabled, lastVersionBuild: relNew, buildTimeStart: start}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("without statistics: got %+v, want %+v", got, want)
+	}
+}
+
+func TestTakeoverCounter(t *testing.T) {
+	t.Parallel()
+
+	held := buildCounter{base: verOldRel2, no: 3}
+	tests := []struct {
+		name   string
+		stable buildCounter
+		wantOK bool
+	}{
+		{"stable on an older base", buildCounter{verOldRel1, 7}, true},
+		{"same base, lower", buildCounter{verOldRel2, 2}, true},
+		{"same base, equal", buildCounter{verOldRel2, 3}, false},
+		{"same base, higher", buildCounter{verOldRel2, 4}, false},
+		{"stable on a newer base", buildCounter{verNewRel1, 1}, false},
+		{"empty stable counter", buildCounter{}, true},
+	}
+	for _, tt := range tests {
+		got, ok := takeoverCounter(tt.stable, held)
+		if ok != tt.wantOK || (ok && got != held) {
+			t.Errorf("%s: got %+v %t", tt.name, got, ok)
+		}
+	}
+}
+
+func TestPromotionSteps(t *testing.T) {
+	t.Parallel()
+
+	if got := promotionSteps(); !slices.Equal(got, []promotionStep{stepOwn, stepMove, stepFinish}) {
+		t.Errorf("got %v", got)
+	}
+}

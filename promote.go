@@ -1,0 +1,418 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"github.com/Jguer/go-alpm/v2"
+	log "github.com/sirupsen/logrus"
+	"os"
+	"path/filepath"
+	"slices"
+	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"strings"
+	"time"
+)
+
+// A held build is a pre-build kept unpublished until Arch releases its tag.
+// Why one was deleted, as the prebuild_dropped_total reason label.
+const (
+	dropSoname   = "soname"
+	dropUnusable = "unusable"
+)
+
+type heldOutcome int
+
+const (
+	heldPromote heldOutcome = iota
+	// heldWait leaves the held build for the next cycle, as a fresh build waits
+	// while the stable repos cannot be judged yet
+	heldWait
+	heldDrop
+)
+
+// heldJudgement is what decides a held build's fate at its release.
+type heldJudgement struct {
+	// every file and signature there and readable
+	filesOK bool
+	// the build number is above everything the stable row used on its base
+	numberClear bool
+	// the stable sync DBs could not answer
+	syncErr error
+	// <dep>==<version> of a dependency whose stable state is ahead of the mirror
+	depBehind string
+	// sonames the stable repos no longer provide although the mirror is in step
+	stale []SonameMismatch
+}
+
+// outcome returns what to do, with the drop reason or the stable row's wait
+// reason. A mirror that is behind is waited for, never taken for a mismatch.
+func (j heldJudgement) outcome() (what heldOutcome, reason string) {
+	switch {
+	case !j.filesOK, !j.numberClear:
+		return heldDrop, dropUnusable
+	case j.syncErr != nil:
+		return heldWait, "waiting for mirror"
+	case j.depBehind != "":
+		return heldWait, "waiting for " + j.depBehind
+	case len(j.stale) > 0:
+		return heldDrop, dropSoname
+	default:
+		return heldPromote, ""
+	}
+}
+
+// heldRow is a level's row of a package.
+type heldRow struct {
+	level *level
+	row   *ent.DBPackage
+}
+
+// pickHeld returns the first row that holds a build of exactly tag.
+func pickHeld(rows []heldRow, tag string) (heldRow, bool) {
+	for _, r := range rows {
+		if r.row.Status == dbpackage.StatusBuilt && r.row.TagRev != nil && *r.row.TagRev == tag {
+			return r, true
+		}
+	}
+	return heldRow{}, false
+}
+
+// heldFiles splits the package files of a held directory by the pkgbase their
+// .PKGINFO records, as ownFiles does. Signatures are left out.
+func heldFiles(dirFiles []string, pkgbase string) (own, unreadable []string) {
+	pkgs := slices.DeleteFunc(slices.Clone(dirFiles), func(file string) bool {
+		return strings.HasSuffix(file, ".sig")
+	})
+	return ownFiles(pkgs, pkgbase)
+}
+
+// heldComplete reports whether own has a file for every pkgname in names and a
+// signature in sigs for every file, the debug package included.
+func heldComplete(own, sigs, names []string) bool {
+	if len(names) == 0 {
+		return false
+	}
+	for _, name := range names {
+		if !slices.ContainsFunc(own, func(file string) bool { return Package(file).Name() == name }) {
+			return false
+		}
+	}
+	for _, file := range own {
+		if !slices.Contains(sigs, file+".sig") {
+			return false
+		}
+	}
+	return true
+}
+
+// heldDepends lists the depend and makedepend entries the runtime packages in
+// files declare, by name. makepkg records a library with its soname version
+// (libfoo.so=2-64), which the stable repos would not resolve while they still
+// carry version 1, and the library would then drop out of the soname check
+// instead of failing it.
+func heldDepends(files []string) ([]string, error) {
+	var deps []string
+	for _, file := range files {
+		pkg := Package(file)
+		isDebug, err := pkg.IsDebug()
+		if err != nil {
+			return nil, err
+		}
+		if isDebug {
+			continue
+		}
+		values, err := pkg.pkginfoValues("depend", "makedepend")
+		if err != nil {
+			return nil, err
+		}
+		for _, dep := range append(values["depend"], values["makedepend"]...) {
+			if i := strings.IndexAny(dep, "<>="); i >= 0 {
+				dep = dep[:i]
+			}
+			deps = append(deps, dep)
+		}
+	}
+	slices.Sort(deps)
+	return slices.Compact(deps), nil
+}
+
+// takeover is what the stable row receives from a held build.
+type takeover struct {
+	packages         []string
+	counter          buildCounter
+	version          string
+	tagRev           string
+	sonames          []string
+	lto              dbpackage.Lto
+	lastVersionBuild string
+	buildTimeStart   time.Time
+	maxRSS           *int64
+	ioIn             *int64
+	ioOut            *int64
+	uTime            *int64
+	sTime            *int64
+	buildDuration    *int64
+}
+
+// newTakeover is what a successful build() would have written. version is the
+// state's, as isEligible writes it; sonames the baseline build() would store.
+func newTakeover(held *ent.DBPackage, state *StateInfo, sonames []string) takeover {
+	return takeover{
+		packages:         held.Packages,
+		counter:          buildCounter{base: held.MaxVersionBase, no: held.BuildNo},
+		version:          state.PkgVer,
+		tagRev:           state.TagRev,
+		sonames:          sonames,
+		lto:              held.Lto,
+		lastVersionBuild: held.LastVersionBuild,
+		buildTimeStart:   held.BuildTimeStart,
+		maxRSS:           held.MaxRss,
+		ioIn:             held.IoIn,
+		ioOut:            held.IoOut,
+		uTime:            held.UTime,
+		sTime:            held.STime,
+		buildDuration:    held.BuildDuration,
+	}
+}
+
+// takeoverCounter refuses a held build whose file name the stable row may
+// already have published: a number not above stable's on the same base, or any
+// number on a base older than stable's.
+func takeoverCounter(stable, held buildCounter) (buildCounter, bool) {
+	if stable.base == held.base && stable.no >= held.no {
+		return buildCounter{}, false
+	}
+	if stable.base != "" && alpm.VerCmp(stable.base, held.base) > 0 {
+		return buildCounter{}, false
+	}
+	return held, true
+}
+
+type promotionStep int
+
+const (
+	stepOwn promotionStep = iota
+	stepMove
+	stepFinish
+)
+
+// promotionSteps is the order a promotion runs in. The row owns the files
+// before they are staged, since the publish finds a staged file's row through
+// its packages and a later rebuild must get the next number; if the process
+// dies after stepMove, the next cycle sees the build staged and the publish
+// marks the row.
+func promotionSteps() []promotionStep {
+	return []promotionStep{stepOwn, stepMove, stepFinish}
+}
+
+// heldDirFiles lists the files of a level's held directory for fullRepo, and the
+// signatures among them.
+func heldDirFiles(l *level, fullRepo string) (files, sigs []string, err error) {
+	dir := l.targetDir(fullRepo)
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, nil, err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		files = append(files, path)
+		if strings.HasSuffix(path, ".sig") {
+			sigs = append(sigs, path)
+		}
+	}
+	return files, sigs, nil
+}
+
+// dropHeld deletes a held build and resets its row so the level can build the
+// package again.
+func (b *BuildManager) dropHeld(ctx context.Context, held heldRow, own []string, reason string) {
+	for _, file := range own {
+		discardPackage(file)
+	}
+	if err := held.row.Update().SetStatus(dbpackage.StatusQueued).ClearTagRev().Exec(ctx); err != nil {
+		log.Errorf("[PB] %s->%s error resetting %s row: %v", held.row.Repository, held.row.Pkgbase, held.level, err)
+	}
+	b.metrics.prebuildDropped.WithLabelValues(held.level.name, reason).Inc()
+}
+
+// judgeHeld judges a held build against the stable repos as build() judges a
+// fresh one. It stops at the first finding that decides the outcome, so a
+// build waiting for the mirror is not decompressed every cycle.
+func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudgement, sonames []string) {
+	runtime := slices.DeleteFunc(slices.Clone(own), func(file string) bool {
+		isDebug, err := Package(file).IsDebug()
+		return err == nil && isDebug
+	})
+	deps, err := heldDepends(runtime)
+	j.filesOK = err == nil && heldComplete(own, sigs, held.row.Packages)
+	_, j.numberClear = takeoverCounter(buildCounter{base: pkg.DBPackage.MaxVersionBase, no: pkg.DBPackage.BuildNo},
+		buildCounter{base: held.row.MaxVersionBase, no: held.row.BuildNo})
+	if !j.filesOK || !j.numberClear {
+		return j, nil
+	}
+
+	// a package declaring no dependency has nothing to wait for
+	if len(deps) > 0 {
+		latest, local, version, err := mirrorLatest(alpmHandle, deps, pkg.March, nil)
+		switch {
+		case err != nil:
+			j.syncErr = err
+			return j, nil
+		case !latest && local != nil:
+			j.depBehind = local.Name() + "==" + version
+			return j, nil
+		case !latest:
+			j.syncErr = fmt.Errorf("%s: mirror behind", pkg.Pkgbase)
+			return j, nil
+		}
+	}
+
+	scan, err := scanPackagesSonames(runtime)
+	if err != nil {
+		j.filesOK = false
+		return j, nil
+	}
+	buildManager.alpmMutex.Lock()
+	provided := buildManager.sonameIndex
+	j.stale, err = staleAgainstDeps(scan, deps, alpmHandle, provided)
+	buildManager.alpmMutex.Unlock()
+	if err != nil {
+		j.syncErr = err
+		return j, nil
+	}
+	return j, scan.trackable(provided)
+}
+
+// takeHeld publishes a build a level holds for pkg's tag instead of building
+// it, or makes pkg wait while the stable repos cannot judge it. It reports
+// whether pkg is taken care of; false leaves it to be queued for a build.
+func (b *BuildManager) takeHeld(ctx context.Context, pkg *ProtoPackage) bool {
+	var rows []heldRow
+	for _, l := range levels {
+		found, err := l.entClient.DBPackage.Query().Where(dbpackage.Pkgbase(pkg.Pkgbase), dbpackage.March(pkg.March),
+			dbpackage.RepositoryEQ(pkg.Repo)).All(ctx)
+		if err != nil {
+			log.Warningf("[PB] %s->%s error reading %s rows: %v", pkg.FullRepo, pkg.Pkgbase, l, err)
+			return false
+		}
+		for _, row := range found {
+			rows = append(rows, heldRow{level: l, row: row})
+		}
+	}
+	held, ok := pickHeld(rows, pkg.State.TagRev)
+	if !ok {
+		return false
+	}
+
+	files, sigs, err := heldDirFiles(held.level, pkg.FullRepo)
+	if err != nil {
+		log.Warningf("[PB] %s->%s cannot read the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+		return false
+	}
+	own, _ := heldFiles(files, pkg.Pkgbase)
+	j, sonames := judgeHeld(pkg, held, own, sigs)
+
+	outcome, reason := j.outcome()
+	switch outcome {
+	case heldWait:
+		log.Infof("[PB] %s->%s %s build %s", pkg.FullRepo, pkg.Pkgbase, held.level, reason)
+		if err := pkg.DBPackage.Update().SetStatus(dbpackage.StatusDelayed).SetSkipReason(reason).Exec(ctx); err != nil {
+			log.Errorf("[PB] %s->%s error delaying: %v", pkg.FullRepo, pkg.Pkgbase, err)
+		}
+		return true
+	case heldDrop:
+		detail := reason
+		if len(j.stale) > 0 {
+			detail += ": " + mismatchStrings(j.stale)
+		}
+		log.Infof("[PB] %s->%s dropping %s build (%s)", pkg.FullRepo, pkg.Pkgbase, held.level, detail)
+		b.dropHeld(ctx, held, own, reason)
+		return false
+	case heldPromote:
+	}
+
+	t := newTakeover(held.row, pkg.State, sonames)
+	return b.promote(ctx, pkg, held, own, &t)
+}
+
+// promote runs promotionSteps. A failure before the files are staged leaves the
+// package to be built.
+func (b *BuildManager) promote(ctx context.Context, pkg *ProtoPackage, held heldRow, own []string, t *takeover) bool {
+	for _, step := range promotionSteps() {
+		switch step {
+		case stepOwn:
+			// the old sonames must not be held against the new files should the
+			// process die before stepFinish
+			err := pkg.DBPackage.Update().SetPackages(t.packages).SetBuildNo(t.counter.no).
+				SetMaxVersionBase(t.counter.base).ClearSonames().Exec(ctx)
+			if err != nil {
+				log.Errorf("[PB] %s->%s error taking over the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+				return false
+			}
+		case stepMove:
+			if err := moveHeld(own, pkg.level.targetDir(pkg.FullRepo)); err != nil {
+				log.Errorf("[PB] %s->%s error staging the %s build, dropping it: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+				b.dropHeld(ctx, held, own, dropUnusable)
+				return false
+			}
+		case stepFinish:
+			err := pkg.DBPackage.Update().
+				SetStatus(dbpackage.StatusBuilt).
+				ClearSkipReason().
+				SetVersion(t.version).
+				SetTagRev(t.tagRev).
+				SetSonames(t.sonames).
+				SetLto(t.lto).
+				SetLastVersionBuild(t.lastVersionBuild).
+				SetBuildTimeStart(t.buildTimeStart).
+				SetNillableMaxRss(t.maxRSS).
+				SetNillableIoIn(t.ioIn).
+				SetNillableIoOut(t.ioOut).
+				SetNillableUTime(t.uTime).
+				SetNillableSTime(t.sTime).
+				SetNillableBuildDuration(t.buildDuration).
+				ClearLastVerified().
+				Exec(ctx)
+			if err != nil {
+				log.Errorf("[PB] %s->%s error recording the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+			}
+			// the tag stays on the level row, so the level does not build it again
+			if err := held.row.Update().SetStatus(dbpackage.StatusQueued).ClearSkipReason().Exec(ctx); err != nil {
+				log.Errorf("[PB] %s->%s error resetting %s row: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+			}
+		}
+	}
+
+	log.Infof("[PB] %s->%s->%s promoted from %s", pkg.FullRepo, pkg.Pkgbase, t.lastVersionBuild, held.level)
+	b.metrics.prebuildPromoted.WithLabelValues(pkg.FullRepo).Inc()
+	return true
+}
+
+// moveHeld renames files and their signatures into dir. A rename that fails
+// takes back the ones already done, so the build is either staged in full or
+// not at all.
+func moveHeld(files []string, dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	var done []string
+	for _, file := range files {
+		for _, src := range []string{file, file + ".sig"} {
+			dest := filepath.Join(dir, filepath.Base(src))
+			if err := os.Rename(src, dest); err != nil {
+				for _, back := range slices.Backward(done) {
+					if bErr := os.Rename(filepath.Join(dir, filepath.Base(back)), back); bErr != nil {
+						log.Errorf("[PB] unable to move %s back: %v", back, bErr)
+					}
+				}
+				return err
+			}
+			done = append(done, src)
+		}
+	}
+	return nil
+}

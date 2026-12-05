@@ -191,6 +191,8 @@ type BuildManager struct {
 		releaseStuck          *prometheus.CounterVec
 		publishFailed         *prometheus.CounterVec
 		prebuildHeld          *prometheus.GaugeVec
+		prebuildPromoted      *prometheus.CounterVec
+		prebuildDropped       *prometheus.CounterVec
 	}
 }
 
@@ -1584,6 +1586,12 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream, l *level, r
 	}
 
 	if !pkg.isEligible(ctx) {
+		return nil
+	}
+
+	// after isEligible, which stops a package whose published version is ahead
+	if l.stable() && len(levels) > 0 && !pkg.UseLatest && pkg.DBPackage.Status != dbpackage.StatusSkipped &&
+		b.takeHeld(ctx, pkg) {
 		return nil
 	}
 

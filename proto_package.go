@@ -1394,11 +1394,6 @@ func (p *ProtoPackage) exists(ctx context.Context) (bool, error) {
 }
 
 func (p *ProtoPackage) isMirrorLatest(h *alpm.Handle) (latest bool, foundPkg *alpm.Package, version string, err error) {
-	dbs, err := h.SyncDBs()
-	if err != nil {
-		return false, nil, "", err
-	}
-
 	allDepends := p.Srcinfo.Depends
 	allDepends = append(allDepends, p.Srcinfo.MakeDepends...)
 	// add gcc to dependents, since we can't know for sure if its in use
@@ -1408,9 +1403,21 @@ func (p *ProtoPackage) isMirrorLatest(h *alpm.Handle) (latest bool, foundPkg *al
 		Value: "gcc",
 	})
 
-	for _, dep := range allDepends {
+	return mirrorLatest(h, packages2slice(allDepends), p.March, p.level)
+}
+
+// mirrorLatest reports whether every dependency in deps is in h's sync DBs at
+// the version the state files of level l expect, and if not, the first one that
+// is behind with the version it waits for.
+func mirrorLatest(h *alpm.Handle, deps []string, march string, l *level) (latest bool, foundPkg *alpm.Package, version string, err error) {
+	dbs, err := h.SyncDBs()
+	if err != nil {
+		return false, nil, "", err
+	}
+
+	for _, dep := range deps {
 		buildManager.alpmMutex.Lock()
-		pkg, err := dbs.FindSatisfier(dep.Value)
+		pkg, err := dbs.FindSatisfier(dep)
 		buildManager.alpmMutex.Unlock()
 		if err != nil {
 			return false, nil, "", UnableToSatisfyError{err}
@@ -1418,8 +1425,8 @@ func (p *ProtoPackage) isMirrorLatest(h *alpm.Handle) (latest bool, foundPkg *al
 
 		svn2gitVer, err := (&ProtoPackage{ //nolint:exhaustruct
 			Pkgbase: pkg.Base(),
-			March:   p.March,
-			level:   p.level,
+			March:   march,
+			level:   l,
 		}).GitVersion(h)
 		if err != nil {
 			return false, nil, "", err
