@@ -48,6 +48,10 @@ func (DBPackage) Fields() []ent.Field {
 		field.Int64("io_out").Optional().Nillable(),
 		field.String("tag_rev").Optional().Nillable(),
 		field.Strings("sonames").Optional(),
+		// Whether sonames was recorded against an index that included the sync
+		// file lists. Rows without it are re-baselined, and their entries are
+		// only judged against provides while the file lists are unavailable.
+		field.Bool("sonames_files").Default(false),
 		// Wall time of the last successful build in seconds, which decides
 		// whether a version is worth building ahead of its release.
 		field.Int64("build_duration").Optional().Nillable(),

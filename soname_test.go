@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"testing"
 )
 
@@ -10,6 +11,10 @@ const (
 	soNixUtil  = "libnixutil.so"
 	soLdLinux  = "ld-linux-x86-64.so.2"
 	soLibc6    = "libc.so.6"
+	soPrivate  = "libprivate.so.1"
+	soLLVM20   = "libLLVM.so.20.1"
+
+	baseLdLinux = "ld-linux-x86-64.so"
 )
 
 func TestSonameRoundTrip(t *testing.T) {
@@ -48,7 +53,7 @@ func TestSonameBase(t *testing.T) {
 		{soLowdown3, "liblowdown.so", "3", true},
 		{"libjxl.so.0.11", "libjxl.so", "0.11", true},
 		{"libnixutil.so.2.35.1", soNixUtil, "2.35.1", true},
-		{soLdLinux, "ld-linux-x86-64.so", "2", true},
+		{soLdLinux, baseLdLinux, "2", true},
 		// unversioned: nothing to compare against
 		{soNixUtil, "", "", false},
 	}
@@ -63,16 +68,22 @@ func TestSonameBase(t *testing.T) {
 }
 
 // index mirrors the state that broke nix: lowdown moved from liblowdown.so.3 to
-// .so.4, libjxl from 0.11 to 0.12, plus a 32-bit entry from multilib.
+// .so.4, libjxl from 0.11 to 0.12, plus a 32-bit entry from multilib. Merged
+// with a file-list part for what ships without a soname provides entry.
 func testProvided() providedSonames {
-	return providedSonames{
+	provided := providedSonames{
 		{Base: "liblowdown.so", Bits: 64}: {"4": "lowdown"},
 		{Base: "libjxl.so", Bits: 64}:     {"0.12": "libjxl"},
-		{Base: "libc.so", Bits: 64}:       {"6": "glibc"},
-		{Base: "libz.so", Bits: 32}:       {"1": "lib32-zlib"},
+		{Base: "libc.so", Bits: 64}:       {"6": depGlibc},
+		{Base: "libz.so", Bits: 32}:       {"1": pkgLib32Zlib},
 		// parallel-installed versions of the same base
 		{Base: "libLLVM.so", Bits: 64}: {"22.1": "llvm-libs"},
 	}
+	provided.merge(providedSonames{
+		{Base: baseLdLinux, Bits: 64}:  {"2": depGlibc},
+		{Base: "libLLVM.so", Bits: 64}: {"20.1": "llvm20-libs", "22.1": "llvm-libs"},
+	})
+	return provided
 }
 
 func TestProvidedSonamesMismatch(t *testing.T) {
@@ -88,9 +99,10 @@ func TestProvidedSonamesMismatch(t *testing.T) {
 		{"satisfied at the needed version", soname{Name: soLibc6, Bits: 64}, false},
 		{"provided only at another version", soname{Name: soLowdown3, Bits: 64}, true},
 		{"provided only at another version, multi-part", soname{Name: "libjxl.so.0.11", Bits: 64}, true},
-		// nothing provides the base: dynamic linker, bundled or private libs.
-		// upstream Arch links these the same way, so they are not our problem
-		{"base not provided at all", soname{Name: soLdLinux, Bits: 64}, false},
+		{"shipped only as a file", soname{Name: soLdLinux, Bits: 64}, false},
+		{"parallel install in a private dir", soname{Name: soLLVM20, Bits: 64}, false},
+		// a base nothing carries: upstream Arch links it the same way
+		{"base not carried at all", soname{Name: soPrivate, Bits: 64}, false},
 		{"unversioned soname", soname{Name: soNixUtil, Bits: 64}, false},
 		// bitness must not cross over
 		{"32-bit need against 32-bit provide", soname{Name: "libz.so.1", Bits: 32}, false},
@@ -118,14 +130,20 @@ func TestProvidedSonamesSatisfied(t *testing.T) {
 
 	provided := testProvided()
 
-	if !provided.satisfied(soname{Name: soLibc6, Bits: 64}) {
-		t.Error("libc.so.6 should be satisfied")
+	for _, s := range []soname{
+		{Name: soLibc6, Bits: 64},
+		{Name: soLdLinux, Bits: 64},
+		{Name: soLLVM20, Bits: 64},
+	} {
+		if !provided.satisfied(s) {
+			t.Errorf("%+v should be satisfied", s)
+		}
 	}
-	// unlike mismatch, an unprovided base is not satisfied either: there is no
-	// baseline worth recording for it
+	// unlike mismatch, a base nothing carries is not satisfied either: there is
+	// no baseline worth recording for it
 	for _, s := range []soname{
 		{Name: soLowdown3, Bits: 64},
-		{Name: soLdLinux, Bits: 64},
+		{Name: soPrivate, Bits: 64},
 		{Name: soNixUtil, Bits: 64},
 	} {
 		if provided.satisfied(s) {
@@ -143,7 +161,8 @@ func TestStaleRecorded(t *testing.T) {
 		"libc.so.6|64",            // still fine
 		"liblowdown.so.3|64",      // soname bumped underneath us
 		"libjxl.so.0.11|64",       // same
-		"ld-linux-x86-64.so.2|64", // never provided, must stay quiet
+		"ld-linux-x86-64.so.2|64", // still shipped
+		"libprivate.so.1|64",      // nothing carries it, must stay quiet
 		"garbage-entry",           // malformed, must not wedge housekeeping
 	}
 
@@ -167,12 +186,12 @@ func TestPackageSonamesExternal(t *testing.T) {
 
 	scan := &packageSonames{
 		Needed: map[soname]struct{}{
-			{Name: soLowdown3, Bits: 64}:        {},
-			{Name: "libLLVM.so.20.1", Bits: 64}: {},
-			{Name: soLibc6, Bits: 64}:           {},
+			{Name: soLowdown3, Bits: 64}: {},
+			{Name: soLLVM20, Bits: 64}:   {},
+			{Name: soLibc6, Bits: 64}:    {},
 		},
 		// the package carries libLLVM.so.20.1 itself, reached via RPATH
-		Shipped: map[string]struct{}{"libLLVM.so.20.1": {}},
+		Shipped: map[string]struct{}{soLLVM20: {}},
 	}
 
 	external := scan.external()
@@ -180,7 +199,7 @@ func TestPackageSonamesExternal(t *testing.T) {
 		t.Fatalf("got %d external sonames, want 2", len(external))
 	}
 	for _, s := range external {
-		if s.Name == "libLLVM.so.20.1" {
+		if s.Name == soLLVM20 {
 			t.Error("bundled soname should not be resolved through the repos")
 		}
 	}
@@ -194,7 +213,8 @@ func TestPackageSonamesTrackable(t *testing.T) {
 		Needed: map[soname]struct{}{
 			{Name: soLibc6, Bits: 64}:          {}, // recorded
 			{Name: soLowdown3, Bits: 64}:       {}, // not currently resolvable
-			{Name: soLdLinux, Bits: 64}:        {}, // no provider anywhere
+			{Name: soPrivate, Bits: 64}:        {}, // nothing carries it
+			{Name: soLdLinux, Bits: 64}:        {}, // recorded, shipped as a file
 			{Name: "libjxl.so.0.12", Bits: 64}: {}, // recorded
 			{Name: "libz.so.1", Bits: 32}:      {}, // recorded, 32-bit
 		},
@@ -213,7 +233,7 @@ func TestPackageSonamesTrackable(t *testing.T) {
 	}
 
 	got := scan.trackable(provided)
-	want := []string{"libc.so.6|64", "libjxl.so.0.12|64", "libz.so.1|32"}
+	want := []string{"ld-linux-x86-64.so.2|64", "libc.so.6|64", "libjxl.so.0.12|64", "libz.so.1|32"}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -272,5 +292,120 @@ geeqie
 
 	if got := parseRepoDBDesc(""); len(got) != 0 {
 		t.Errorf("empty input: got %v, want empty", got)
+	}
+}
+
+// Some libraries ship only the full-version file and leave the soname link to
+// ldconfig (deepin-pw-check ships libdeepin_pw_check.so.1.1, its users need
+// .so.1).
+func TestSonamePrefixRule(t *testing.T) {
+	t.Parallel()
+
+	const deepinFull = "1.1"
+	provided := providedSonames{
+		{Base: "libdeepin_pw_check.so", Bits: 64}: {deepinFull: "deepin-pw-check"},
+		{Base: "libten.so", Bits: 64}:             {"10": "ten"},
+		{Base: "libcmark-gfm.so", Bits: 64}:       {"0.29.0.gfm.14": pkgCmarkGfm},
+	}
+
+	tests := []struct {
+		need          string
+		wantSatisfied bool
+	}{
+		{"libdeepin_pw_check.so.1", true},
+		{"libten.so.1", false},
+		{"libcmark-gfm.so.0.29.0.gfm.13", false},
+	}
+	for _, tt := range tests {
+		s := soname{Name: tt.need, Bits: 64}
+		if got := provided.satisfied(s); got != tt.wantSatisfied {
+			t.Errorf("satisfied(%s) = %v, want %v", tt.need, got, tt.wantSatisfied)
+		}
+		if got := provided.mismatch(s); (got == nil) != tt.wantSatisfied {
+			t.Errorf("mismatch(%s) = %v, want mismatch %v", tt.need, got, !tt.wantSatisfied)
+		}
+		stale := staleRecorded([]string{s.String()}, provided)
+		if (len(stale) == 0) != tt.wantSatisfied {
+			t.Errorf("staleRecorded(%s) = %v, want stale %v", tt.need, mismatchStrings(stale), !tt.wantSatisfied)
+		}
+	}
+}
+
+// testIndexes are the same repo state with and without its file-list part:
+// libfile.so is only shipped as a file at 1, while a provides entry carries its
+// base at 2 only, as when two packages ship the same base differently.
+func testIndexes() (complete, incomplete sonameIndex) {
+	provides := func() providedSonames {
+		return providedSonames{
+			{Base: "liblowdown.so", Bits: 64}: {"4": "lowdown"},
+			{Base: "libfile.so", Bits: 64}:    {"2": "other-lib"},
+		}
+	}
+	incomplete = sonameIndex{provided: provides()}
+	complete = sonameIndex{provided: provides(), complete: true,
+		filesByPkg: map[string][]sonameKey{"file": {{Base: "libfile.so", Bits: 64}}}}
+	complete.provided.merge(providedSonames{{Base: "libfile.so", Bits: 64}: {"1": "file"}})
+	return complete, incomplete
+}
+
+func TestSonameIndexBaseline(t *testing.T) {
+	t.Parallel()
+
+	complete, incomplete := testIndexes()
+	scan := &packageSonames{
+		Needed: map[soname]struct{}{
+			{Name: "liblowdown.so.4", Bits: 64}: {},
+			{Name: "libfile.so.1", Bits: 64}:    {},
+		},
+		Shipped: map[string]struct{}{},
+	}
+
+	got, marked := complete.baseline(scan)
+	if want := []string{"libfile.so.1|64", "liblowdown.so.4|64"}; !slices.Equal(got, want) || !marked {
+		t.Errorf("complete: baseline = %v marked %v, want %v marked", got, marked, want)
+	}
+	got, marked = incomplete.baseline(scan)
+	if want := []string{"liblowdown.so.4|64"}; !slices.Equal(got, want) || marked {
+		t.Errorf("incomplete: baseline = %v marked %v, want %v unmarked", got, marked, want)
+	}
+}
+
+func TestRecordedVerdict(t *testing.T) {
+	t.Parallel()
+
+	complete, incomplete := testIndexes()
+	good := []string{"liblowdown.so.4|64"}
+	stale := []string{"liblowdown.so.3|64"}
+	// fine against the file lists, stale against the provides part alone
+	fileDerived := []string{"libfile.so.1|64"}
+
+	tests := []struct {
+		desc         string
+		recorded     []string
+		marked       bool
+		index        sonameIndex
+		budget       bool
+		wantStale    bool
+		wantBackfill bool
+	}{
+		{"complete, marked, fine", good, true, complete, true, false, false},
+		{"complete, unmarked, fine: re-scanned", good, false, complete, true, false, true},
+		{"complete, never scanned", nil, false, complete, true, false, true},
+		{"complete, unmarked, budget spent", good, false, complete, false, false, false},
+		{"complete, unmarked, stale: purged, not backfilled", stale, false, complete, true, true, false},
+		{"complete, marked, stale", stale, true, complete, true, true, false},
+		{"complete, marked file-derived entry", fileDerived, true, complete, true, false, false},
+		{"incomplete, marked file-derived entry: neither judged nor backfilled", fileDerived, true, incomplete, true, false, false},
+		{"incomplete, marked, stale: waits for a complete cycle", stale, true, incomplete, true, false, false},
+		{"incomplete, unmarked, stale against provides", stale, false, incomplete, true, true, false},
+		{"incomplete, unmarked, fine", good, false, incomplete, true, false, false},
+		{"incomplete, never scanned", nil, false, incomplete, true, false, false},
+	}
+	for _, tt := range tests {
+		gotStale, gotBackfill := recordedVerdict(tt.recorded, tt.marked, tt.index, tt.budget)
+		if (len(gotStale) > 0) != tt.wantStale || gotBackfill != tt.wantBackfill {
+			t.Errorf("%s: stale %v backfill %v, want stale %v backfill %v", tt.desc,
+				mismatchStrings(gotStale), gotBackfill, tt.wantStale, tt.wantBackfill)
+		}
 	}
 }

@@ -56,7 +56,7 @@ func hasWaitingArtifacts(fullRepo string, dbPkg *ent.DBPackage) bool {
 	return waitingMatches(files, dbPkg.Packages)
 }
 
-func housekeeping(ctx context.Context, repo, march string, provided providedSonames, wg *sync.WaitGroup) error {
+func housekeeping(ctx context.Context, repo, march string, index sonameIndex, wg *sync.WaitGroup) error {
 	defer wg.Done()
 	fullRepo := repo + "-" + march
 	log.Debugf("[%s] start housekeeping", fullRepo)
@@ -74,7 +74,7 @@ func housekeeping(ctx context.Context, repo, march string, provided providedSona
 	keepServed := releaseSetsMode() == releaseModeEnforce
 	idx := buildManager.depIndex.Load()
 
-	// one snapshot for the whole pass, matching provided
+	// one snapshot for the whole pass, matching index
 	bounds := buildManager.bounds()
 
 	log.Debugf("[HK/%s] removing orphans, signature check", fullRepo)
@@ -227,17 +227,11 @@ func housekeeping(ctx context.Context, repo, march string, provided providedSona
 		// away, the requeue then supersedes it with a pkgrel-bumped rebuild.
 		// Only settled packages, for the same reason as the drift check below.
 		if pkg.DBPackage.Status == dbpackage.StatusLatest {
-			stale := staleRecorded(pkg.DBPackage.Sonames, provided)
-
-			// packages built before sonames were recorded have no baseline, so
-			// read it off what is published. Bounded per repo per cycle: this
-			// decompresses every package and the whole repo needs one pass.
-			// Gated on nil, not on length: a scanned package with nothing
-			// trackable records an empty slice, and treating that as unscanned
-			// would re-scan it every cycle and starve the budget.
-			if pkg.DBPackage.Sonames == nil && backfilled < sonameBackfillPerRepo {
+			stale, backfill := recordedVerdict(pkg.DBPackage.Sonames, pkg.DBPackage.SonamesFiles, index,
+				backfilled < sonameBackfillPerRepo)
+			if backfill {
 				backfilled++
-				recorded, bErr := backfillSonames(ctx, pkg, pkgResolved, provided)
+				recorded, bErr := backfillSonames(ctx, pkg, pkgResolved, index)
 				if bErr != nil {
 					log.Warningf("[HK] %s->%s soname backfill failed: %v", pkg.FullRepo, pkg.Pkgbase, bErr)
 				} else {
@@ -262,6 +256,7 @@ func housekeeping(ctx context.Context, repo, march string, provided providedSona
 					SetStatus(dbpackage.StatusQueued).
 					ClearTagRev().
 					ClearSonames().
+					SetSonamesFiles(false).
 					Save(ctx)
 				if err != nil {
 					return err
@@ -501,16 +496,38 @@ func housekeeping(ctx context.Context, repo, march string, provided providedSona
 	return nil
 }
 
-// backfillSonames reads the needed sonames off a package that predates soname
-// recording, and reports the ones the repos no longer satisfy. When the package
-// is fine its baseline is stored, so later cycles are a map lookup instead of
-// another pass over the artifacts.
+// recordedVerdict is housekeeping's soname check for one latest row: what its
+// recorded baseline finds stale, and whether to re-scan it.
 //
-// Declared dependencies come from the upstream package rather than a SRCINFO:
-// ALHP builds the same PKGBUILD, so the dependency list is the same, and no
-// clone is needed to read it.
+// Against an incomplete index only unmarked rows are judged: a marked baseline
+// can hold a file-derived entry whose base has a provides entry at another
+// version, and judged against provides alone it would purge a good package.
+//
+// Rows not baselined against the file lists (unmarked, or nil; an empty
+// baseline is a scan with nothing trackable) are re-scanned while the index is
+// complete, their old baseline staying in force until then. A row found stale
+// is not: the re-scan is scoped to declared deps, so on a transitively linked
+// library it would find nothing and record a marked baseline without the
+// stale entry.
+func recordedVerdict(recorded []string, marked bool, index sonameIndex, budgetLeft bool,
+) (stale []SonameMismatch, backfill bool) {
+	if index.complete || !marked {
+		stale = staleRecorded(recorded, index.provided)
+	}
+	backfill = len(stale) == 0 && index.complete && (recorded == nil || !marked) && budgetLeft
+	return stale, backfill
+}
+
+// backfillSonames reads the needed sonames off a published package and reports
+// the ones the repos no longer satisfy. When the package is fine its baseline
+// is stored, so later cycles are a map lookup instead of another pass over the
+// artifacts.
+//
+// Declared dependencies come from the upstream packages rather than a SRCINFO:
+// ALHP builds the same PKGBUILD, so the dependency lists are the same, and no
+// clone is needed to read them.
 func backfillSonames(ctx context.Context, pkg *ProtoPackage, syncPkg alpm.IPackage,
-	provided providedSonames,
+	index sonameIndex,
 ) ([]SonameMismatch, error) {
 	if err := pkg.findPkgFiles(); err != nil {
 		return nil, err
@@ -532,15 +549,10 @@ func backfillSonames(ctx context.Context, pkg *ProtoPackage, syncPkg alpm.IPacka
 		return nil, err
 	}
 
-	recorded := []string{}
 	if len(scan.Needed) > 0 {
 		buildManager.alpmMutex.Lock()
-		depends := syncPkg.Depends().Slice()
-		deps := make([]string, 0, len(depends))
-		for _, dep := range depends {
-			deps = append(deps, dep.Name)
-		}
-		stale, sErr := staleAgainstDeps(scan, deps, alpmHandle, provided)
+		deps := splitDepends(syncPkg.DB(), append([]string{syncPkg.Name()}, pkg.DBPackage.Packages...))
+		stale, sErr := staleAgainstDeps(scan, deps, alpmHandle, index)
 		buildManager.alpmMutex.Unlock()
 		if sErr != nil {
 			return nil, sErr
@@ -548,15 +560,32 @@ func backfillSonames(ctx context.Context, pkg *ProtoPackage, syncPkg alpm.IPacka
 		if len(stale) > 0 {
 			return stale, nil
 		}
-		recorded = scan.trackable(provided)
 	}
 
 	// record even when there is nothing trackable, so this package is not
 	// re-scanned on every future cycle
-	if err := pkg.DBPackage.Update().SetSonames(recorded).Exec(ctx); err != nil {
+	recorded, marked := index.baseline(scan)
+	if err := pkg.DBPackage.Update().SetSonames(recorded).SetSonamesFiles(marked).Exec(ctx); err != nil {
 		return nil, fmt.Errorf("error recording sonames: %w", err)
 	}
 	return nil, nil
+}
+
+// splitDepends is the union of the depends db lists for the given pkgnames,
+// matching what srcinfoDepends reads at build time for the whole pkgbase.
+func splitDepends(db alpm.IDB, pkgnames []string) []string {
+	var deps []string
+	for _, name := range pkgnames {
+		pkg := db.Pkg(name)
+		if pkg == nil {
+			continue
+		}
+		for _, dep := range pkg.Depends().Slice() {
+			deps = append(deps, dep.Name)
+		}
+	}
+	slices.Sort(deps)
+	return slices.Compact(deps)
 }
 
 // repoDBHK compares a repo's pacman db against the package files on disk.

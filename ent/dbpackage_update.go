@@ -482,6 +482,20 @@ func (_u *DBPackageUpdate) ClearSonames() *DBPackageUpdate {
 	return _u
 }
 
+// SetSonamesFiles sets the "sonames_files" field.
+func (_u *DBPackageUpdate) SetSonamesFiles(v bool) *DBPackageUpdate {
+	_u.mutation.SetSonamesFiles(v)
+	return _u
+}
+
+// SetNillableSonamesFiles sets the "sonames_files" field if the given value is not nil.
+func (_u *DBPackageUpdate) SetNillableSonamesFiles(v *bool) *DBPackageUpdate {
+	if v != nil {
+		_u.SetSonamesFiles(*v)
+	}
+	return _u
+}
+
 // SetBuildDuration sets the "build_duration" field.
 func (_u *DBPackageUpdate) SetBuildDuration(v int64) *DBPackageUpdate {
 	_u.mutation.ResetBuildDuration()
@@ -734,6 +748,9 @@ func (_u *DBPackageUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.SonamesCleared() {
 		_spec.ClearField(dbpackage.FieldSonames, field.TypeJSON)
+	}
+	if value, ok := _u.mutation.SonamesFiles(); ok {
+		_spec.SetField(dbpackage.FieldSonamesFiles, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.BuildDuration(); ok {
 		_spec.SetField(dbpackage.FieldBuildDuration, field.TypeInt64, value)
@@ -1218,6 +1235,20 @@ func (_u *DBPackageUpdateOne) ClearSonames() *DBPackageUpdateOne {
 	return _u
 }
 
+// SetSonamesFiles sets the "sonames_files" field.
+func (_u *DBPackageUpdateOne) SetSonamesFiles(v bool) *DBPackageUpdateOne {
+	_u.mutation.SetSonamesFiles(v)
+	return _u
+}
+
+// SetNillableSonamesFiles sets the "sonames_files" field if the given value is not nil.
+func (_u *DBPackageUpdateOne) SetNillableSonamesFiles(v *bool) *DBPackageUpdateOne {
+	if v != nil {
+		_u.SetSonamesFiles(*v)
+	}
+	return _u
+}
+
 // SetBuildDuration sets the "build_duration" field.
 func (_u *DBPackageUpdateOne) SetBuildDuration(v int64) *DBPackageUpdateOne {
 	_u.mutation.ResetBuildDuration()
@@ -1500,6 +1531,9 @@ func (_u *DBPackageUpdateOne) sqlSave(ctx context.Context) (_node *DBPackage, er
 	}
 	if _u.mutation.SonamesCleared() {
 		_spec.ClearField(dbpackage.FieldSonames, field.TypeJSON)
+	}
+	if value, ok := _u.mutation.SonamesFiles(); ok {
+		_spec.SetField(dbpackage.FieldSonamesFiles, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.BuildDuration(); ok {
 		_spec.SetField(dbpackage.FieldBuildDuration, field.TypeInt64, value)

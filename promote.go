@@ -146,6 +146,7 @@ type takeover struct {
 	version          string
 	tagRev           string
 	sonames          []string
+	sonamesFiles     bool
 	lto              dbpackage.Lto
 	lastVersionBuild string
 	buildTimeStart   time.Time
@@ -158,14 +159,16 @@ type takeover struct {
 }
 
 // newTakeover is what a successful build() would have written. version is the
-// state's, as isEligible writes it; sonames the baseline build() would store.
-func newTakeover(held *ent.DBPackage, state *StateInfo, sonames []string) takeover {
+// state's, as isEligible writes it; sonames and sonamesFiles the baseline
+// build() would store.
+func newTakeover(held *ent.DBPackage, state *StateInfo, sonames []string, sonamesFiles bool) takeover {
 	return takeover{
 		packages:         held.Packages,
 		counter:          buildCounter{base: held.MaxVersionBase, no: held.BuildNo},
 		version:          state.PkgVer,
 		tagRev:           state.TagRev,
 		sonames:          sonames,
+		sonamesFiles:     sonamesFiles,
 		lto:              held.Lto,
 		lastVersionBuild: held.LastVersionBuild,
 		buildTimeStart:   held.BuildTimeStart,
@@ -244,7 +247,7 @@ func (b *BuildManager) dropHeld(ctx context.Context, held heldRow, own []string,
 // judgeHeld judges a held build against the stable repos as build() judges a
 // fresh one. It stops at the first finding that decides the outcome, so a
 // build waiting for the mirror is not decompressed every cycle.
-func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudgement, sonames []string) {
+func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudgement, sonames []string, sonamesFiles bool) {
 	runtime := slices.DeleteFunc(slices.Clone(own), func(file string) bool {
 		isDebug, err := Package(file).IsDebug()
 		return err == nil && isDebug
@@ -254,7 +257,7 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 	_, j.numberClear = takeoverCounter(buildCounter{base: pkg.DBPackage.MaxVersionBase, no: pkg.DBPackage.BuildNo},
 		buildCounter{base: held.row.MaxVersionBase, no: held.row.BuildNo})
 	if !j.filesOK || !j.numberClear {
-		return j, nil
+		return j, nil, false
 	}
 
 	// a package declaring no dependency has nothing to wait for
@@ -263,30 +266,31 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 		switch {
 		case err != nil:
 			j.syncErr = err
-			return j, nil
+			return j, nil, false
 		case !latest && local != nil:
 			j.depBehind = local.Name() + "==" + version
-			return j, nil
+			return j, nil, false
 		case !latest:
 			j.syncErr = fmt.Errorf("%s: mirror behind", pkg.Pkgbase)
-			return j, nil
+			return j, nil, false
 		}
 	}
 
 	scan, err := scanPackagesSonames(runtime)
 	if err != nil {
 		j.filesOK = false
-		return j, nil
+		return j, nil, false
 	}
 	buildManager.alpmMutex.Lock()
-	provided := buildManager.sonameIndex
-	j.stale, err = staleAgainstDeps(scan, deps, alpmHandle, provided)
+	index := buildManager.sonameIndex
+	j.stale, err = staleAgainstDeps(scan, deps, alpmHandle, index)
 	buildManager.alpmMutex.Unlock()
 	if err != nil {
 		j.syncErr = err
-		return j, nil
+		return j, nil, false
 	}
-	return j, scan.trackable(provided)
+	sonames, sonamesFiles = index.baseline(scan)
+	return j, sonames, sonamesFiles
 }
 
 // takeHeld publishes a build a level holds for pkg's tag instead of building
@@ -316,7 +320,7 @@ func (b *BuildManager) takeHeld(ctx context.Context, pkg *ProtoPackage) bool {
 		return false
 	}
 	own, _ := heldFiles(files, pkg.Pkgbase)
-	j, sonames := judgeHeld(pkg, held, own, sigs)
+	j, sonames, sonamesFiles := judgeHeld(pkg, held, own, sigs)
 
 	outcome, reason := j.outcome()
 	switch outcome {
@@ -337,7 +341,7 @@ func (b *BuildManager) takeHeld(ctx context.Context, pkg *ProtoPackage) bool {
 	case heldPromote:
 	}
 
-	t := newTakeover(held.row, pkg.State, sonames)
+	t := newTakeover(held.row, pkg.State, sonames, sonamesFiles)
 	return b.promote(ctx, pkg, held, own, &t)
 }
 
@@ -350,7 +354,7 @@ func (b *BuildManager) promote(ctx context.Context, pkg *ProtoPackage, held held
 			// the old sonames must not be held against the new files should the
 			// process die before stepFinish
 			err := pkg.DBPackage.Update().SetPackages(t.packages).SetBuildNo(t.counter.no).
-				SetMaxVersionBase(t.counter.base).ClearSonames().Exec(ctx)
+				SetMaxVersionBase(t.counter.base).ClearSonames().SetSonamesFiles(false).Exec(ctx)
 			if err != nil {
 				log.Errorf("[PB] %s->%s error taking over the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
 				return false
@@ -368,6 +372,7 @@ func (b *BuildManager) promote(ctx context.Context, pkg *ProtoPackage, held held
 				SetVersion(t.version).
 				SetTagRev(t.tagRev).
 				SetSonames(t.sonames).
+				SetSonamesFiles(t.sonamesFiles).
 				SetLto(t.lto).
 				SetLastVersionBuild(t.lastVersionBuild).
 				SetBuildTimeStart(t.buildTimeStart).

@@ -556,8 +556,9 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	// pkgnames, so nothing upstream says which soname a build needs.
 	//
 	// The previous baseline is kept unless a new one is computed, so a transient
-	// read error cannot disarm the housekeeping check for this package.
-	sonames := p.DBPackage.Sonames
+	// read error cannot disarm the housekeeping check for this package. Its
+	// marker stays with it, or a marked baseline would be relabelled.
+	sonames, sonamesFiles := p.DBPackage.Sonames, p.DBPackage.SonamesFiles
 	if scan, sErr := scanPackagesSonames(p.runtimePkgFiles()); sErr != nil {
 		log.Warningf("[P] %s->%s error reading sonames: %v", p.FullRepo, p.Pkgbase, sErr)
 	} else {
@@ -578,8 +579,8 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		}
 
 		buildManager.alpmMutex.Lock()
-		provided := p.level.provided()
-		stale, staleErr := staleAgainstDeps(scan, p.srcinfoDepends(), p.level.handle(), provided)
+		index := p.level.provided()
+		stale, staleErr := staleAgainstDeps(scan, p.srcinfoDepends(), p.level.handle(), index)
 		buildManager.alpmMutex.Unlock()
 
 		switch {
@@ -606,7 +607,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 			p.DBPackage.Update().SetStatus(status).SetSkipReason(reason).ExecX(ctx)
 			return time.Since(start), ErrorNotEligible
 		default:
-			sonames = scan.trackable(provided)
+			sonames, sonamesFiles = index.baseline(scan)
 		}
 	}
 
@@ -620,6 +621,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 
 	updatePkg := p.DBPackage.Update().
 		SetSonames(sonames).
+		SetSonamesFiles(sonamesFiles).
 		SetStatus(dbpackage.StatusBuilt).
 		SetLto(dbpackage.LtoEnabled).
 		SetBuildTimeStart(start).

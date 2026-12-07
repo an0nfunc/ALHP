@@ -34,6 +34,7 @@ var (
 		{Name: "io_out", Type: field.TypeInt64, Nullable: true},
 		{Name: "tag_rev", Type: field.TypeString, Nullable: true},
 		{Name: "sonames", Type: field.TypeJSON, Nullable: true},
+		{Name: "sonames_files", Type: field.TypeBool, Default: false},
 		{Name: "build_duration", Type: field.TypeInt64, Nullable: true},
 	}
 	// DbPackagesTable holds the schema information for the "db_packages" table.

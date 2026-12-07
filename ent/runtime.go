@@ -25,4 +25,8 @@ func init() {
 	dbpackageDescBuildNo := dbpackageFields[13].Descriptor()
 	// dbpackage.DefaultBuildNo holds the default value on creation for the build_no field.
 	dbpackage.DefaultBuildNo = dbpackageDescBuildNo.Default.(int)
+	// dbpackageDescSonamesFiles is the schema descriptor for sonames_files field.
+	dbpackageDescSonamesFiles := dbpackageFields[23].Descriptor()
+	// dbpackage.DefaultSonamesFiles holds the default value on creation for the sonames_files field.
+	dbpackage.DefaultSonamesFiles = dbpackageDescSonamesFiles.Default.(bool)
 }

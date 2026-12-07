@@ -2,7 +2,10 @@ package main
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
+	"cmp"
+	"compress/gzip"
 	"debug/elf"
 	"errors"
 	"fmt"
@@ -16,6 +19,7 @@ import (
 
 	"github.com/Jguer/go-alpm/v2"
 	"github.com/klauspost/compress/zstd"
+	log "github.com/sirupsen/logrus"
 )
 
 // Detection of packages linked against a soname version that no longer exists.
@@ -31,11 +35,15 @@ import (
 // forever while Arch's own package self-heals on the next -Syu.
 //
 // This mirrors what Arch's sogrep-driven rebuild workflow catches, using
-// DT_NEEDED from the built artifacts against the `provides` entries in the
-// sync DBs.
+// DT_NEEDED from the built artifacts against the soname `provides` entries in
+// the sync DBs and the soname files their file lists carry. Provides alone
+// miss every library that declares none (cmark-gfm, glibc).
 
 // elfMagic identifies an ELF object.
 const elfMagic = "\x7fELF"
+
+// zstdMagic identifies a zstd frame.
+const zstdMagic = "\x28\xb5\x2f\xfd"
 
 // maxELFSize caps how much of a single file we buffer to parse its dynamic
 // section. Clear of the largest shipped binaries (libLLVM is ~130MB) while
@@ -96,30 +104,212 @@ type sonameKey struct {
 	Bits int
 }
 
-// providedSonames maps every soname exported as a `provides` entry by any
-// package in the sync DBs to the versions available for it, and which package
+// providedSonames maps every soname the sync DBs carry, as a `provides` entry
+// or as a shipped file, to the versions available for it, and which package
 // carries each version.
 type providedSonames map[sonameKey]map[string]string
 
-// collectProvidedSonames builds the soname index from all registered sync DBs.
-// Callers must hold buildManager.alpmMutex.
-func collectProvidedSonames(h *alpm.Handle) (providedSonames, error) {
+// sonameIndex is everything the soname checks read off one sync DB snapshot.
+// It travels as one value so a provides map and a completeness flag from
+// different refreshes can never be paired.
+type sonameIndex struct {
+	// provided holds the provides entries, merged with the file lists when
+	// complete.
+	provided providedSonames
+	// filesByPkg lists the keys each pkgname ships as files.
+	filesByPkg map[string][]sonameKey
+	// complete reports that the file lists are merged in and describe the same
+	// snapshot as the DBs.
+	complete bool
+}
+
+// collectSonameIndex builds the index for h's sync DBs. Their files sit in
+// syncDir, passed in because go-alpm's DBPath frees the handle's own string.
+// Without matching file lists the index stays provides-only and incomplete
+// rather than failing. Callers must hold buildManager.alpmMutex.
+func collectSonameIndex(h *alpm.Handle, syncDir, label string) (sonameIndex, error) {
 	dbs, err := h.SyncDBs()
+	if err != nil {
+		return sonameIndex{}, err
+	}
+	idx := sonameIndex{provided: make(providedSonames)}
+	dbVersions := make(map[string]map[string]string)
+	for _, db := range dbs.Slice() {
+		versions := make(map[string]string)
+		_ = db.PkgCache().ForEach(func(pkg alpm.IPackage) error {
+			idx.provided.add(pkg)
+			versions[pkg.Name()] = pkg.Version()
+			return nil
+		})
+		dbVersions[db.Name()] = versions
+	}
+
+	files, byPkg, err := collectFileSonames(syncDir, dbVersions)
+	if err != nil {
+		log.Warningf("[%s] soname index without file lists: %v", label, err)
+		return idx, nil
+	}
+	idx.provided.merge(files)
+	idx.filesByPkg, idx.complete = byPkg, true
+	return idx, nil
+}
+
+// collectFileSonames indexes the soname files listed in the .files DB of every
+// sync DB in dbVersions, which maps each DB to the pkgname/version pairs its
+// .db carries. A .files DB listing anything else is a different snapshot (the
+// mirror moved between the two downloads, or fetching it failed), and a lagging
+// file list would read a freshly bumped library as a mismatch, so it fails the
+// whole collection.
+func collectFileSonames(syncDir string, dbVersions map[string]map[string]string,
+) (providedSonames, map[string][]sonameKey, error) {
+	files := make(providedSonames)
+	byPkg := make(map[string]map[sonameKey]struct{})
+	for _, name := range slices.Sorted(maps.Keys(dbVersions)) {
+		listed, err := files.addFileList(filepath.Join(syncDir, name+".files"), byPkg)
+		if err != nil {
+			return nil, nil, fmt.Errorf("error reading %s.files: %w", name, err)
+		}
+		if pkg, ok := firstDifference(listed, dbVersions[name]); ok {
+			return nil, nil, fmt.Errorf("%s.files lists %s at %q, %s.db at %q", name, pkg, listed[pkg],
+				name, dbVersions[name][pkg])
+		}
+	}
+
+	out := make(map[string][]sonameKey, len(byPkg))
+	for pkg, keys := range byPkg {
+		out[pkg] = slices.SortedFunc(maps.Keys(keys), func(a, b sonameKey) int {
+			return cmp.Or(strings.Compare(a.Base, b.Base), cmp.Compare(a.Bits, b.Bits))
+		})
+	}
+	return files, out, nil
+}
+
+// firstDifference reports a pkgname the two version maps disagree on.
+func firstDifference(a, b map[string]string) (string, bool) {
+	for _, pkg := range slices.Sorted(maps.Keys(a)) {
+		if v, ok := b[pkg]; !ok || v != a[pkg] {
+			return pkg, true
+		}
+	}
+	for _, pkg := range slices.Sorted(maps.Keys(b)) {
+		if _, ok := a[pkg]; !ok {
+			return pkg, true
+		}
+	}
+	return "", false
+}
+
+// addFileList streams one .files DB (gzip, or zstd by magic) into p and byPkg
+// and returns the pkgname/version pairs it lists. Only soname-shaped basenames
+// are kept: extra.files alone lists millions of paths.
+func (p providedSonames) addFileList(path string, byPkg map[string]map[sonameKey]struct{}) (map[string]string, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		_ = f.Close()
+	}()
 
-	provided := make(providedSonames)
-	for _, db := range dbs.Slice() {
-		err := db.PkgCache().ForEach(func(pkg alpm.IPackage) error {
-			provided.add(pkg)
-			return nil
-		})
+	br := bufio.NewReader(f)
+	magic, err := br.Peek(len(zstdMagic))
+	if err != nil {
+		return nil, err
+	}
+	var r io.Reader
+	if string(magic) == zstdMagic {
+		zr, err := zstd.NewReader(br)
 		if err != nil {
 			return nil, err
 		}
+		defer zr.Close()
+		r = zr
+	} else {
+		gr, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			_ = gr.Close()
+		}()
+		r = gr
 	}
-	return provided, nil
+
+	listed := make(map[string]string)
+	tr := tar.NewReader(r)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return listed, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		dir, member, _ := strings.Cut(hdr.Name, "/")
+		pkg, version, err := splitPkgDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		listed[pkg] = version
+		if member != "files" {
+			continue
+		}
+
+		sc := bufio.NewScanner(tr)
+		for sc.Scan() {
+			line := sc.Text()
+			if line == "" || strings.HasSuffix(line, "/") {
+				continue
+			}
+			base, version, ok := soname{Name: filepath.Base(line)}.base()
+			if !ok {
+				continue
+			}
+			key := sonameKey{Base: base, Bits: bits64}
+			if strings.HasPrefix(line, "usr/lib32/") {
+				key.Bits = bits32
+			}
+			if p[key] == nil {
+				p[key] = make(map[string]string)
+			}
+			p[key][version] = pkg
+			if byPkg[pkg] == nil {
+				byPkg[pkg] = make(map[sonameKey]struct{})
+			}
+			byPkg[pkg][key] = struct{}{}
+		}
+		if err := sc.Err(); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// splitPkgDir splits a sync DB entry like "cmark-gfm-0.29.0.gfm.14-1" into
+// pkgname and version. Neither pkgver nor pkgrel can contain a dash, so the
+// version is the last two fields.
+func splitPkgDir(dir string) (pkg, version string, err error) {
+	rel := strings.LastIndex(dir, "-")
+	if rel > 0 {
+		if ver := strings.LastIndex(dir[:rel], "-"); ver > 0 {
+			return dir[:ver], dir[ver+1:], nil
+		}
+	}
+	return "", "", fmt.Errorf("malformed sync DB entry %q", dir)
+}
+
+// merge adds other's versions to p. A version p already carries keeps its
+// provider.
+func (p providedSonames) merge(other providedSonames) {
+	for key, versions := range other {
+		if p[key] == nil {
+			p[key] = make(map[string]string, len(versions))
+		}
+		for version, pkg := range versions {
+			if _, ok := p[key][version]; !ok {
+				p[key][version] = pkg
+			}
+		}
+	}
 }
 
 // add indexes every soname pkg exports as a `provides` entry. makepkg writes
@@ -148,15 +338,30 @@ func (p providedSonames) add(pkg alpm.IPackage) {
 	}
 }
 
-// satisfied reports whether s is provided at exactly the version it needs.
+// satisfied reports whether s is available at the version it needs.
 func (p providedSonames) satisfied(s soname) bool {
 	base, version, ok := s.base()
 	if !ok {
 		return false
 	}
-	versions := p[sonameKey{Base: base, Bits: s.Bits}]
-	_, found := versions[version]
-	return found
+	return carries(p[sonameKey{Base: base, Bits: s.Bits}], version)
+}
+
+// carries reports whether versions holds version, or a longer version starting
+// with version and a dot. Some libraries ship only the full-version file and
+// leave the soname link to ldconfig (deepin-pw-check ships
+// libdeepin_pw_check.so.1.1, its users need .so.1); the dot keeps 1 from
+// matching 10. This can only turn a verdict into satisfied.
+func carries(versions map[string]string, version string) bool {
+	if _, found := versions[version]; found {
+		return true
+	}
+	for available := range versions {
+		if strings.HasPrefix(available, version+".") {
+			return true
+		}
+	}
+	return false
 }
 
 // SonameMismatch is a needed soname whose base is provided by the repos, but
@@ -175,20 +380,16 @@ func (m SonameMismatch) String() string {
 }
 
 // mismatch describes how s fails against the index, or nil if s is satisfied or
-// if nothing provides its base at all. The latter is not an error: sonames with
-// no provider anywhere (the dynamic linker, libs bundled in the package,
-// parallel-installed versions in private dirs whose owner exports no provides
-// like llvm20-libs) are linked the same way in upstream Arch's own packages.
+// if nothing carries its base at all. The latter is not an error: such sonames
+// (libs bundled under another name, unversioned soname files, names whose base
+// holds the version) are linked the same way in upstream Arch's own packages.
 func (p providedSonames) mismatch(s soname) *SonameMismatch {
 	base, version, ok := s.base()
 	if !ok {
 		return nil
 	}
 	versions := p[sonameKey{Base: base, Bits: s.Bits}]
-	if len(versions) == 0 {
-		return nil
-	}
-	if _, found := versions[version]; found {
+	if len(versions) == 0 || carries(versions, version) {
 		return nil
 	}
 
@@ -338,13 +539,11 @@ func (s *packageSonames) external() []soname {
 }
 
 // trackable returns the entries worth recording for future staleness checks:
-// those currently resolvable through a repo `provides` entry. Anything else
-// carries no baseline we could compare against later.
+// those the index currently satisfies. Anything else carries no baseline we
+// could compare against later.
 //
 // Never nil: a package with nothing to record still has to be distinguishable
-// from one that was never scanned, or housekeeping re-scans it forever. Soname
-// provides are rare enough (glibc and gcc-libs declare none) that a package
-// linking only libc/libstdc++ has nothing trackable at all.
+// from one that was never scanned, or housekeeping re-scans it forever.
 func (s *packageSonames) trackable(provided providedSonames) []string {
 	out := []string{}
 	for _, need := range s.external() {
@@ -373,22 +572,21 @@ func staleRecorded(recorded []string, provided providedSonames) []SonameMismatch
 	return stale
 }
 
+// baseline is what a scan records with this index, and whether it is marked as
+// recorded against the file lists.
+func (idx sonameIndex) baseline(scan *packageSonames) (sonames []string, files bool) {
+	return scan.trackable(idx.provided), idx.complete
+}
+
 // staleAgainstDeps checks freshly scanned sonames without relying on a
 // recorded baseline, for packages built before sonames were tracked and for
 // verifying a build's own artifacts.
 //
-// The declared dependencies only decide which soname bases are in scope;
-// whether a soname is satisfied is judged against the full index, the same way
-// staleRecorded does it. Scoping is what separates a genuine stale link (nix
-// needs liblowdown.so.3, its dependency lowdown provides 4) from a private or
-// parallel-installed library that merely shares a base name with an unrelated
-// package (clang20 needs libLLVM.so.20.1 from llvm20-libs, which exports no
-// provides at all, while the unrelated llvm-libs provides 22.1). Judging
-// against the full index matters because FindSatisfier returns only one of
-// possibly several providers of a dep string, and repos carry bases provided at
-// different versions by different packages (libavcodec.so, libfltk.so, ...).
-func staleAgainstDeps(scan *packageSonames, deps []string, h *alpm.Handle,
-	provided providedSonames,
+// The declared dependencies only decide which soname bases are in scope: each
+// satisfier's own provides and the soname files it ships. Scope comes from the
+// satisfier itself rather than the provider names in the index, which keep one
+// of two packages carrying the same key and version.
+func staleAgainstDeps(scan *packageSonames, deps []string, h *alpm.Handle, index sonameIndex,
 ) ([]SonameMismatch, error) {
 	dbs, err := h.SyncDBs()
 	if err != nil {
@@ -406,8 +604,21 @@ func staleAgainstDeps(scan *packageSonames, deps []string, h *alpm.Handle,
 		for key := range depProvided {
 			scope[key] = struct{}{}
 		}
+		for _, key := range index.filesByPkg[pkg.Name()] {
+			scope[key] = struct{}{}
+		}
 	}
+	return staleInScope(scan, scope, index.provided), nil
+}
 
+// staleInScope judges the scanned sonames whose base is in scope against the
+// full index. Scoping is what separates a genuine stale link (nix needs
+// liblowdown.so.3, its dependency lowdown provides 4) from a library that
+// merely shares a base name with an unrelated package. Judging against the full
+// index matters because FindSatisfier returns only one of possibly several
+// providers of a dep string, and repos carry bases at different versions from
+// different packages (libavcodec.so, libfltk.so, ...).
+func staleInScope(scan *packageSonames, scope map[sonameKey]struct{}, provided providedSonames) []SonameMismatch {
 	var stale []SonameMismatch
 	for _, need := range scan.external() {
 		base, _, ok := need.base()
@@ -421,7 +632,7 @@ func staleAgainstDeps(scan *packageSonames, deps []string, h *alpm.Handle,
 			stale = append(stale, *m)
 		}
 	}
-	return stale, nil
+	return stale
 }
 
 func mismatchStrings(mismatches []SonameMismatch) string {

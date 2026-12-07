@@ -64,6 +64,7 @@ type DBPackageMutation struct {
 	tag_rev            *string
 	sonames            *[]string
 	appendsonames      []string
+	sonames_files      *bool
 	build_duration     *int64
 	addbuild_duration  *int64
 	clearedFields      map[string]struct{}
@@ -1416,6 +1417,42 @@ func (m *DBPackageMutation) ResetSonames() {
 	delete(m.clearedFields, dbpackage.FieldSonames)
 }
 
+// SetSonamesFiles sets the "sonames_files" field.
+func (m *DBPackageMutation) SetSonamesFiles(b bool) {
+	m.sonames_files = &b
+}
+
+// SonamesFiles returns the value of the "sonames_files" field in the mutation.
+func (m *DBPackageMutation) SonamesFiles() (r bool, exists bool) {
+	v := m.sonames_files
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldSonamesFiles returns the old "sonames_files" field's value of the DBPackage entity.
+// If the DBPackage object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *DBPackageMutation) OldSonamesFiles(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldSonamesFiles is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldSonamesFiles requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldSonamesFiles: %w", err)
+	}
+	return oldValue.SonamesFiles, nil
+}
+
+// ResetSonamesFiles resets all changes to the "sonames_files" field.
+func (m *DBPackageMutation) ResetSonamesFiles() {
+	m.sonames_files = nil
+}
+
 // SetBuildDuration sets the "build_duration" field.
 func (m *DBPackageMutation) SetBuildDuration(i int64) {
 	m.build_duration = &i
@@ -1520,7 +1557,7 @@ func (m *DBPackageMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *DBPackageMutation) Fields() []string {
-	fields := make([]string, 0, 24)
+	fields := make([]string, 0, 25)
 	if m.pkgbase != nil {
 		fields = append(fields, dbpackage.FieldPkgbase)
 	}
@@ -1590,6 +1627,9 @@ func (m *DBPackageMutation) Fields() []string {
 	if m.sonames != nil {
 		fields = append(fields, dbpackage.FieldSonames)
 	}
+	if m.sonames_files != nil {
+		fields = append(fields, dbpackage.FieldSonamesFiles)
+	}
 	if m.build_duration != nil {
 		fields = append(fields, dbpackage.FieldBuildDuration)
 	}
@@ -1647,6 +1687,8 @@ func (m *DBPackageMutation) Field(name string) (ent.Value, bool) {
 		return m.TagRev()
 	case dbpackage.FieldSonames:
 		return m.Sonames()
+	case dbpackage.FieldSonamesFiles:
+		return m.SonamesFiles()
 	case dbpackage.FieldBuildDuration:
 		return m.BuildDuration()
 	}
@@ -1704,6 +1746,8 @@ func (m *DBPackageMutation) OldField(ctx context.Context, name string) (ent.Valu
 		return m.OldTagRev(ctx)
 	case dbpackage.FieldSonames:
 		return m.OldSonames(ctx)
+	case dbpackage.FieldSonamesFiles:
+		return m.OldSonamesFiles(ctx)
 	case dbpackage.FieldBuildDuration:
 		return m.OldBuildDuration(ctx)
 	}
@@ -1875,6 +1919,13 @@ func (m *DBPackageMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetSonames(v)
+		return nil
+	case dbpackage.FieldSonamesFiles:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetSonamesFiles(v)
 		return nil
 	case dbpackage.FieldBuildDuration:
 		v, ok := value.(int64)
@@ -2216,6 +2267,9 @@ func (m *DBPackageMutation) ResetField(name string) error {
 		return nil
 	case dbpackage.FieldSonames:
 		m.ResetSonames()
+		return nil
+	case dbpackage.FieldSonamesFiles:
+		m.ResetSonamesFiles()
 		return nil
 	case dbpackage.FieldBuildDuration:
 		m.ResetBuildDuration()

@@ -64,6 +64,8 @@ type DBPackage struct {
 	TagRev *string `json:"tag_rev,omitempty"`
 	// Sonames holds the value of the "sonames" field.
 	Sonames []string `json:"sonames,omitempty"`
+	// SonamesFiles holds the value of the "sonames_files" field.
+	SonamesFiles bool `json:"sonames_files,omitempty"`
 	// BuildDuration holds the value of the "build_duration" field.
 	BuildDuration *int64 `json:"build_duration,omitempty"`
 	selectValues  sql.SelectValues
@@ -76,6 +78,8 @@ func (*DBPackage) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case dbpackage.FieldPackages, dbpackage.FieldSonames:
 			values[i] = new([]byte)
+		case dbpackage.FieldSonamesFiles:
+			values[i] = new(sql.NullBool)
 		case dbpackage.FieldID, dbpackage.FieldBuildNo, dbpackage.FieldMaxRss, dbpackage.FieldUTime, dbpackage.FieldSTime, dbpackage.FieldIoIn, dbpackage.FieldIoOut, dbpackage.FieldBuildDuration:
 			values[i] = new(sql.NullInt64)
 		case dbpackage.FieldPkgbase, dbpackage.FieldStatus, dbpackage.FieldSkipReason, dbpackage.FieldRepository, dbpackage.FieldMarch, dbpackage.FieldVersion, dbpackage.FieldRepoVersion, dbpackage.FieldLto, dbpackage.FieldLastVersionBuild, dbpackage.FieldMaxVersionBase, dbpackage.FieldDebugSymbols, dbpackage.FieldTagRev:
@@ -251,6 +255,12 @@ func (_m *DBPackage) assignValues(columns []string, values []any) error {
 					return fmt.Errorf("unmarshal field sonames: %w", err)
 				}
 			}
+		case dbpackage.FieldSonamesFiles:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field sonames_files", values[i])
+			} else if value.Valid {
+				_m.SonamesFiles = value.Bool
+			}
 		case dbpackage.FieldBuildDuration:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
 				return fmt.Errorf("unexpected type %T for field build_duration", values[i])
@@ -374,6 +384,9 @@ func (_m *DBPackage) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("sonames=")
 	builder.WriteString(fmt.Sprintf("%v", _m.Sonames))
+	builder.WriteString(", ")
+	builder.WriteString("sonames_files=")
+	builder.WriteString(fmt.Sprintf("%v", _m.SonamesFiles))
 	builder.WriteString(", ")
 	if v := _m.BuildDuration; v != nil {
 		builder.WriteString("build_duration=")

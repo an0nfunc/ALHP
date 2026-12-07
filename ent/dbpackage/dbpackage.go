@@ -59,6 +59,8 @@ const (
 	FieldTagRev = "tag_rev"
 	// FieldSonames holds the string denoting the sonames field in the database.
 	FieldSonames = "sonames"
+	// FieldSonamesFiles holds the string denoting the sonames_files field in the database.
+	FieldSonamesFiles = "sonames_files"
 	// FieldBuildDuration holds the string denoting the build_duration field in the database.
 	FieldBuildDuration = "build_duration"
 	// Table holds the table name of the dbpackage in the database.
@@ -91,6 +93,7 @@ var Columns = []string{
 	FieldIoOut,
 	FieldTagRev,
 	FieldSonames,
+	FieldSonamesFiles,
 	FieldBuildDuration,
 }
 
@@ -111,6 +114,8 @@ var (
 	MarchValidator func(string) error
 	// DefaultBuildNo holds the default value on creation for the "build_no" field.
 	DefaultBuildNo int
+	// DefaultSonamesFiles holds the default value on creation for the "sonames_files" field.
+	DefaultSonamesFiles bool
 )
 
 // Status defines the type for the "status" enum field.
@@ -336,6 +341,11 @@ func ByIoOut(opts ...sql.OrderTermOption) OrderOption {
 // ByTagRev orders the results by the tag_rev field.
 func ByTagRev(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldTagRev, opts...).ToFunc()
+}
+
+// BySonamesFiles orders the results by the sonames_files field.
+func BySonamesFiles(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSonamesFiles, opts...).ToFunc()
 }
 
 // ByBuildDuration orders the results by the build_duration field.

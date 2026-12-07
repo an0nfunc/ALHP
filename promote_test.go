@@ -200,9 +200,9 @@ func TestNewTakeover(t *testing.T) {
 		Lto: dbpackage.LtoAutoDisabled, LastVersionBuild: "1.0-2.3", BuildTimeStart: start,
 		MaxRss: &rss, IoIn: &ioIn, IoOut: &ioOut, UTime: &uTime, STime: &sTime, BuildDuration: &dur,
 	}
-	got := newTakeover(full, state, sonames)
+	got := newTakeover(full, state, sonames, true)
 	want := takeover{
-		packages: full.Packages, counter: buildCounter{heldTag, 3}, version: heldTag, tagRev: tag, sonames: sonames,
+		packages: full.Packages, counter: buildCounter{heldTag, 3}, version: heldTag, tagRev: tag, sonames: sonames, sonamesFiles: true,
 		lto: dbpackage.LtoAutoDisabled, lastVersionBuild: "1.0-2.3", buildTimeStart: start,
 		maxRSS: &rss, ioIn: &ioIn, ioOut: &ioOut, uTime: &uTime, sTime: &sTime, buildDuration: &dur,
 	}
@@ -212,7 +212,7 @@ func TestNewTakeover(t *testing.T) {
 
 	bare := &ent.DBPackage{Packages: []string{heldBase}, MaxVersionBase: heldTag, BuildNo: 1, Lto: dbpackage.LtoEnabled,
 		LastVersionBuild: relNew, BuildTimeStart: start}
-	got = newTakeover(bare, state, nil)
+	got = newTakeover(bare, state, nil, false)
 	want = takeover{packages: bare.Packages, counter: buildCounter{heldTag, 1}, version: heldTag, tagRev: tag,
 		lto: dbpackage.LtoEnabled, lastVersionBuild: relNew, buildTimeStart: start}
 	if !reflect.DeepEqual(got, want) {

@@ -780,6 +780,7 @@ func setupChroot(ctx context.Context, l *level) error {
 	_, err := os.Stat(filepath.Join(base, pristineChroot))
 	switch {
 	case err == nil:
+		fetchFileLists(ctx, l)
 		cmd := exec.CommandContext(ctx, "arch-nspawn", "-C", l.pacmanConf(), //nolint:gosec
 			filepath.Join(base, pristineChroot), "pacman", "-Syuu", "--noconfirm")
 		res, err := cmd.CombinedOutput()
@@ -817,10 +818,24 @@ func setupChroot(ctx context.Context, l *level) error {
 		if err != nil {
 			return fmt.Errorf("error removing makepkg.conf.d from chroot: %w: %s", err, string(res))
 		}
+		fetchFileLists(ctx, l)
 	default:
 		return err
 	}
 	return nil
+}
+
+// fetchFileLists downloads the sync file lists the soname index reads, as close
+// to the sync DB download as possible. Not fatal: the index checks that both
+// describe the same snapshot and goes without the file lists otherwise.
+func fetchFileLists(ctx context.Context, l *level) {
+	cmd := exec.CommandContext(ctx, "arch-nspawn", "-C", l.pacmanConf(), //nolint:gosec
+		filepath.Join(conf.Basedir.Work, l.chrootBase(), pristineChroot), "pacman", "-Fy")
+	res, err := cmd.CombinedOutput()
+	log.Debug(string(res))
+	if err != nil {
+		log.Warningf("error fetching file lists for %s chroot: %v: %s", l.chrootBase(), err, string(res))
+	}
 }
 
 func syncMarchs(ctx context.Context) error {

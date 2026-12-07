@@ -38,11 +38,11 @@ const (
 // so a ProtoPackage that sets none builds for the published repos.
 type level struct {
 	name string
-	// the level's package table, sync handle and soname index; nil until the
+	// the level's package table, sync handle and soname index; unset until the
 	// level is set up, and never read for stable, which uses the globals
 	entClient   *ent.Client
 	syncHandle  *alpm.Handle
-	sonameIndex providedSonames
+	sonameIndex sonameIndex
 }
 
 func (l *level) stable() bool {
@@ -72,7 +72,7 @@ func (l *level) handle() *alpm.Handle {
 
 // provided is the soname index of the level's sync DBs. Callers hold
 // alpmMutex, as for buildManager.sonameIndex.
-func (l *level) provided() providedSonames {
+func (l *level) provided() sonameIndex {
 	if l.stable() {
 		return buildManager.sonameIndex
 	}

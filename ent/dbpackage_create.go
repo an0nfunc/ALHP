@@ -302,6 +302,20 @@ func (_c *DBPackageCreate) SetSonames(v []string) *DBPackageCreate {
 	return _c
 }
 
+// SetSonamesFiles sets the "sonames_files" field.
+func (_c *DBPackageCreate) SetSonamesFiles(v bool) *DBPackageCreate {
+	_c.mutation.SetSonamesFiles(v)
+	return _c
+}
+
+// SetNillableSonamesFiles sets the "sonames_files" field if the given value is not nil.
+func (_c *DBPackageCreate) SetNillableSonamesFiles(v *bool) *DBPackageCreate {
+	if v != nil {
+		_c.SetSonamesFiles(*v)
+	}
+	return _c
+}
+
 // SetBuildDuration sets the "build_duration" field.
 func (_c *DBPackageCreate) SetBuildDuration(v int64) *DBPackageCreate {
 	_c.mutation.SetBuildDuration(v)
@@ -367,6 +381,10 @@ func (_c *DBPackageCreate) defaults() {
 		v := dbpackage.DefaultDebugSymbols
 		_c.mutation.SetDebugSymbols(v)
 	}
+	if _, ok := _c.mutation.SonamesFiles(); !ok {
+		v := dbpackage.DefaultSonamesFiles
+		_c.mutation.SetSonamesFiles(v)
+	}
 }
 
 // check runs all checks and user-defined validators on the builder.
@@ -409,6 +427,9 @@ func (_c *DBPackageCreate) check() error {
 		if err := dbpackage.DebugSymbolsValidator(v); err != nil {
 			return &ValidationError{Name: "debug_symbols", err: fmt.Errorf(`ent: validator failed for field "DBPackage.debug_symbols": %w`, err)}
 		}
+	}
+	if _, ok := _c.mutation.SonamesFiles(); !ok {
+		return &ValidationError{Name: "sonames_files", err: errors.New(`ent: missing required field "DBPackage.sonames_files"`)}
 	}
 	return nil
 }
@@ -527,6 +548,10 @@ func (_c *DBPackageCreate) createSpec() (*DBPackage, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.Sonames(); ok {
 		_spec.SetField(dbpackage.FieldSonames, field.TypeJSON, value)
 		_node.Sonames = value
+	}
+	if value, ok := _c.mutation.SonamesFiles(); ok {
+		_spec.SetField(dbpackage.FieldSonamesFiles, field.TypeBool, value)
+		_node.SonamesFiles = value
 	}
 	if value, ok := _c.mutation.BuildDuration(); ok {
 		_spec.SetField(dbpackage.FieldBuildDuration, field.TypeInt64, value)

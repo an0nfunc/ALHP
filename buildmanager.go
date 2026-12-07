@@ -182,7 +182,7 @@ type BuildManager struct {
 	// sonameIndex holds the sonames the sync DBs currently carry. Rebuilt
 	// together with alpmHandle, since it describes exactly that snapshot, and
 	// read by every builder and housekeeping goroutine. Guarded by alpmMutex.
-	sonameIndex providedSonames
+	sonameIndex sonameIndex
 	// versionBounds holds the upper-bounded conflicts/replaces entries the sync
 	// DBs declare. Rebuilt with sonameIndex and for the same reason: it
 	// describes one snapshot. Guarded by alpmMutex.
@@ -228,6 +228,7 @@ type BuildManager struct {
 		prebuildHeld          *prometheus.GaugeVec
 		prebuildPromoted      *prometheus.CounterVec
 		prebuildDropped       *prometheus.CounterVec
+		sonameFileIndex       *prometheus.GaugeVec
 	}
 }
 
@@ -549,12 +550,13 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 // One function rather than one per index so a newly added index cannot be left
 // describing the previous snapshot by missing a call site.
 func (b *BuildManager) refreshSyncIndexes() {
-	provided, err := collectProvidedSonames(alpmHandle)
+	index, err := collectSonameIndex(alpmHandle,
+		filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot, "/var/lib/pacman/sync"), "stable")
 	if err != nil {
-		log.Warningf("error collecting provided sonames: %v", err)
-		provided = nil
+		log.Warningf("error collecting the soname index: %v", err)
 	}
-	b.sonameIndex = provided
+	b.sonameIndex = index
+	b.setSonameFileIndex("stable", index)
 
 	bounds, err := collectVersionBounds(alpmHandle)
 	if err != nil {
@@ -575,11 +577,14 @@ func (b *BuildManager) refreshSyncIndexes() {
 // rebuilds its soname index. Until both succeed the level has no handle.
 // Callers must hold alpmMutex for writing.
 func (b *BuildManager) refreshLevel(ctx context.Context, l *level) error {
+	defer func() {
+		b.setSonameFileIndex(l.name, l.sonameIndex)
+	}()
 	if l.syncHandle != nil {
 		if err := l.syncHandle.Release(); err != nil {
 			log.Warningf("[PB] error releasing the %s handle: %v", l, err)
 		}
-		l.syncHandle, l.sonameIndex = nil, nil
+		l.syncHandle, l.sonameIndex = nil, sonameIndex{}
 	}
 
 	if err := setupChroot(ctx, l); err != nil {
@@ -590,17 +595,27 @@ func (b *BuildManager) refreshLevel(ctx context.Context, l *level) error {
 	if err != nil {
 		return err
 	}
-	provided, err := collectProvidedSonames(h)
+	index, err := collectSonameIndex(h, filepath.Join(root, "/var/lib/pacman/sync"), l.name)
 	if err != nil {
 		_ = h.Release()
 		return err
 	}
-	l.syncHandle, l.sonameIndex = h, provided
+	l.syncHandle, l.sonameIndex = h, index
 	return nil
 }
 
+// setSonameFileIndex exports whether handle's soname index has its file lists,
+// so a lasting fetch or consistency failure shows beyond a log line.
+func (b *BuildManager) setSonameFileIndex(handle string, index sonameIndex) {
+	complete := 0.0
+	if index.complete {
+		complete = 1
+	}
+	b.metrics.sonameFileIndex.WithLabelValues(handle).Set(complete)
+}
+
 // provided returns the soname index for the sync DB snapshot in use.
-func (b *BuildManager) provided() providedSonames {
+func (b *BuildManager) provided() sonameIndex {
 	b.alpmMutex.RLock()
 	defer b.alpmMutex.RUnlock()
 	return b.sonameIndex
@@ -1143,6 +1158,7 @@ func stepAside(ctx context.Context, repo dbpackage.Repository, march, pkgbase st
 		SetStatus(dbpackage.StatusQueued).
 		SetSkipReason(SkipReasonSteppedAside).
 		ClearSonames().
+		SetSonamesFiles(false).
 		ClearRepoVersion().
 		ClearTagRev().
 		Exec(ctx)

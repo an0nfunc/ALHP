@@ -103,6 +103,11 @@ func (b *BuildManager) setupMetrics(port uint32) {
 		Help: "Held builds deleted, by reason",
 	}, []string{"level", "reason"})
 
+	b.metrics.sonameFileIndex = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "soname_file_index_complete",
+		Help: "1 if the soname index of a sync handle includes the sync file lists, 0 if it is provides-only",
+	}, []string{"handle"})
+
 	b.cycle = newCycleTracker(promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "build_cycle_phase",
 		Help: "Build cycle phase, 1 for the current phase and 0 for the others",

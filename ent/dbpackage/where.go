@@ -139,6 +139,11 @@ func TagRev(v string) predicate.DBPackage {
 	return predicate.DBPackage(sql.FieldEQ(FieldTagRev, v))
 }
 
+// SonamesFiles applies equality check predicate on the "sonames_files" field. It's identical to SonamesFilesEQ.
+func SonamesFiles(v bool) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldEQ(FieldSonamesFiles, v))
+}
+
 // BuildDuration applies equality check predicate on the "build_duration" field. It's identical to BuildDurationEQ.
 func BuildDuration(v int64) predicate.DBPackage {
 	return predicate.DBPackage(sql.FieldEQ(FieldBuildDuration, v))
@@ -1302,6 +1307,16 @@ func SonamesIsNil() predicate.DBPackage {
 // SonamesNotNil applies the NotNil predicate on the "sonames" field.
 func SonamesNotNil() predicate.DBPackage {
 	return predicate.DBPackage(sql.FieldNotNull(FieldSonames))
+}
+
+// SonamesFilesEQ applies the EQ predicate on the "sonames_files" field.
+func SonamesFilesEQ(v bool) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldEQ(FieldSonamesFiles, v))
+}
+
+// SonamesFilesNEQ applies the NEQ predicate on the "sonames_files" field.
+func SonamesFilesNEQ(v bool) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldNEQ(FieldSonamesFiles, v))
 }
 
 // BuildDurationEQ applies the EQ predicate on the "build_duration" field.
