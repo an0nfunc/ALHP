@@ -1223,6 +1223,9 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 			log.Warningf("log-housekeeping failed: %v", err)
 		}
 		for _, l := range levels {
+			if err := staleLevelRows(ctx, l); err != nil {
+				log.Warningf("[PB] %s stale-row housekeeping failed: %v", l, err)
+			}
 			if err := levelLogHK(ctx, l); err != nil {
 				log.Warningf("[PB] %s log-housekeeping failed: %v", l, err)
 			}

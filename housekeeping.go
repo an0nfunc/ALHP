@@ -1029,18 +1029,84 @@ func debugHK() {
 	}
 }
 
+func readState(dir, pkgbase string) (*StateInfo, error) {
+	raw, err := os.ReadFile(filepath.Join(conf.Basedir.Work, stateDir, dir, pkgbase))
+	if err != nil {
+		return nil, err
+	}
+	return parseState(string(raw))
+}
+
 // stateTag is the tag recorded by the state file of pkgbase under dir, ""
 // when there is none.
 func stateTag(dir, pkgbase string) string {
-	raw, err := os.ReadFile(filepath.Join(conf.Basedir.Work, stateDir, dir, pkgbase))
-	if err != nil {
-		return ""
-	}
-	state, err := parseState(string(raw))
+	state, err := readState(dir, pkgbase)
 	if err != nil {
 		return ""
 	}
 	return state.TagRev
+}
+
+// stateVersion is the version recorded by the state file of pkgbase under dir;
+// ok is false when there is none.
+func stateVersion(dir, pkgbase string) (version string, ok bool) {
+	state, err := readState(dir, pkgbase)
+	if err != nil {
+		return "", false
+	}
+	return state.PkgVer, true
+}
+
+// settledStatuses are the level row statuses staleLevelRows may reset; built
+// rows belong to heldHK.
+var settledStatuses = []dbpackage.Status{dbpackage.StatusFailed, dbpackage.StatusSkipped, dbpackage.StatusDelayed}
+
+// staleLevelRow reports whether a level row is left over from a version its
+// level no longer carries. Judged by version, not tag: isEligible writes the
+// version on every row it evaluates, while delays, dependency skips and the
+// soname escalation leave an old tag and promotion keeps the promoted one.
+func staleLevelRow(status dbpackage.Status, rowVersion, stateVer string, stateOK bool) bool {
+	return slices.Contains(settledStatuses, status) && (!stateOK || stateVer != rowVersion)
+}
+
+// staleLevelRows resets l's settled rows whose version left l to queued, where
+// level rows rest after a promotion or drop, so a version Arch released or
+// dropped stops counting as a pre-build failure.
+func staleLevelRows(ctx context.Context, l *level) error {
+	rows, err := l.client().DBPackage.Query().Where(dbpackage.StatusIn(settledStatuses...)).All(ctx)
+	if err != nil {
+		return fmt.Errorf("error reading %s rows: %w", l, err)
+	}
+	for _, row := range rows {
+		version, ok := stateVersion(l.stateDir(row.Repository.String()), row.Pkgbase)
+		if !staleLevelRow(row.Status, row.Version, version, ok) {
+			continue
+		}
+		if err := row.Update().SetStatus(dbpackage.StatusQueued).ClearTagRev().ClearSkipReason().Exec(ctx); err != nil {
+			return err
+		}
+		if err := removeLevelLog(l.logDir(row.March), row.Pkgbase); err != nil {
+			log.Warningf("[PB] unable to delete the %s log of %s: %v", l, row.Pkgbase, err)
+		}
+		log.Infof("[PB] %s-%s->%s %s row reset, its version left the level", row.Repository, row.March, row.Pkgbase, l)
+	}
+	return nil
+}
+
+// removeLevelLog deletes pkgbase's log in dir. The pkgbase comes from the
+// database, so the delete goes through a root that cannot leave dir.
+func removeLevelLog(dir, pkgbase string) error {
+	root, err := os.OpenRoot(dir)
+	if os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(pkgbase + ".log"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // heldHK deletes held builds no repo wants any more and files no held build
