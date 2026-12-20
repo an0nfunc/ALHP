@@ -1382,6 +1382,8 @@ func (b *BuildManager) runQueue(ctx context.Context) error {
 	}
 
 	log.Debugf("build-queue with %d items", len(queue))
+	// promotion ran in genQueue and held-build housekeeping before it
+	b.countHeld(ctx)
 
 	b.cycle.enter(phaseBuilding)
 	return b.buildQueue(ctx, queue, up, time.Time{})

@@ -158,6 +158,7 @@ func main() {
 	buildManager.refreshSyncIndexes()
 	buildManager.alpmMutex.Unlock()
 	buildManager.setupLevels(ctx)
+	buildManager.countHeld(ctx)
 
 	// before syncWorker, so its first housekeeping has a pass result to ask. start
 	// returns before run begins: the watcher's clone has one git user at a time
