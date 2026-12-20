@@ -1222,6 +1222,11 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 		if err != nil {
 			log.Warningf("log-housekeeping failed: %v", err)
 		}
+		for _, l := range levels {
+			if err := levelLogHK(ctx, l); err != nil {
+				log.Warningf("[PB] %s log-housekeeping failed: %v", l, err)
+			}
+		}
 		if err := boundHK(ctx); err != nil {
 			log.Warningf("version-bound housekeeping failed: %v", err)
 		}

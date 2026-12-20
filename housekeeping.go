@@ -986,6 +986,36 @@ func logHK(ctx context.Context) error {
 	return nil
 }
 
+// keepLevelLog reports whether a level log is still wanted: only a failed build
+// explains one.
+func keepLevelLog(rows []*ent.DBPackage) bool {
+	return slices.ContainsFunc(rows, func(row *ent.DBPackage) bool { return row.Status == dbpackage.StatusFailed })
+}
+
+// levelLogHK deletes l's logs whose build no longer fails there. It has no
+// requeue arm: build() already requeues on the errors logHK matches before it
+// writes a log, for a pre-build as for stable.
+func levelLogHK(ctx context.Context, l *level) error {
+	files, err := logFiles(l)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		rows, err := l.client().DBPackage.Query().Where(dbpackage.Pkgbase(file.pkgbase), dbpackage.March(file.march)).All(ctx)
+		if err != nil {
+			return err
+		}
+		if keepLevelLog(rows) {
+			continue
+		}
+		log.Debugf("[PB] %s->%s deleting %s log, the build no longer fails", file.march, file.pkgbase, l)
+		if err := os.Remove(file.path); err != nil && !os.IsNotExist(err) {
+			log.Warningf("[PB] unable to delete %s: %v", file.path, err)
+		}
+	}
+	return nil
+}
+
 func debugHK() {
 	for _, march := range conf.March {
 		if _, err := os.Stat(filepath.Join(conf.Basedir.Debug, march)); err == nil {

@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 )
 
 // not parallel: withConf mutates the package-level conf
@@ -45,6 +48,29 @@ func TestLogFilesSeparateLevels(t *testing.T) { //nolint:paralleltest
 		}
 		if !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("%s: logFiles() = %+v, want %+v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestKeepLevelLog(t *testing.T) {
+	t.Parallel()
+
+	row := func(status dbpackage.Status) *ent.DBPackage { return &ent.DBPackage{Status: status} }
+	tests := []struct {
+		name string
+		rows []*ent.DBPackage
+		want bool
+	}{
+		{"no row", nil, false},
+		{"queued", []*ent.DBPackage{row(dbpackage.StatusQueued)}, false},
+		{"built", []*ent.DBPackage{row(dbpackage.StatusBuilt)}, false},
+		{"skipped", []*ent.DBPackage{row(dbpackage.StatusSkipped)}, false},
+		{"failed", []*ent.DBPackage{row(dbpackage.StatusFailed)}, true},
+		{"queued and failed", []*ent.DBPackage{row(dbpackage.StatusQueued), row(dbpackage.StatusFailed)}, true},
+	}
+	for _, tt := range tests {
+		if got := keepLevelLog(tt.rows); got != tt.want {
+			t.Errorf("%s: keepLevelLog() = %t, want %t", tt.name, got, tt.want)
 		}
 	}
 }
