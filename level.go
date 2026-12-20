@@ -26,7 +26,6 @@ const (
 
 const (
 	heldDir         = "held"
-	prebuildLogDir  = "prebuild-logs"
 	pacmanConfDir   = "/usr/share/devtools/pacman.conf.d"
 	prebuildPrefix  = "prebuild_"
 	defaultSlice    = 30 * time.Minute
@@ -156,12 +155,14 @@ func (l *level) filesDir(fullRepo string) string {
 	return l.targetDir(fullRepo)
 }
 
-// logDir is where failure logs go. Pre-build logs stay private.
+// logDir is where failure logs go, published for every level. A level's logs
+// get a directory of their own: a pre-build and the stable build of a package
+// can fail at once, and neither log may replace the other.
 func (l *level) logDir(march string) string {
 	if l.stable() {
 		return filepath.Join(conf.Basedir.Repo, logDir, march)
 	}
-	return filepath.Join(conf.Basedir.Work, prebuildLogDir, l.name, march)
+	return filepath.Join(conf.Basedir.Repo, logDir, l.name, march)
 }
 
 // schema is the PostgreSQL schema of the level's package table.

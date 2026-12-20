@@ -890,28 +890,44 @@ func readMarchListing(ctx context.Context, march string) (marchListing, error) {
 	return listing, nil
 }
 
+// logFile is a failure log, named after its pkgbase, in a level's log directory.
+type logFile struct {
+	path, pkgbase, march string
+}
+
+// logFiles lists l's failure logs in the configured marches. Nothing below a
+// march directory is read, so stable never sees a level's logs.
+func logFiles(l *level) ([]logFile, error) {
+	var files []logFile
+	for _, march := range conf.March {
+		paths, err := filepath.Glob(filepath.Join(l.logDir(march), "*.log"))
+		if err != nil {
+			return nil, err
+		}
+		for _, path := range paths {
+			files = append(files, logFile{path: path, pkgbase: strings.TrimSuffix(filepath.Base(path), ".log"), march: march})
+		}
+	}
+	return files, nil
+}
+
 func logHK(ctx context.Context) error {
 	// check if package for log exists and if error can be fixed by rebuild
-	logFiles, err := Glob(filepath.Join(conf.Basedir.Repo, logDir, "/**/*.log"))
+	files, err := logFiles(nil)
 	if err != nil {
 		return err
 	}
 
-	for _, logFile := range logFiles {
-		pathSplit := strings.Split(logFile, string(filepath.Separator))
-		extSplit := strings.Split(filepath.Base(logFile), ".")
-		pkgbase := strings.Join(extSplit[:len(extSplit)-1], ".")
-		march := pathSplit[len(pathSplit)-2]
-
+	for _, file := range files {
 		pkg := ProtoPackage{
-			Pkgbase: pkgbase,
-			March:   march,
+			Pkgbase: file.pkgbase,
+			March:   file.march,
 		}
 
 		if exists, err := pkg.exists(ctx); err != nil {
 			return err
 		} else if !exists {
-			_ = os.Remove(logFile)
+			_ = os.Remove(file.path)
 			continue
 		}
 
@@ -925,11 +941,11 @@ func logHK(ctx context.Context) error {
 		}
 
 		if pkgSkipped {
-			_ = os.Remove(logFile)
+			_ = os.Remove(file.path)
 			continue
 		}
 
-		logContent, err := os.ReadFile(logFile)
+		logContent, err := os.ReadFile(file.path)
 		if err != nil {
 			return err
 		}
