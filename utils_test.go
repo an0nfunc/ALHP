@@ -230,9 +230,10 @@ func TestSplitPkgRel(t *testing.T) {
 // that SIGILL on CPUs the dynamic linker reports as supported: liblzma put
 // pclmulqdq straight into lzma_crc32 and took pacman down with it. Every CPU
 // meeting x86-64-v3 has the instruction, so it stays enabled from v3 up, for
-// Fortran as much as for C.
+// Fortran and Rust as much as for C.
 // https://somegit.dev/ALHP/ALHP.GO/issues/302
 // https://somegit.dev/ALHP/ALHP.GO/issues/288
+// https://somegit.dev/ALHP/ALHP.GO/issues/307
 func TestPclmulOnlyFromV3Up(t *testing.T) { //nolint:paralleltest
 	withConf(t, nil)
 
@@ -261,8 +262,11 @@ func TestPclmulOnlyFromV3Up(t *testing.T) { //nolint:paralleltest
 	stubs := map[string]string{
 		"cflags": `CFLAGS="-march=x86-64 -mtune=generic -O2"`,
 		// devtools' fortran.conf spreads FFLAGS over several lines
-		"fflags": "FFLAGS=\"-march=x86-64 -mtune=generic -O2 -pipe -fno-plt \\\n        -fno-omit-frame-pointer\"",
+		"fflags":    "FFLAGS=\"-march=x86-64 -mtune=generic -O2 -pipe -fno-plt \\\n        -fno-omit-frame-pointer\"",
+		"rustflags": `RUSTFLAGS="-Cforce-frame-pointers=yes"`,
 	}
+	// -Ctarget-cpu=x86-64-v3 leaves PCLMULQDQ off just like -march does
+	pclmul := map[string]string{"cflags": "-mpclmul", "fflags": "-mpclmul", "rustflags": "-Ctarget-feature=+pclmulqdq"}
 
 	for _, tc := range []struct { //nolint:paralleltest
 		march string
@@ -283,8 +287,14 @@ func TestPclmulOnlyFromV3Up(t *testing.T) { //nolint:paralleltest
 					t.Fatalf("%s section: %v", tc.march, err)
 				}
 
-				if has := strings.Contains(got, "-mpclmul"); has != tc.want {
-					t.Errorf("-mpclmul present = %t, want %t, in: %s", has, tc.want, got)
+				if has := strings.Contains(got, pclmul[key]); has != tc.want {
+					t.Errorf("%s present = %t, want %t, in: %s", pclmul[key], has, tc.want, got)
+				}
+				if key == "rustflags" {
+					if !strings.Contains(got, "-Ctarget-cpu="+tc.march) {
+						t.Errorf("want -Ctarget-cpu=%s, in: %s", tc.march, got)
+					}
+					return
 				}
 				// replaced rather than appended, so the baseline -march is gone
 				if n := strings.Count(got, "-march="); n != 1 || !strings.Contains(got, "-march="+tc.march) {

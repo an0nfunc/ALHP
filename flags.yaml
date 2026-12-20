@@ -56,9 +56,13 @@ x86-64-v3:
     - "-mpclmul" # https://somegit.dev/ALHP/ALHP.GO/issues/92
   fflags:
     - "-mpclmul" # https://somegit.dev/ALHP/ALHP.GO/issues/288
+  rustflags:
+    - "-Ctarget-feature=+pclmulqdq" # https://somegit.dev/ALHP/ALHP.GO/issues/307
 
 x86-64-v4:
   cflags:
     - "-mpclmul" # https://somegit.dev/ALHP/ALHP.GO/issues/92
   fflags:
     - "-mpclmul" # https://somegit.dev/ALHP/ALHP.GO/issues/288
+  rustflags:
+    - "-Ctarget-feature=+pclmulqdq" # https://somegit.dev/ALHP/ALHP.GO/issues/307
