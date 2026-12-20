@@ -23,6 +23,8 @@ const (
 	dropReasonUnusable     = "unusable"
 )
 
+var dropReasons = []string{dropReasonSuperseded, dropReasonSoname, dropReasonAlreadyBuilt, dropReasonUnusable}
+
 type heldOutcome int
 
 const (

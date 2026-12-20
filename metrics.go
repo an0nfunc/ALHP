@@ -13,6 +13,26 @@ import (
 // labelRepository is the repo-march label every metric here is keyed by.
 const labelRepository = "repository"
 
+// initPrebuildSeries creates the pre-build counters' series at 0, as
+// newCycleTracker does for the phase gauge: a series born with its first
+// increment hides that increment from increase().
+func initPrebuildSeries(promoted, dropped *prometheus.CounterVec, lvls []*level, repos, marches []string) {
+	if len(lvls) == 0 {
+		return
+	}
+	// labeled like promote, by the stable repo a held build is published to
+	for _, repo := range repos {
+		for _, march := range marches {
+			promoted.WithLabelValues(repo + "-" + march)
+		}
+	}
+	for _, l := range lvls {
+		for _, reason := range dropReasons {
+			dropped.WithLabelValues(l.name, reason)
+		}
+	}
+}
+
 func (b *BuildManager) setupMetrics(port uint32) {
 	b.metrics.queueSize = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "build_queue_size",
@@ -102,6 +122,8 @@ func (b *BuildManager) setupMetrics(port uint32) {
 		Name: "prebuild_dropped_total",
 		Help: "Held builds deleted, by reason",
 	}, []string{"level", "reason"})
+
+	initPrebuildSeries(b.metrics.prebuildPromoted, b.metrics.prebuildDropped, levels, conf.Repos, conf.March)
 
 	b.metrics.sonameFileIndex = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "soname_file_index_complete",
