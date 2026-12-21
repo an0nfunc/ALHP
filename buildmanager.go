@@ -265,7 +265,7 @@ func (b *BuildManager) waitForBuilds() {
 // of the same pkgbase on the same march are never concurrent: they share a build
 // directory, the PKGBUILD increasePkgRel rewrites, and a log path, none of which
 // are repo-keyed. Across different marchs they may run in parallel once both sides
-// have a recorded peak RSS, because the memory budget sums those peaks; without one
+// have a recorded memory peak, because the memory budget sums those peaks; without one
 // there is nothing to sum and MaxUnknownBuilder is the only bound, so those stay
 // serialized per pkgbase.
 //

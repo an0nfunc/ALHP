@@ -322,7 +322,7 @@ func sweepBuildDirs() {
 	}
 }
 
-// pkgList2MaxMem sums the recorded peak RSS of the given builds. Callers must hold
+// pkgList2MaxMem sums the recorded peak memory of the given builds. Callers must hold
 // buildingLock: it reads the maxRSS snapshot taken at admission, not DBPackage,
 // which the build goroutines reassign as they run.
 func pkgList2MaxMem(pkgList []*ProtoPackage) datasize.ByteSize {
@@ -333,8 +333,7 @@ func pkgList2MaxMem(pkgList []*ProtoPackage) datasize.ByteSize {
 		}
 	}
 
-	// multiply by Kibibyte here, since rusage is in kb
-	// https://man.archlinux.org/man/core/man-pages/getrusage.2.en#ru_maxrss
+	// the build monitor records peaks in kB
 	return datasize.ByteSize(sum) * datasize.KB
 }
 
@@ -1380,35 +1379,114 @@ func getCPUTime(pid int) (time.Duration, error) {
 	return time.Duration(ticks) * time.Second / clockTick, nil
 }
 
-// sampleProcessTree sums memory (RSS+swap, in kB) and CPU time over rootPID and all
-// its descendants.
-func sampleProcessTree(rootPID int) (memory int64, cpu time.Duration) {
-	memory, cpu = sampleProcess(rootPID)
+// cgroupRoot is where the unified cgroup hierarchy is mounted.
+const cgroupRoot = "/sys/fs/cgroup"
 
+// getCgroup returns the unified cgroup pid is in, or "" on a host without one.
+func getCgroup(pid int) (string, error) {
+	proc, err := procfs.NewProc(pid)
+	if err != nil {
+		return "", err
+	}
+
+	cgroups, err := proc.Cgroups()
+	if err != nil {
+		return "", err
+	}
+
+	for _, cgroup := range cgroups {
+		if cgroup.HierarchyID == 0 {
+			return cgroup.Path, nil
+		}
+	}
+
+	return "", nil
+}
+
+// getCgroupMemory returns the memory charged to a cgroup (anonymous, tmpfs and swap,
+// in kB). Page cache is left out, since the kernel drops it under pressure.
+func getCgroupMemory(root, cgroup string) (int64, error) {
+	dir := filepath.Join(root, cgroup)
+	stat, err := os.ReadFile(filepath.Join(dir, "memory.stat"))
+	if err != nil {
+		return 0, err
+	}
+
+	swap, err := os.ReadFile(filepath.Join(dir, "memory.swap.current"))
+	if err != nil {
+		return 0, err
+	}
+
+	total, err := strconv.ParseInt(strings.TrimSpace(string(swap)), 10, 64)
+	if err != nil {
+		return 0, err
+	}
+
+	for line := range strings.SplitSeq(string(stat), "\n") {
+		key, value, _ := strings.Cut(line, " ")
+		if key != "anon" && key != "shmem" {
+			continue
+		}
+
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+
+	return total / int64(datasize.KB), nil
+}
+
+// treeMemory returns the memory of a process tree, given the summed RSS+swap of its
+// processes per cgroup and the cgroup ALHP itself runs in.
+//
+// The sum counts a shared page once per process, so it can exceed what the host has.
+// The cgroup systemd-nspawn creates for a build counts it once and replaces the sum.
+// ALHP's cgroup and the root hold more than the build, so processes in those (sudo,
+// makechrootpkg) keep the sum, as does a cgroup whose memory can't be read.
+func treeMemory(resident map[string]int64, own string, charged func(cgroup string) (int64, error)) int64 {
+	var memory int64
+	for cgroup, sum := range resident {
+		if cgroup != own && cgroup != "" && cgroup != "/" {
+			if m, err := charged(cgroup); err == nil {
+				sum = m
+			}
+		}
+		memory += sum
+	}
+
+	return memory
+}
+
+// sampleProcessTree returns the memory (swap included, in kB) and CPU time of rootPID
+// and all its descendants. A process that vanished mid-sample contributes nothing.
+func sampleProcessTree(rootPID int) (memory int64, cpu time.Duration) {
 	descendants, err := getDescendantPIDs(rootPID)
 	if err != nil {
 		log.Errorf("failed to get descendants: %v", err)
 	}
 
-	for _, pid := range descendants {
-		dMemory, dCPU := sampleProcess(pid)
-		memory += dMemory
-		cpu += dCPU
+	resident := make(map[string]int64)
+	for _, pid := range append(descendants, rootPID) {
+		// cgroup before memory: a process that exits between the two reads adds nothing
+		if cgroup, err := getCgroup(pid); err == nil {
+			if stats, err := getMemoryStats(pid); err == nil {
+				resident[cgroup] += stats.RSS + stats.Swap
+			}
+		}
+
+		if t, err := getCPUTime(pid); err == nil {
+			cpu += t
+		}
 	}
 
-	return memory, cpu
-}
-
-// sampleProcess reads one process' memory and CPU time, treating a process that
-// vanished mid-sample as contributing nothing.
-func sampleProcess(pid int) (memory int64, cpu time.Duration) {
-	if stats, err := getMemoryStats(pid); err == nil {
-		memory = stats.RSS + stats.Swap
+	own, err := getCgroup(os.Getpid())
+	if err != nil {
+		log.Errorf("failed to get own cgroup: %v", err)
 	}
 
-	if t, err := getCPUTime(pid); err == nil {
-		cpu = t
-	}
-
-	return memory, cpu
+	return treeMemory(resident, own, func(cgroup string) (int64, error) {
+		return getCgroupMemory(cgroupRoot, cgroup)
+	}), cpu
 }

@@ -242,7 +242,7 @@ func startBuildMonitor(pid int, out *progressWriter, limits stallLimits, onKill 
 	return m
 }
 
-// stop ends the sampling and returns the tree's peak memory (RSS+swap, in kB).
+// stop ends the sampling and returns the tree's peak memory (swap included, in kB).
 func (m *buildMonitor) stop() int64 {
 	close(m.done)
 	return <-m.result
