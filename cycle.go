@@ -42,6 +42,9 @@ type cycleSnapshot struct {
 	Since     int64          `json:"since"`
 	Progress  *cycleProgress `json:"progress,omitempty"`
 	NextCycle int64          `json:"next_cycle,omitempty"`
+	// EstimatedEnd is when the queue being built should be done.
+	EstimatedEnd int64        `json:"estimated_end,omitempty"`
+	Builds       []cycleBuild `json:"builds,omitempty"`
 }
 
 // cycleTracker holds the current phase for /cycle and the build_cycle_phase
@@ -54,6 +57,7 @@ type cycleTracker struct {
 	since time.Time
 	prog  *cycleProgress
 	next  time.Time
+	queue *queueEstimate
 }
 
 // newCycleTracker creates every phase's series up front, so each one exists from
@@ -83,7 +87,7 @@ func (t *cycleTracker) set(phase cyclePhase, next time.Time) {
 		t.gauge.WithLabelValues(string(t.phase)).Set(0)
 	}
 	t.gauge.WithLabelValues(string(phase)).Set(1)
-	t.phase, t.since, t.prog, t.next = phase, time.Now(), nil, next
+	t.phase, t.since, t.prog, t.next, t.queue = phase, time.Now(), nil, next, nil
 }
 
 func (t *cycleTracker) progress(done, total int) {
@@ -92,7 +96,28 @@ func (t *cycleTracker) progress(done, total int) {
 	t.prog = &cycleProgress{Done: done, Total: total}
 }
 
+// follow reports the queue's estimate until the phase ends.
+func (t *cycleTracker) follow(queue *queueEstimate) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.queue = queue
+}
+
 func (t *cycleTracker) snapshot() cycleSnapshot {
+	s, queue := t.current()
+	if queue != nil {
+		end, builds := queue.snapshot(time.Now())
+		if !end.IsZero() {
+			s.EstimatedEnd = end.Unix()
+		}
+		s.Builds = builds
+	}
+	return s
+}
+
+// current is the snapshot without the queue's estimate, which is left to do
+// without the lock.
+func (t *cycleTracker) current() (cycleSnapshot, *queueEstimate) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := cycleSnapshot{Phase: t.phase, Since: t.since.Unix()}
@@ -103,7 +128,7 @@ func (t *cycleTracker) snapshot() cycleSnapshot {
 	if !t.next.IsZero() {
 		s.NextCycle = t.next.Unix()
 	}
-	return s
+	return s, t.queue
 }
 
 func (t *cycleTracker) ServeHTTP(w http.ResponseWriter, _ *http.Request) {

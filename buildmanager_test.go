@@ -206,19 +206,20 @@ func TestSoloMemory(t *testing.T) { //nolint:paralleltest
 	}
 	for _, tt := range tests { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
-			if got := canAdmit(tt.building, false); got != tt.admitKnown {
+			load, running := pkgList2MaxMem(tt.building), len(tt.building)
+			if got := canAdmit(load, running, false); got != tt.admitKnown {
 				t.Errorf("canAdmit(known) = %v, want %v", got, tt.admitKnown)
 			}
-			if got := canAdmit(tt.building, true); got != tt.admitUnknown {
+			if got := canAdmit(load, running, true); got != tt.admitUnknown {
 				t.Errorf("canAdmit(unknown) = %v, want %v", got, tt.admitUnknown)
 			}
-			if got := fitsMemory(tt.building, tt.peak); got != tt.fits {
+			if got := fitsMemory(load, running, tt.peak); got != tt.fits {
 				t.Errorf("fitsMemory(%s) = %v, want %v", tt.peak, got, tt.fits)
 			}
 		})
 	}
 
-	if canAdmit(building(nil, nil), true) {
+	if canAdmit(0, MaxUnknownBuilder, true) {
 		t.Errorf("canAdmit(unknown) admits more than %d unknown builds", MaxUnknownBuilder)
 	}
 }

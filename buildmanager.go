@@ -322,6 +322,9 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 
 	b.isolationFailures.Store(0)
 
+	estimate := newQueueEstimate(queue, deadline)
+	b.cycle.follow(estimate)
+
 	for len(doneQ) != len(queue) {
 		if !admit(time.Now(), deadline) {
 			b.buildingLock.RLock()
@@ -379,7 +382,7 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 		isolationWait = false
 		up := 0
 		b.buildingLock.RLock()
-		if !queueNoMatch && canAdmit(b.building, unknownBuilds) {
+		if !queueNoMatch && canAdmit(pkgList2MaxMem(b.building), len(b.building), unknownBuilds) {
 			queueNoMatch = true
 			b.buildingLock.RUnlock()
 			for _, pkg := range queue {
@@ -418,13 +421,14 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 						doneQLock.Lock()
 						doneQ = append(doneQ, pkg)
 						doneQLock.Unlock()
+						estimate.drop(pkg, 0)
 						b.metrics.queueSize.WithLabelValues(pkg.metricRepo(), "queued").Dec()
 						continue
 					}
 
 					b.buildingLock.RLock()
 					currentMemLoad := pkgList2MaxMem(b.building)
-					fits := fitsMemory(b.building, peak)
+					fits := fitsMemory(currentMemLoad, len(b.building), peak)
 					b.buildingLock.RUnlock()
 
 					// check if package can be build right now
@@ -460,6 +464,7 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 				// scheduler never reads DBPackage while build() reassigns it
 				pkg.maxRSS = pkg.DBPackage.MaxRss
 				b.building = append(b.building, pkg)
+				estimate.start(pkg, time.Now())
 				b.buildWG.Add(1)
 				b.buildingLock.Unlock()
 				queueNoMatch = false
@@ -469,6 +474,11 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 				go func(pkg *ProtoPackage) {
 					defer b.buildWG.Done()
 					dur, err := pkg.build(ctx, upstr)
+					if err == nil {
+						estimate.drop(pkg, dur)
+					} else {
+						estimate.drop(pkg, 0)
+					}
 					b.metrics.queueSize.WithLabelValues(pkg.metricRepo(), "building").Dec()
 					switch {
 					case err == nil:

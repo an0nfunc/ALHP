@@ -345,21 +345,22 @@ func maxBuildMemory() datasize.ByteSize {
 	return max(conf.Build.MemoryLimit, conf.Build.SoloMemoryLimit)
 }
 
-// canAdmit reports whether another build may start next to building at all.
-// Unknown builds have no recorded peak to sum, so their number is bounded, and
-// memory holds them back only while a build over the limit runs alone.
-func canAdmit(building []*ProtoPackage, unknownBuilds bool) bool {
-	load := pkgList2MaxMem(building)
+// canAdmit reports whether any other build may start next to this many running
+// ones, whose recorded peaks add up to load. Unknown builds have no recorded peak
+// to sum, so their number is bounded, and memory holds them back only while a
+// build over the limit runs alone.
+func canAdmit(load datasize.ByteSize, building int, unknownBuilds bool) bool {
 	if unknownBuilds {
-		return len(building) < MaxUnknownBuilder && load <= conf.Build.MemoryLimit
+		return building < MaxUnknownBuilder && load <= conf.Build.MemoryLimit
 	}
 	return load < conf.Build.MemoryLimit
 }
 
-// fitsMemory reports whether a build with this peak may start next to building.
-// With nothing running every peak fits, which is how one over the limit builds.
-func fitsMemory(building []*ProtoPackage, peak datasize.ByteSize) bool {
-	return len(building) == 0 || pkgList2MaxMem(building)+peak <= conf.Build.MemoryLimit
+// fitsMemory reports whether a build with this peak may start next to the running
+// ones. With nothing running every peak fits, which is how one over the limit
+// builds.
+func fitsMemory(load datasize.ByteSize, building int, peak datasize.ByteSize) bool {
+	return building == 0 || load+peak <= conf.Build.MemoryLimit
 }
 
 func stateFileMeta(stateFile string) (repo string, subRepo *string, arch string, err error) {
