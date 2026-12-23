@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -169,6 +170,72 @@ func TestSchedulerReadsDoNotTouchDBPackage(t *testing.T) {
 	}
 	if !buildingBlocks([]*ProtoPackage{unprofiled}, candidate) {
 		t.Error("an unprofiled in-flight build must block a same-pkgbase candidate on another march")
+	}
+}
+
+// A package over memory_limit builds, but nothing runs next to it.
+func TestSoloMemory(t *testing.T) { //nolint:paralleltest
+	withConf(t, nil)
+	conf.Build.MemoryLimit = 50 * datasize.GB
+	conf.Build.SoloMemoryLimit = 80 * datasize.GB
+
+	gb := func(n int64) *int64 { return new(n * int64(datasize.GB/datasize.KB)) }
+	building := func(peaks ...*int64) (pkgs []*ProtoPackage) {
+		for i, peak := range peaks {
+			pkgs = append(pkgs, pkg(fmt.Sprintf("p%d", i), testMarchV3, "extra", peak))
+		}
+		return pkgs
+	}
+
+	tests := []struct {
+		name         string
+		building     []*ProtoPackage
+		peak         datasize.ByteSize
+		admitKnown   bool
+		admitUnknown bool
+		fits         bool
+	}{
+		{"idle, over the limit", building(), 74 * datasize.GB, true, true, true},
+		{"idle, below the limit", building(), 20 * datasize.GB, true, true, true},
+		{"over the limit waits for a small build", building(gb(1)), 74 * datasize.GB, true, true, false},
+		{"over the limit waits for an unknown build", building(nil), 74 * datasize.GB, true, true, false},
+		{"up to the limit in sum", building(gb(30)), 20 * datasize.GB, true, true, true},
+		{"over the limit in sum", building(gb(30)), 21 * datasize.GB, true, true, false},
+		{"at the limit only an unknown build starts", building(gb(50)), 1 * datasize.GB, false, true, false},
+		{"nothing starts next to one over the limit", building(gb(74)), 1 * datasize.GB, false, false, false},
+	}
+	for _, tt := range tests { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			if got := canAdmit(tt.building, false); got != tt.admitKnown {
+				t.Errorf("canAdmit(known) = %v, want %v", got, tt.admitKnown)
+			}
+			if got := canAdmit(tt.building, true); got != tt.admitUnknown {
+				t.Errorf("canAdmit(unknown) = %v, want %v", got, tt.admitUnknown)
+			}
+			if got := fitsMemory(tt.building, tt.peak); got != tt.fits {
+				t.Errorf("fitsMemory(%s) = %v, want %v", tt.peak, got, tt.fits)
+			}
+		})
+	}
+
+	if canAdmit(building(nil, nil), true) {
+		t.Errorf("canAdmit(unknown) admits more than %d unknown builds", MaxUnknownBuilder)
+	}
+}
+
+func TestMaxBuildMemory(t *testing.T) { //nolint:paralleltest
+	withConf(t, nil)
+	conf.Build.MemoryLimit = 50 * datasize.GB
+
+	for solo, want := range map[datasize.ByteSize]datasize.ByteSize{
+		0:                50 * datasize.GB,
+		20 * datasize.GB: 50 * datasize.GB,
+		80 * datasize.GB: 80 * datasize.GB,
+	} {
+		conf.Build.SoloMemoryLimit = solo
+		if got := maxBuildMemory(); got != want {
+			t.Errorf("solo_memory_limit %s: maxBuildMemory() = %s, want %s", solo, got, want)
+		}
 	}
 }
 

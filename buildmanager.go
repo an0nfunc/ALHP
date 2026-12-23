@@ -379,9 +379,7 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 		isolationWait = false
 		up := 0
 		b.buildingLock.RLock()
-		if (pkgList2MaxMem(b.building) < conf.Build.MemoryLimit &&
-			!unknownBuilds && !queueNoMatch) ||
-			(unknownBuilds && len(b.building) < MaxUnknownBuilder && !queueNoMatch) {
+		if !queueNoMatch && canAdmit(b.building, unknownBuilds) {
 			queueNoMatch = true
 			b.buildingLock.RUnlock()
 			for _, pkg := range queue {
@@ -413,9 +411,10 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 					}
 
 					// check if package can be built with current memory limit
-					if datasize.ByteSize(*pkg.DBPackage.MaxRss)*datasize.KB > conf.Build.MemoryLimit { //nolint:gosec
-						log.Warningf("[Q] %s->%s exeeds memory limit: %s->%s", pkg.FullRepo, pkg.Pkgbase,
-							datasize.ByteSize(*pkg.DBPackage.MaxRss)*datasize.KB, conf.Build.MemoryLimit) //nolint:gosec
+					peak := datasize.ByteSize(*pkg.DBPackage.MaxRss) * datasize.KB //nolint:gosec
+					if peak > maxBuildMemory() {
+						log.Warningf("[Q] %s->%s exceeds memory limit: %s->%s", pkg.FullRepo, pkg.Pkgbase,
+							peak, maxBuildMemory())
 						doneQLock.Lock()
 						doneQ = append(doneQ, pkg)
 						doneQLock.Unlock()
@@ -425,12 +424,13 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 
 					b.buildingLock.RLock()
 					currentMemLoad := pkgList2MaxMem(b.building)
+					fits := fitsMemory(b.building, peak)
 					b.buildingLock.RUnlock()
 
 					// check if package can be build right now
-					if currentMemLoad+(datasize.ByteSize(*pkg.DBPackage.MaxRss)*datasize.KB) > conf.Build.MemoryLimit { //nolint:gosec
+					if !fits {
 						log.Debugf("[Q] skipped package with max_rss %s while load %s: %s->%s",
-							datasize.ByteSize(*pkg.DBPackage.MaxRss)*datasize.KB, currentMemLoad, pkg.Pkgbase, pkg.March) //nolint:gosec
+							peak, currentMemLoad, pkg.Pkgbase, pkg.March)
 						continue
 					}
 				} else {

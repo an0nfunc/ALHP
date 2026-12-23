@@ -50,6 +50,10 @@ build:
   # this will also decide how many builds will run concurrently,
   # since ALHP will try to optimise the queue for speed while not going over this limit
   memory_limit: "16gb"
+  # a package that needs more than memory_limit is built with no other build next to
+  # it, up to this much memory. above that it is skipped.
+  # default: memory_limit, so every package over it is skipped
+  solo_memory_limit: "24gb"
   # kill a build that produces neither output nor meaningful CPU work for this long.
   # a build that is silent but busy (e.g. a long LTO link) is not affected.
   # accepts any time.ParseDuration string, "0" disables, default: 2h

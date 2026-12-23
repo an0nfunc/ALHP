@@ -82,6 +82,9 @@ type Conf struct {
 	Build struct {
 		Makej       int
 		MemoryLimit datasize.ByteSize `yaml:"memory_limit"`
+		// SoloMemoryLimit lets a package over MemoryLimit build, with nothing next to
+		// it, up to this peak. Below MemoryLimit, or unset, it has no effect.
+		SoloMemoryLimit datasize.ByteSize `yaml:"solo_memory_limit"`
 		// StallTimeout is how long a build may produce neither output nor CPU work
 		// before it is killed. time.ParseDuration string, "0" disables.
 		StallTimeout string `yaml:"stall_timeout"`
@@ -335,6 +338,28 @@ func pkgList2MaxMem(pkgList []*ProtoPackage) datasize.ByteSize {
 
 	// the build monitor records peaks in kB
 	return datasize.ByteSize(sum) * datasize.KB
+}
+
+// maxBuildMemory is the recorded peak above which a package is skipped.
+func maxBuildMemory() datasize.ByteSize {
+	return max(conf.Build.MemoryLimit, conf.Build.SoloMemoryLimit)
+}
+
+// canAdmit reports whether another build may start next to building at all.
+// Unknown builds have no recorded peak to sum, so their number is bounded, and
+// memory holds them back only while a build over the limit runs alone.
+func canAdmit(building []*ProtoPackage, unknownBuilds bool) bool {
+	load := pkgList2MaxMem(building)
+	if unknownBuilds {
+		return len(building) < MaxUnknownBuilder && load <= conf.Build.MemoryLimit
+	}
+	return load < conf.Build.MemoryLimit
+}
+
+// fitsMemory reports whether a build with this peak may start next to building.
+// With nothing running every peak fits, which is how one over the limit builds.
+func fitsMemory(building []*ProtoPackage, peak datasize.ByteSize) bool {
+	return len(building) == 0 || pkgList2MaxMem(building)+peak <= conf.Build.MemoryLimit
 }
 
 func stateFileMeta(stateFile string) (repo string, subRepo *string, arch string, err error) {
