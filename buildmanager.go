@@ -368,12 +368,8 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 				log.Warningf("[Q] network isolation broken; admitting no further builds, "+
 					"waiting for %d in-flight builds to finish", inFlight)
 			}
-			// The park at the bottom of this loop only wakes on queueSignal, and every
-			// signal sent while we sleep here is dropped, since the senders are
-			// non-blocking on an unbuffered channel. A build completing here can also
-			// clear the counter, so we can un-trip mid-sleep; without this the next
-			// iteration falls through to the park with queueNoMatch frozen true, no
-			// sender left, and buildQueue never returns.
+			// signals sent during this sleep are dropped, so go over the queue again
+			// rather than wait for the next poll
 			queueNoMatch = false
 			time.Sleep(time.Second)
 
@@ -524,14 +520,11 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 		} else {
 			log.Debugf("[Q] memory/build limit reached, waiting for package to finish...")
 			b.buildingLock.RUnlock()
-			if deadline.IsZero() {
-				<-b.queueSignal
-			} else {
-				// polled in a slice: a signal lost here would hold up the next cycle
-				select {
-				case <-b.queueSignal:
-				case <-time.After(time.Second):
-				}
+			// polled: the signal of a build finishing before this parks is dropped, and
+			// after the last running one none would follow
+			select {
+			case <-b.queueSignal:
+			case <-time.After(time.Second):
 			}
 			queueNoMatch = false
 		}

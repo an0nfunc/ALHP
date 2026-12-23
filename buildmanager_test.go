@@ -3,16 +3,19 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Morganamilo/go-srcinfo"
 	"github.com/c2h5oh/datasize"
+	"github.com/prometheus/client_golang/prometheus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 )
@@ -928,5 +931,43 @@ func TestSourceError(t *testing.T) {
 		if got := reSourceError.FindString(tt.log); got != tt.want {
 			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
 		}
+	}
+}
+
+// testQueueManager has what buildQueue needs, except for a queueSignal.
+func testQueueManager(tracker *cycleTracker) *BuildManager {
+	b := &BuildManager{cycle: tracker, buildingLock: new(sync.RWMutex), buildWG: new(sync.WaitGroup)}
+	b.metrics.queueSize = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "queue", Help: "test"}, []string{"repo", "status"})
+	return b
+}
+
+// Without a queueSignal every signal is lost.
+func TestBuildQueueSurvivesLostSignal(t *testing.T) { //nolint:paralleltest
+	withConf(t, nil)
+	conf.Build.MemoryLimit = 50 * datasize.GB
+
+	tracker, _ := newTestCycleTracker()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	up := testUpstream(t, "", func(context.Context, string, string, string) error {
+		// long enough for buildQueue to wait for the build
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+		return errors.New("interrupted")
+	})
+	pkg := estimatePkg("a", testMarchV3, datasize.GB, time.Hour)
+	pkg.Version, pkg.State = verOldRel1, &StateInfo{TagVer: verOldRel1}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- testQueueManager(tracker).buildQueue(ctx, []*ProtoPackage{pkg}, up, time.Time{})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("buildQueue still waits after its last build finished")
 	}
 }

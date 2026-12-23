@@ -7,12 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/c2h5oh/datasize"
-	"github.com/prometheus/client_golang/prometheus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 )
@@ -202,10 +200,7 @@ func TestBuildQueueKeepsEstimate(t *testing.T) { //nolint:paralleltest
 	conf.Build.MemoryLimit = 50 * datasize.GB
 
 	tracker, _ := newTestCycleTracker()
-	b := &BuildManager{
-		cycle: tracker, buildingLock: new(sync.RWMutex), buildWG: new(sync.WaitGroup), queueSignal: make(chan struct{}),
-	}
-	b.metrics.queueSize = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "queue", Help: "test"}, []string{"repo", "status"})
+	b := testQueueManager(tracker)
 
 	// a shutdown while the sources are fetched ends the build without a database
 	ctx, cancel := context.WithCancel(t.Context())
