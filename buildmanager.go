@@ -1638,15 +1638,25 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream, l *level, r
 		return nil
 	}
 
-	srcRef := state.TagRev
-	if pkg.UseLatest {
-		srcRef = upstreamDefaultGitBranch
-	}
-	srcInfo, err := up.fetchSrcinfo(ctx, pkg.DBPackage.Pkgbase, srcRef)
-	if err == nil {
-		pkg.Srcinfo = srcInfo
+	// A GHC rebuild retags over a thousand packages, none of which is built here,
+	// and their paced .SRCINFO fetches would hold up the queue. The sync package
+	// speaks for its own version only, so a newer tag waits for the mirror.
+	if pkg.isHaskell() {
+		if alpm.VerCmp(pkg.SyncPkg.Version(), state.PkgVer) < 0 {
+			return nil
+		}
+		pkg.Version = pkg.SyncPkg.Version()
+	} else {
+		srcRef := state.TagRev
 		if pkg.UseLatest {
-			pkg.Version = constructVersion(srcInfo.Pkgver, srcInfo.Pkgrel, srcInfo.Epoch)
+			srcRef = upstreamDefaultGitBranch
+		}
+		srcInfo, err := up.fetchSrcinfo(ctx, pkg.DBPackage.Pkgbase, srcRef)
+		if err == nil {
+			pkg.Srcinfo = srcInfo
+			if pkg.UseLatest {
+				pkg.Version = constructVersion(srcInfo.Pkgver, srcInfo.Pkgrel, srcInfo.Epoch)
+			}
 		}
 	}
 

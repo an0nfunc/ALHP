@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Jguer/go-alpm/v2"
 	"github.com/Morganamilo/go-srcinfo"
 	"os"
 	"os/exec"
@@ -929,5 +930,62 @@ func TestSourceKeyAcrossAttempts(t *testing.T) { //nolint:paralleltest
 	}
 	if len(keys) != 1 {
 		t.Errorf("attempts at one upstream version used %d keys: %v", len(keys), keys)
+	}
+}
+
+// syncPkg is a sync database package with nothing but make dependencies.
+type syncPkg struct {
+	alpm.IPackage
+
+	makeDepends dependList
+}
+
+func (p syncPkg) MakeDepends() alpm.IDependList { return p.makeDepends } //nolint:ireturn
+
+type dependList struct {
+	alpm.IDependList
+
+	depends []alpm.Depend
+}
+
+func (l dependList) Slice() []alpm.Depend { return l.depends }
+
+func TestIsHaskell(t *testing.T) {
+	t.Parallel()
+
+	sync := func(names ...string) alpm.IPackage {
+		var p syncPkg
+		for _, name := range names {
+			p.makeDepends.depends = append(p.makeDepends.depends, alpm.Depend{Name: name})
+		}
+		return p
+	}
+	src := func(makeDepends ...string) *srcinfo.Srcinfo {
+		var s srcinfo.Srcinfo
+		for _, name := range makeDepends {
+			s.MakeDepends = append(s.MakeDepends, srcinfo.ArchString{Value: name})
+		}
+		return &s
+	}
+
+	tests := []struct {
+		name string
+		pkg  ProtoPackage
+		want bool
+	}{
+		{"nothing known", ProtoPackage{}, false},
+		{"sync ghc", ProtoPackage{SyncPkg: sync("haskell-hspec", "ghc")}, true},
+		{"sync haskell-ghc", ProtoPackage{SyncPkg: sync("haskell-ghc")}, true},
+		{"sync without ghc", ProtoPackage{SyncPkg: sync("ghc-libs", "cmake")}, false},
+		{"srcinfo ghc", ProtoPackage{Srcinfo: src("ghc")}, true},
+		{"srcinfo dropped ghc", ProtoPackage{Srcinfo: src("cmake"), SyncPkg: sync("ghc")}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tt.pkg.isHaskell(); got != tt.want {
+				t.Errorf("isHaskell() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

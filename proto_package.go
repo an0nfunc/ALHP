@@ -113,6 +113,21 @@ var (
 	ErrInvalidMeta = errors.New("invalid package metadata")
 )
 
+// isHaskell reports whether the package builds with GHC. Those are skipped, since
+// GHC ignores our flags. Without a .SRCINFO the sync package's make dependencies
+// decide.
+func (p *ProtoPackage) isHaskell() bool {
+	if p.Srcinfo != nil {
+		return Contains(p.Srcinfo.MakeDepends, "ghc") || Contains(p.Srcinfo.MakeDepends, "haskell-ghc") ||
+			Contains(p.Srcinfo.Depends, "ghc") || Contains(p.Srcinfo.Depends, "haskell-ghc")
+	}
+	if p.SyncPkg == nil {
+		return false
+	}
+	makeDepends := depNames(p.SyncPkg.MakeDepends())
+	return Contains(makeDepends, "ghc") || Contains(makeDepends, "haskell-ghc")
+}
+
 func (p *ProtoPackage) isEligible(ctx context.Context) bool {
 	skipping := false
 	switch {
@@ -134,15 +149,11 @@ func (p *ProtoPackage) isEligible(ctx context.Context) bool {
 	case p.isPkgFailed():
 		log.Debugf("skipped %s: failed build", p.Pkgbase)
 		skipping = true
-	case p.Srcinfo != nil:
-		// skip haskell packages, since they cannot be optimized currently (no -O3 & march has no effect as far as I know)
-		if Contains(p.Srcinfo.MakeDepends, "ghc") || Contains(p.Srcinfo.MakeDepends, "haskell-ghc") ||
-			Contains(p.Srcinfo.Depends, "ghc") || Contains(p.Srcinfo.Depends, "haskell-ghc") {
-			log.Debugf("skipped %s: haskell", p.Pkgbase)
-			p.DBPackage.SkipReason = "haskell"
-			p.DBPackage.Status = dbpackage.StatusSkipped
-			skipping = true
-		}
+	case p.isHaskell():
+		log.Debugf("skipped %s: haskell", p.Pkgbase)
+		p.DBPackage.SkipReason = "haskell"
+		p.DBPackage.Status = dbpackage.StatusSkipped
+		skipping = true
 	}
 
 	if skipping {
@@ -259,9 +270,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 
 	p.DBPackage = p.DBPackage.Update().SetPackages(packages2slice(p.Srcinfo.Packages)).SaveX(ctx)
 
-	// skip haskell packages, since they cannot be optimized currently (no -O3 & march has no effect as far as I know)
-	if Contains(p.Srcinfo.MakeDepends, "ghc") || Contains(p.Srcinfo.MakeDepends, "haskell-ghc") ||
-		Contains(p.Srcinfo.Depends, "ghc") || Contains(p.Srcinfo.Depends, "haskell-ghc") {
+	if p.isHaskell() {
 		p.DBPackage = p.DBPackage.Update().SetStatus(dbpackage.StatusSkipped).SetSkipReason("haskell").SetTagRev(p.State.TagRev).SaveX(ctx)
 		if p.level.stable() {
 			buildManager.repoPurge[p.FullRepo] <- []*ProtoPackage{p}
