@@ -1010,3 +1010,36 @@ func TestResetStateRepoAfterKilledGit(t *testing.T) { //nolint:paralleltest
 		})
 	}
 }
+
+// TestResetStateRepoDropsUntracked starts from a checkout whose pull was killed
+// after it wrote a new file and before it recorded it.
+// not parallel: isolateGit sets the environment
+func TestResetStateRepoDropsUntracked(t *testing.T) { //nolint:paralleltest
+	isolateGit(t)
+
+	src := newStateRepo(t)
+	dir := filepath.Join(t.TempDir(), stateDir)
+	if res, err := gitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.dir, dir).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v: %s", err, res)
+	}
+
+	want := stateLine(watchFoo, pngV1)
+	src.commit(authorBob, time.Now(), map[string]string{watchFooFile: want})
+	written := filepath.Join(dir, watchFooFile)
+	if err := os.MkdirAll(filepath.Dir(written), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(written, []byte(want), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := resetStateRepo(t.Context(), dir); err != nil {
+		t.Fatalf("resetStateRepo: %v", err)
+	}
+	if res, err := gitCommand(t.Context(), dir, "pull").CombinedOutput(); err != nil {
+		t.Errorf("pull after the reset: %v: %s", err, res)
+	}
+	if got, err := os.ReadFile(written); err != nil || string(got) != want {
+		t.Errorf("%s after the pull = %q, %v, want %q", watchFooFile, got, err, want)
+	}
+}

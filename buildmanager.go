@@ -1174,7 +1174,8 @@ func stepAside(ctx context.Context, repo dbpackage.Repository, march, pkgbase st
 }
 
 // resetStateRepo restores the tracked files of the state repo checkout and
-// removes the locks an interrupted update left.
+// removes the locks and new files an interrupted update left. Pull refuses to
+// overwrite such a file, so one left there would block every update after it.
 func resetStateRepo(ctx context.Context, dir string) error {
 	removeGitLocks(filepath.Join(dir, ".git"))
 
@@ -1183,6 +1184,10 @@ func resetStateRepo(ctx context.Context, dir string) error {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(res)))
 	}
 	log.Debug(string(res))
+
+	if res, err := gitCommand(ctx, dir, "clean", "-fdxq").CombinedOutput(); err != nil {
+		log.Warningf("error cleaning state repo: %v: %s", err, strings.TrimSpace(string(res)))
+	}
 	return nil
 }
 
