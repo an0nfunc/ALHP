@@ -138,6 +138,7 @@ func (b *BuildManager) setupMetrics(port uint32) {
 	mux := http.NewServeMux()
 	mux.Handle("/", promhttp.Handler())
 	mux.Handle("/cycle", b.cycle)
+	mux.Handle("/log", &b.logs)
 	srv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", port),
 		Handler:           mux,

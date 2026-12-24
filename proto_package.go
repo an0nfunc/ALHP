@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -403,14 +402,17 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		return time.Since(start), err
 	}
 	defer releaseCmd()
-	var out bytes.Buffer
-	progress := newProgressWriter(&out)
+	out := new(buildOutput)
+	progress := newProgressWriter(out)
 	cmd.Stdout = progress
 	cmd.Stderr = progress
 
 	if err = cmd.Start(); err != nil {
 		return time.Since(start), fmt.Errorf("error starting build: %w", err)
 	}
+
+	finishLog := buildManager.logs.follow(
+		buildLogKey{level: p.level.String(), repo: p.FullRepo, pkgbase: p.Pkgbase}, out, progress)
 
 	limits := buildStallLimits()
 	monitor := startBuildMonitor(cmd.Process.Pid, progress, limits, func(cause error) {
@@ -420,6 +422,8 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 
 	err = cmd.Wait()
 	peakMem := monitor.stop()
+	// what a failed isolation setup prints is about the host, not the build
+	finishLog(!networkIsolationEnabled() || cmd.ProcessState.ExitCode() != exitIsolationSetup)
 
 	// a child that outlived a successful build and held the output pipe open trips
 	// WaitDelay. os/exec closes the pipes and drains its copy goroutines before

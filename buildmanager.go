@@ -213,6 +213,7 @@ type BuildManager struct {
 	isolationFailures atomic.Int64
 	sourceRetries     retryCounter
 	cycle             *cycleTracker
+	logs              buildLogs
 	metrics           struct {
 		queueSize             *prometheus.GaugeVec
 		buildsKilled          *prometheus.CounterVec
