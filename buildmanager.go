@@ -1173,6 +1173,19 @@ func stepAside(ctx context.Context, repo dbpackage.Repository, march, pkgbase st
 	}
 }
 
+// resetStateRepo restores the tracked files of the state repo checkout and
+// removes the locks an interrupted update left.
+func resetStateRepo(ctx context.Context, dir string) error {
+	removeGitLocks(filepath.Join(dir, ".git"))
+
+	res, err := gitCommand(ctx, dir, "reset", "--hard").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(res)))
+	}
+	log.Debug(string(res))
+	return nil
+}
+
 func (b *BuildManager) syncWorker(ctx context.Context) error {
 	err := os.MkdirAll(conf.Basedir.Work, 0o755)
 	if err != nil {
@@ -1190,16 +1203,13 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 				log.Fatalf("error cloning state repo: %v", err)
 			}
 		} else if err == nil {
-			cmd := gitCommand(ctx, gitPath, "reset", "--hard")
-			res, err := cmd.CombinedOutput()
-			log.Debug(string(res))
-			if err != nil {
+			if err := resetStateRepo(ctx, gitPath); err != nil {
 				log.Fatalf("error reseting state repo: %v", err)
 			}
 
 			pullCtx, cancel := context.WithTimeout(ctx, stateRepoPullTimeout)
-			cmd = gitCommand(pullCtx, gitPath, "pull")
-			res, err = cmd.CombinedOutput()
+			cmd := gitCommand(pullCtx, gitPath, "pull")
+			res, err := cmd.CombinedOutput()
 			cancel()
 			log.Debug(string(res))
 			if err != nil {

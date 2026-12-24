@@ -208,11 +208,7 @@ func (w *releaseWatcher) fetch(ctx context.Context) error {
 	// fetch runs its automatic maintenance in the foreground, so a lock found
 	// here is left from a fetch the timeout killed and would fail every fetch
 	// after it
-	locks, _ := filepath.Glob(filepath.Join(w.dir, "*.lock"))
-	locks = append(locks, filepath.Join(w.dir, watchRef+".lock"))
-	for _, lock := range locks {
-		_ = os.Remove(lock)
-	}
+	removeGitLocks(w.dir)
 
 	since := time.Now().Add(-releaseSetsLookback() - watchMargin)
 	res, err := gitCommand(ctx, "", "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",

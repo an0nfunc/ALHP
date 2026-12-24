@@ -479,3 +479,18 @@ func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 
 	return cmd
 }
+
+// removeGitLocks deletes the lock files a killed git left directly in gitDir and
+// under its refs. Git never clears them itself, so every later command that needs
+// one fails. ALHP must have no other git command running there.
+func removeGitLocks(gitDir string) {
+	locks, _ := filepath.Glob(filepath.Join(gitDir, "*.lock"))
+	refLocks, _ := Glob(filepath.Join(gitDir, "refs", "**", "*.lock"))
+	for _, lock := range append(locks, refLocks...) {
+		if err := os.Remove(lock); err != nil {
+			log.Warningf("error removing leftover git lock: %v", err)
+			continue
+		}
+		log.Infof("removed leftover git lock %s", lock)
+	}
+}

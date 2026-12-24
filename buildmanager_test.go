@@ -971,3 +971,42 @@ func TestBuildQueueSurvivesLostSignal(t *testing.T) { //nolint:paralleltest
 		t.Error("buildQueue still waits after its last build finished")
 	}
 }
+
+// TestResetStateRepoAfterKilledGit starts from a checkout whose reset or pull was
+// killed: a half-written file and a leftover lock.
+// not parallel: isolateGit sets the environment
+func TestResetStateRepoAfterKilledGit(t *testing.T) { //nolint:paralleltest
+	for _, lock := range []string{"index.lock", "HEAD.lock", "refs/heads/main.lock", "refs/remotes/origin/main.lock"} { //nolint:paralleltest
+		t.Run(lock, func(t *testing.T) {
+			isolateGit(t)
+
+			src := newStateRepo(t)
+			dir := filepath.Join(t.TempDir(), stateDir)
+			if res, err := gitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.dir, dir).CombinedOutput(); err != nil {
+				t.Fatalf("clone: %v: %s", err, res)
+			}
+
+			readme := filepath.Join(dir, "README.md")
+			if err := os.WriteFile(readme, []byte("half written"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".git", lock), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			src.commit(authorBob, time.Now(), map[string]string{watchFooFile: stateLine(watchFoo, pngV1)})
+
+			if err := resetStateRepo(t.Context(), dir); err != nil {
+				t.Fatalf("resetStateRepo: %v", err)
+			}
+			if got, err := os.ReadFile(readme); err != nil || string(got) != "state.git\n" {
+				t.Errorf("README.md after the reset = %q, %v", got, err)
+			}
+			if res, err := gitCommand(t.Context(), dir, "pull").CombinedOutput(); err != nil {
+				t.Errorf("pull after the reset: %v: %s", err, res)
+			}
+			if _, err := os.Stat(filepath.Join(dir, watchFooFile)); err != nil {
+				t.Errorf("the pull did not bring the new commit: %v", err)
+			}
+		})
+	}
+}
