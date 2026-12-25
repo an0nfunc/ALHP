@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/Jguer/go-alpm/v2"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
+	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
 )
 
 // Release sets: packages Arch released together that only work together.
@@ -237,14 +239,14 @@ func deriveSets(changes []stableChange, gap time.Duration, idx *depIndex) []rele
 // atLeast reports whether an ALHP version (upstream version plus our build
 // number) was built from target or something newer.
 //
-// upstreamVersion strips one dot-separated component, which for an upstream
+// pkgver.Upstream strips one dot-separated component, which for an upstream
 // pkgrel carrying a dot of its own leaves "1.0-2" for both 1.0-2.1 and 1.0-2.2.
 // For such a target, a build of the same pkgver and pkgrel base counts as at
 // least the target when its build number is above the target's sub-release.
 func atLeast(alhpVersion, target string) bool {
-	upstream := upstreamVersion(alhpVersion)
+	upstream := pkgver.Upstream(alhpVersion)
 	if upstream != alhpVersion {
-		targetRel := pkgRel(target)
+		targetRel := pkgver.PkgRel(target)
 		if dot := strings.LastIndex(targetRel, "."); dot >= 0 {
 			targetBase := target[:len(target)-len(targetRel)] + targetRel[:dot]
 			if alpm.VerCmp(upstream, targetBase) == 0 {
@@ -254,14 +256,6 @@ func atLeast(alhpVersion, target string) bool {
 	}
 	return alpm.VerCmp(upstream, target) >= 0
 }
-
-// listedPkg is one entry of a repo database.
-type listedPkg struct {
-	Name, Base, Version, Filename, FullRepo string
-}
-
-// marchListing maps a pkgbase to its packages listed in any repo of one march.
-type marchListing map[string][]listedPkg
 
 type memberClass int
 
@@ -273,7 +267,7 @@ const (
 
 // classify counts a member as old when any of its listed packages is below the
 // target, so a half-updated split pkgbase is still withdrawn.
-func classify(listed []listedPkg, target string) memberClass {
+func classify(listed []repodb.Entry, target string) memberClass {
 	if len(listed) == 0 {
 		return classAbsent
 	}
@@ -289,7 +283,7 @@ func classify(listed []listedPkg, target string) memberClass {
 type withdrawal struct {
 	FullRepo string
 	Pkgbase  string
-	Pkgs     []listedPkg
+	Pkgs     []repodb.Entry
 }
 
 func sortWithdrawals(ws []withdrawal) {
@@ -327,7 +321,7 @@ func higher(a, b string) bool {
 }
 
 // classes classifies every member of s in every readable march.
-func classes(s releaseSet, marches []string, listings map[string]marchListing) map[string]map[string]memberClass {
+func classes(s releaseSet, marches []string, listings map[string]repodb.Listing) map[string]map[string]memberClass {
 	out := make(map[string]map[string]memberClass)
 	for _, march := range marches {
 		listing, ok := listings[march]
@@ -360,9 +354,9 @@ func countClasses(cls map[string]memberClass) (old, nw, absent int) {
 // they are. listings has no entry for a march whose databases could not be
 // read; such a march is neither acted on nor triggers rule 2. Follow-ups of
 // these withdrawals are left to the next round.
-func applyRules(sets []releaseSet, marches []string, listings map[string]marchListing) []withdrawal {
+func applyRules(sets []releaseSet, marches []string, listings map[string]repodb.Listing) []withdrawal {
 	type key struct{ fullRepo, pkgbase string }
-	found := make(map[key]map[string]listedPkg)
+	found := make(map[key]map[string]repodb.Entry)
 	withdraw := func(march, base, target string) {
 		for _, p := range listings[march][base] {
 			if atLeast(p.Version, target) {
@@ -370,7 +364,7 @@ func applyRules(sets []releaseSet, marches []string, listings map[string]marchLi
 			}
 			k := key{p.FullRepo, base}
 			if found[k] == nil {
-				found[k] = make(map[string]listedPkg)
+				found[k] = make(map[string]repodb.Entry)
 			}
 			found[k][p.Name] = p
 		}
@@ -413,7 +407,7 @@ func applyRules(sets []releaseSet, marches []string, listings map[string]marchLi
 		for _, p := range pkgs {
 			w.Pkgs = append(w.Pkgs, p)
 		}
-		slices.SortFunc(w.Pkgs, func(a, b listedPkg) int { return cmp.Compare(a.Name, b.Name) })
+		slices.SortFunc(w.Pkgs, func(a, b repodb.Entry) int { return cmp.Compare(a.Name, b.Name) })
 		out = append(out, w)
 	}
 	sortWithdrawals(out)
@@ -444,7 +438,7 @@ func belowTarget(pkgbase, upstreamVer string, sets []releaseSet) bool {
 
 // entirelyOld returns per readable march the indexes into sets of the sets whose
 // members are all old there.
-func entirelyOld(sets []releaseSet, marches []string, listings map[string]marchListing) map[string]map[int]struct{} {
+func entirelyOld(sets []releaseSet, marches []string, listings map[string]repodb.Listing) map[string]map[int]struct{} {
 	out := make(map[string]map[int]struct{})
 	for i, s := range sets {
 		for march, members := range classes(s, marches, listings) {

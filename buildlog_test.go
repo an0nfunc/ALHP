@@ -10,9 +10,11 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
-var testLogKey = buildLogKey{repo: testRepoExt + "-" + testMarchV3, pkgbase: "libstdc++5"}
+var testLogKey = buildLogKey{repo: testkit.RepoExtra + "-" + testkit.MarchV3, pkgbase: "libstdc++5"}
 
 // startTestLog follows a build that has written text so far.
 func startTestLog(logs *buildLogs, text string) (progress *progressWriter, finish func(keep bool)) {

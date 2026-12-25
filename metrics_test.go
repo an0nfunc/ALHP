@@ -5,12 +5,13 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 func TestInitPrebuildSeries(t *testing.T) {
 	t.Parallel()
 
-	repos := []string{testRepoCore, "extra"}
+	repos := []string{testkit.RepoCore, "extra"}
 	tests := []struct {
 		name                      string
 		levels                    []*level
@@ -24,7 +25,7 @@ func TestInitPrebuildSeries(t *testing.T) {
 			[]string{labelRepository})
 		dropped := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "prebuild_dropped_total", Help: "dropped"},
 			[]string{"level", "reason"})
-		initPrebuildSeries(promoted, dropped, tt.levels, repos, []string{testMarchV3})
+		initPrebuildSeries(promoted, dropped, tt.levels, repos, []string{testkit.MarchV3})
 
 		if n := testutil.CollectAndCount(promoted); n != tt.wantPromoted {
 			t.Errorf("%s: promoted has %d series, want %d", tt.name, n, tt.wantPromoted)
@@ -36,7 +37,7 @@ func TestInitPrebuildSeries(t *testing.T) {
 			continue
 		}
 		for _, repo := range repos {
-			if v := testutil.ToFloat64(promoted.WithLabelValues(repo + "-" + testMarchV3)); v != 0 {
+			if v := testutil.ToFloat64(promoted.WithLabelValues(repo + "-" + testkit.MarchV3)); v != 0 {
 				t.Errorf("%s: promoted %s = %v, want 0", tt.name, repo, v)
 			}
 		}

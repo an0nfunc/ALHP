@@ -4,23 +4,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/Jguer/go-alpm/v2"
-	"github.com/c2h5oh/datasize"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/sethvargo/go-retry"
-	log "github.com/sirupsen/logrus"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"somegit.dev/ALHP/ALHP.GO/ent"
-	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
-	"somegit.dev/ALHP/ALHP.GO/ent/predicate"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Jguer/go-alpm/v2"
+	"github.com/c2h5oh/datasize"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/sethvargo/go-retry"
+	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/ent/predicate"
+	"somegit.dev/ALHP/ALHP.GO/internal/glob"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
+	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
+	"somegit.dev/ALHP/ALHP.GO/internal/soname"
 )
 
 const MaxUnknownBuilder = 2
@@ -182,7 +188,7 @@ type BuildManager struct {
 	// sonameIndex holds the sonames the sync DBs currently carry. Rebuilt
 	// together with alpmHandle, since it describes exactly that snapshot, and
 	// read by every builder and housekeeping goroutine. Guarded by alpmMutex.
-	sonameIndex sonameIndex
+	sonameIndex soname.Index
 	// versionBounds holds the upper-bounded conflicts/replaces entries the sync
 	// DBs declare. Rebuilt with sonameIndex and for the same reason: it
 	// describes one snapshot. Guarded by alpmMutex.
@@ -554,7 +560,7 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 // One function rather than one per index so a newly added index cannot be left
 // describing the previous snapshot by missing a call site.
 func (b *BuildManager) refreshSyncIndexes() {
-	index, err := collectSonameIndex(alpmHandle,
+	index, err := soname.CollectIndex(alpmHandle,
 		filepath.Join(conf.Basedir.Work, chrootDir, pristineChroot, "/var/lib/pacman/sync"), "stable")
 	if err != nil {
 		log.Warningf("error collecting the soname index: %v", err)
@@ -588,7 +594,7 @@ func (b *BuildManager) refreshLevel(ctx context.Context, l *level) error {
 		if err := l.syncHandle.Release(); err != nil {
 			log.Warningf("[PB] error releasing the %s handle: %v", l, err)
 		}
-		l.syncHandle, l.sonameIndex = nil, sonameIndex{}
+		l.syncHandle, l.sonameIndex = nil, soname.Index{}
 	}
 
 	if err := setupChroot(ctx, l); err != nil {
@@ -599,7 +605,7 @@ func (b *BuildManager) refreshLevel(ctx context.Context, l *level) error {
 	if err != nil {
 		return err
 	}
-	index, err := collectSonameIndex(h, filepath.Join(root, "/var/lib/pacman/sync"), l.name)
+	index, err := soname.CollectIndex(h, filepath.Join(root, "/var/lib/pacman/sync"), l.name)
 	if err != nil {
 		_ = h.Release()
 		return err
@@ -610,16 +616,16 @@ func (b *BuildManager) refreshLevel(ctx context.Context, l *level) error {
 
 // setSonameFileIndex exports whether handle's soname index has its file lists,
 // so a lasting fetch or consistency failure shows beyond a log line.
-func (b *BuildManager) setSonameFileIndex(handle string, index sonameIndex) {
+func (b *BuildManager) setSonameFileIndex(handle string, index soname.Index) {
 	complete := 0.0
-	if index.complete {
+	if index.Complete {
 		complete = 1
 	}
 	b.metrics.sonameFileIndex.WithLabelValues(handle).Set(complete)
 }
 
 // provided returns the soname index for the sync DB snapshot in use.
-func (b *BuildManager) provided() sonameIndex {
+func (b *BuildManager) provided() soname.Index {
 	b.alpmMutex.RLock()
 	defer b.alpmMutex.RUnlock()
 	return b.sonameIndex
@@ -808,9 +814,9 @@ func purgeBase(pkg *ProtoPackage) string {
 // purgeEntries returns the database entries the request owns: with a pkgbase
 // every entry recorded under it, without one the entries of exactly the files
 // it carries, so another version of the same pkgname is not touched.
-func purgeEntries(pkg *ProtoPackage, listing []listedPkg) []listedPkg {
+func purgeEntries(pkg *ProtoPackage, listing []repodb.Entry) []repodb.Entry {
 	base := purgeBase(pkg)
-	var owned []listedPkg
+	var owned []repodb.Entry
 	for _, p := range listing {
 		if base != "" && p.Base == base ||
 			base == "" && slices.ContainsFunc(pkg.PkgFiles, func(f string) bool { return filepath.Base(f) == p.Filename }) {
@@ -823,7 +829,7 @@ func purgeEntries(pkg *ProtoPackage, listing []listedPkg) []listedPkg {
 // purgeNames returns the pkgnames whose files in the repo directory are
 // candidates for deletion: those of the row, the srcinfo, the carried files and
 // the owned entries, deduplicated and sorted.
-func purgeNames(pkg *ProtoPackage, owned []listedPkg) []string {
+func purgeNames(pkg *ProtoPackage, owned []repodb.Entry) []string {
 	var names []string
 	if pkg.DBPackage != nil {
 		names = append(names, pkg.DBPackage.Packages...)
@@ -834,7 +840,7 @@ func purgeNames(pkg *ProtoPackage, owned []listedPkg) []string {
 		}
 	}
 	for _, file := range pkg.PkgFiles {
-		names = append(names, Package(file).Name())
+		names = append(names, pkgfile.Package(file).Name())
 	}
 	for _, p := range owned {
 		names = append(names, p.Name)
@@ -845,7 +851,7 @@ func purgeNames(pkg *ProtoPackage, owned []listedPkg) []string {
 
 // foreignFiles returns the file names listed by the entries of listing that the
 // purge does not own.
-func foreignFiles(listing, owned []listedPkg) map[string]struct{} {
+func foreignFiles(listing, owned []repodb.Entry) map[string]struct{} {
 	files := make(map[string]struct{})
 	for _, p := range listing {
 		if !slices.Contains(owned, p) {
@@ -860,7 +866,7 @@ func foreignFiles(listing, owned []listedPkg) map[string]struct{} {
 // neither.
 func ownFiles(files []string, pkgbase string) (own, unreadable []string) {
 	for _, file := range files {
-		base, err := Package(file).Pkgbase()
+		base, err := pkgfile.Package(file).Pkgbase()
 		switch {
 		case err != nil:
 			unreadable = append(unreadable, file)
@@ -879,7 +885,7 @@ func filesOf(entries, names []string) []string {
 		if strings.HasSuffix(entry, ".sig") {
 			continue
 		}
-		if m := rePkgFile.FindStringSubmatch(entry); len(m) > 1 && slices.Contains(names, m[1]) {
+		if m := pkgfile.FileName.FindStringSubmatch(entry); len(m) > 1 && slices.Contains(names, m[1]) {
 			files = append(files, entry)
 		}
 	}
@@ -923,7 +929,7 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 			case addSuperseded:
 				allListed = false
 				log.Warningf("[%s] dropping %s, the database lists %s at the same or a newer version",
-					fullRepo, filepath.Base(file), Package(file).Name())
+					fullRepo, filepath.Base(file), pkgfile.Package(file).Name())
 				discardStaged(pkg)
 				discardPackage(file)
 			case addMissing:
@@ -1002,8 +1008,8 @@ const (
 
 // settleAdded settles one published file against the listing read after
 // repo-add.
-func settleAdded(listing []listedPkg, repoFile string) addOutcome {
-	name, version := Package(repoFile).Name(), Package(repoFile).Version()
+func settleAdded(listing []repodb.Entry, repoFile string) addOutcome {
+	name, version := pkgfile.Package(repoFile).Name(), pkgfile.Package(repoFile).Version()
 	outcome := addMissing
 	for _, p := range listing {
 		if p.Filename == filepath.Base(repoFile) {
@@ -1019,7 +1025,7 @@ func settleAdded(listing []listedPkg, repoFile string) addOutcome {
 // rowsListed returns the rows, by DBPackage.ID, whose files of this batch are
 // all listed. A split package can leave one file out of the database, and its
 // row must then not claim the version.
-func rowsListed(listing []listedPkg, pkgs []*ProtoPackage) map[int]struct{} {
+func rowsListed(listing []repodb.Entry, pkgs []*ProtoPackage) map[int]struct{} {
 	complete := make(map[int]bool)
 	for _, pkg := range pkgs {
 		if pkg.DBPackage == nil {
@@ -1045,23 +1051,16 @@ func rowsListed(listing []listedPkg, pkgs []*ProtoPackage) map[int]struct{} {
 	return rows
 }
 
-// splitFullRepo splits a <repo>-<march> name into the keys of its rows. Repo
-// names carry no dash, marches do.
-func splitFullRepo(fullRepo string) (repo dbpackage.Repository, march string) {
-	r, march, _ := strings.Cut(fullRepo, "-")
-	return dbpackage.Repository(r), march
-}
-
 // stillListed returns the packages of e that listing still carries at the
 // version they were classified old at. A newer build of the same pkgname is not
 // what was classified, so it stays.
-func stillListed(listing []listedPkg, e withdrawal) []listedPkg {
-	var out []listedPkg
+func stillListed(listing []repodb.Entry, e withdrawal) []repodb.Entry {
+	var out []repodb.Entry
 	for _, p := range listing {
 		if p.Base != e.Pkgbase || p.FullRepo != e.FullRepo {
 			continue
 		}
-		if slices.ContainsFunc(e.Pkgs, func(o listedPkg) bool { return o.Name == p.Name && o.Version == p.Version }) {
+		if slices.ContainsFunc(e.Pkgs, func(o repodb.Entry) bool { return o.Name == p.Name && o.Version == p.Version }) {
 			out = append(out, p)
 		}
 	}
@@ -1071,7 +1070,7 @@ func stillListed(listing []listedPkg, e withdrawal) []listedPkg {
 // withdrawnFiles names the package files and signatures of pkgs in repoDir by the
 // %FILENAME% the database lists, which a name rebuilt from the version would
 // miss for an epoch or an any-arch split package.
-func withdrawnFiles(repoDir string, pkgs []listedPkg) []string {
+func withdrawnFiles(repoDir string, pkgs []repodb.Entry) []string {
 	files := make([]string, 0, 2*len(pkgs))
 	for _, p := range pkgs {
 		file := filepath.Join(repoDir, filepath.Base(p.Filename))
@@ -1107,7 +1106,7 @@ func withdrawListed(ctx context.Context, fullRepo string, entries []withdrawal) 
 		return
 	}
 
-	var remove []listedPkg
+	var remove []repodb.Entry
 	for _, e := range entries {
 		remove = append(remove, stillListed(listing, e)...)
 	}
@@ -1143,9 +1142,9 @@ func withdrawListed(ctx context.Context, fullRepo string, entries []withdrawal) 
 		}
 	}
 
-	repo, march := splitFullRepo(fullRepo)
+	repo, march := repodb.SplitRepo(fullRepo)
 	for _, e := range entries {
-		if slices.ContainsFunc(listing, func(p listedPkg) bool { return p.Base == e.Pkgbase }) {
+		if slices.ContainsFunc(listing, func(p repodb.Entry) bool { return p.Base == e.Pkgbase }) {
 			continue
 		}
 		stepAside(ctx, repo, march, e.Pkgbase)
@@ -1376,7 +1375,7 @@ func dropSuperseded(ctx context.Context, fullRepo string, sets []releaseSet, enf
 		discardPackage(file)
 	}
 
-	repo, march := splitFullRepo(fullRepo)
+	repo, march := repodb.SplitRepo(fullRepo)
 	for _, base := range pkgbases {
 		log.Infof("[RS] %s->%s dropping staged build, Arch released past it: %s", fullRepo, base, setsOf(base, sets))
 		err := db.DBPackage.Update().Where(
@@ -1463,7 +1462,7 @@ func (b *BuildManager) countHeld(ctx context.Context) {
 // stateFilesIn lists the state files under dir, without directories and the
 // repo's own files, so queue progress counts only what genQueue works through.
 func stateFilesIn(dir string) ([]string, error) {
-	paths, err := Glob(filepath.Join(dir, "**/*"))
+	paths, err := glob.Glob(filepath.Join(dir, "**/*"))
 	if err != nil {
 		return nil, err
 	}
@@ -1648,7 +1647,7 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream, l *level, r
 			buildManager.repoPurge[pkg.FullRepo] <- []*ProtoPackage{pkg}
 			return nil
 		}
-		if driftToMain(pkg.SyncPkg.Version(), state.PkgVer, pkg.DBPackage.RepoVersion) {
+		if pkgver.DriftToMain(pkg.SyncPkg.Version(), state.PkgVer, pkg.DBPackage.RepoVersion) {
 			log.Infof("[QG] %s->%s upstream version drift detected (state: %s < upstream: %s, repo: %q), building from %s",
 				pkg.FullRepo, pkg.Pkgbase, state.PkgVer, pkg.SyncPkg.Version(), pkg.DBPackage.RepoVersion, upstreamDefaultGitBranch)
 			pkg.UseLatest = true
@@ -1676,7 +1675,7 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream, l *level, r
 		if err == nil {
 			pkg.Srcinfo = srcInfo
 			if pkg.UseLatest {
-				pkg.Version = constructVersion(srcInfo.Pkgver, srcInfo.Pkgrel, srcInfo.Epoch)
+				pkg.Version = pkgver.Construct(srcInfo.Pkgver, srcInfo.Pkgrel, srcInfo.Epoch)
 			}
 		}
 	}

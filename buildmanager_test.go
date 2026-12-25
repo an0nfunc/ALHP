@@ -18,17 +18,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
-)
-
-const (
-	testPkgbase = "foo"
-	testMarchV2 = "x86-64-v2"
-	testMarchV3 = "x86-64-v3"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 // inRepo is a package as a repository database lists it.
-func inRepo(name, base, version, fullRepo string) listedPkg {
-	return listedPkg{
+func inRepo(name, base, version, fullRepo string) repodb.Entry {
+	return repodb.Entry{
 		Name: name, Base: base, Version: version, FullRepo: fullRepo,
 		Filename: name + "-" + version + "-x86_64.pkg.tar.zst",
 	}
@@ -73,19 +70,19 @@ func TestBuildingBlocks(t *testing.T) {
 		{
 			name:      "nothing building",
 			building:  nil,
-			candidate: pkg(testPkgbase, testMarchV3, "extra", profiled),
+			candidate: pkg(testkit.Pkgbase, testkit.MarchV3, "extra", profiled),
 			want:      false,
 		},
 		{
 			name:      "unrelated pkgbase runs in parallel",
-			building:  []*ProtoPackage{pkg("bar", testMarchV3, "extra", profiled)},
-			candidate: pkg(testPkgbase, testMarchV3, "extra", profiled),
+			building:  []*ProtoPackage{pkg("bar", testkit.MarchV3, "extra", profiled)},
+			candidate: pkg(testkit.Pkgbase, testkit.MarchV3, "extra", profiled),
 			want:      false,
 		},
 		{
 			name:      "same pkgbase same march blocked",
-			building:  []*ProtoPackage{pkg(testPkgbase, testMarchV3, "extra", profiled)},
-			candidate: pkg(testPkgbase, testMarchV3, "extra", profiled),
+			building:  []*ProtoPackage{pkg(testkit.Pkgbase, testkit.MarchV3, "extra", profiled)},
+			candidate: pkg(testkit.Pkgbase, testkit.MarchV3, "extra", profiled),
 			want:      true,
 		},
 		{
@@ -93,34 +90,34 @@ func TestBuildingBlocks(t *testing.T) {
 			// increasePkgRel rewrites, and logs/<march>/<pkgbase>.log, none of
 			// which are repo-keyed. reachable during a core/extra repo move.
 			name:      "same pkgbase same march different repo blocked",
-			building:  []*ProtoPackage{pkg(testPkgbase, testMarchV3, "core", profiled)},
-			candidate: pkg(testPkgbase, testMarchV3, "extra", profiled),
+			building:  []*ProtoPackage{pkg(testkit.Pkgbase, testkit.MarchV3, "core", profiled)},
+			candidate: pkg(testkit.Pkgbase, testkit.MarchV3, "extra", profiled),
 			want:      true,
 		},
 		{
 			name:      "different march both profiled runs in parallel",
-			building:  []*ProtoPackage{pkg(testPkgbase, testMarchV2, "extra", profiled)},
-			candidate: pkg(testPkgbase, testMarchV3, "extra", profiled),
+			building:  []*ProtoPackage{pkg(testkit.Pkgbase, testkit.MarchV2, "extra", profiled)},
+			candidate: pkg(testkit.Pkgbase, testkit.MarchV3, "extra", profiled),
 			want:      false,
 		},
 		{
 			name:      "different march candidate unprofiled blocked",
-			building:  []*ProtoPackage{pkg(testPkgbase, testMarchV2, "extra", profiled)},
-			candidate: pkg(testPkgbase, testMarchV3, "extra", nil),
+			building:  []*ProtoPackage{pkg(testkit.Pkgbase, testkit.MarchV2, "extra", profiled)},
+			candidate: pkg(testkit.Pkgbase, testkit.MarchV3, "extra", nil),
 			want:      true,
 		},
 		{
 			// MaxRss is per (pkgbase, march, repository), so a pair can be
 			// profiled on one march and not the other
 			name:      "different march building side unprofiled blocked",
-			building:  []*ProtoPackage{pkg(testPkgbase, testMarchV2, "extra", nil)},
-			candidate: pkg(testPkgbase, testMarchV3, "extra", profiled),
+			building:  []*ProtoPackage{pkg(testkit.Pkgbase, testkit.MarchV2, "extra", nil)},
+			candidate: pkg(testkit.Pkgbase, testkit.MarchV3, "extra", profiled),
 			want:      true,
 		},
 		{
 			name:      "different march both unprofiled blocked",
-			building:  []*ProtoPackage{pkg(testPkgbase, testMarchV2, "extra", nil)},
-			candidate: pkg(testPkgbase, testMarchV3, "extra", nil),
+			building:  []*ProtoPackage{pkg(testkit.Pkgbase, testkit.MarchV2, "extra", nil)},
+			candidate: pkg(testkit.Pkgbase, testkit.MarchV3, "extra", nil),
 			want:      true,
 		},
 	}
@@ -144,8 +141,8 @@ func TestBuildingBlocksIgnoresOrder(t *testing.T) {
 	t.Parallel()
 
 	profiled := new(int64(1024))
-	candidate := pkg(testPkgbase, testMarchV3, "extra", profiled)
-	sibling := pkg(testPkgbase, testMarchV2, "extra", profiled)
+	candidate := pkg(testkit.Pkgbase, testkit.MarchV3, "extra", profiled)
+	sibling := pkg(testkit.Pkgbase, testkit.MarchV2, "extra", profiled)
 
 	// sibling first, candidate second: the ordering that makes a merged loop wrong
 	if !buildingBlocks([]*ProtoPackage{sibling, candidate}, candidate) {
@@ -167,8 +164,8 @@ func TestSchedulerReadsDoNotTouchDBPackage(t *testing.T) {
 	t.Parallel()
 
 	building := []*ProtoPackage{
-		{Pkgbase: testPkgbase, March: testMarchV2, maxRSS: new(int64(1024))},
-		{Pkgbase: "bar", March: testMarchV3, maxRSS: new(int64(2048))},
+		{Pkgbase: testkit.Pkgbase, March: testkit.MarchV2, maxRSS: new(int64(1024))},
+		{Pkgbase: "bar", March: testkit.MarchV3, maxRSS: new(int64(2048))},
 	}
 
 	if got := pkgList2MaxMem(building); got != 3072*datasize.KB {
@@ -177,7 +174,7 @@ func TestSchedulerReadsDoNotTouchDBPackage(t *testing.T) {
 
 	// Same march, so the first pass returns before any DBPackage read. Guards the
 	// promise that the first pass touches no DBPackage: if it did, this panics.
-	sameMarch := &ProtoPackage{Pkgbase: testPkgbase, March: testMarchV2}
+	sameMarch := &ProtoPackage{Pkgbase: testkit.Pkgbase, March: testkit.MarchV2}
 	if !buildingBlocks(building, sameMarch) {
 		t.Error("same pkgbase and march must block without consulting DBPackage")
 	}
@@ -186,10 +183,10 @@ func TestSchedulerReadsDoNotTouchDBPackage(t *testing.T) {
 	// read the in-flight package's recorded peak. That read must go to the maxRSS
 	// snapshot: a regression to b.DBPackage.MaxRss nil-panics here, which is the
 	// building-side half of the race and is otherwise untested.
-	unprofiled := &ProtoPackage{Pkgbase: testPkgbase, March: testMarchV3}
+	unprofiled := &ProtoPackage{Pkgbase: testkit.Pkgbase, March: testkit.MarchV3}
 	candidate := &ProtoPackage{
-		Pkgbase:   testPkgbase,
-		March:     testMarchV2,
+		Pkgbase:   testkit.Pkgbase,
+		March:     testkit.MarchV2,
 		DBPackage: &ent.DBPackage{MaxRss: new(int64(1024))},
 	}
 	if !buildingBlocks([]*ProtoPackage{unprofiled}, candidate) {
@@ -206,7 +203,7 @@ func TestSoloMemory(t *testing.T) { //nolint:paralleltest
 	gb := func(n int64) *int64 { return new(n * int64(datasize.GB/datasize.KB)) }
 	building := func(peaks ...*int64) (pkgs []*ProtoPackage) {
 		for i, peak := range peaks {
-			pkgs = append(pkgs, pkg(fmt.Sprintf("p%d", i), testMarchV3, "extra", peak))
+			pkgs = append(pkgs, pkg(fmt.Sprintf("p%d", i), testkit.MarchV3, "extra", peak))
 		}
 		return pkgs
 	}
@@ -264,58 +261,36 @@ func TestMaxBuildMemory(t *testing.T) { //nolint:paralleltest
 	}
 }
 
-func TestSplitFullRepo(t *testing.T) {
-	t.Parallel()
-
-	for _, tc := range []struct {
-		fullRepo string
-		repo     dbpackage.Repository
-		march    string
-	}{
-		{"core-" + testMarchV3, dbpackage.RepositoryCore, testMarchV3},
-		{"extra-" + testMarchV2, dbpackage.RepositoryExtra, testMarchV2},
-		{"multilib-" + testMarchV4, dbpackage.RepositoryMultilib, testMarchV4},
-	} {
-		repo, march := splitFullRepo(tc.fullRepo)
-		if repo != tc.repo || march != tc.march {
-			t.Errorf("splitFullRepo(%q) = %q, %q, want %q, %q", tc.fullRepo, repo, march, tc.repo, tc.march)
-		}
-		if err := dbpackage.RepositoryValidator(repo); err != nil {
-			t.Errorf("splitFullRepo(%q): %v", tc.fullRepo, err)
-		}
-	}
-}
-
 func TestStillListed(t *testing.T) {
 	t.Parallel()
 
-	repo := testRepoExt + "-" + testMarchV3
+	repo := testkit.RepoExtra + "-" + testkit.MarchV3
 	const mesa = "mesa"
-	e := withdrawal{FullRepo: repo, Pkgbase: mesa, Pkgs: []listedPkg{
-		listed(mesa, mesa, relOld, repo),
-		listed("vulkan-radeon", mesa, relOld, repo),
-		listed("opencl-mesa", mesa, relOld, repo),
+	e := withdrawal{FullRepo: repo, Pkgbase: mesa, Pkgs: []repodb.Entry{
+		listed(mesa, mesa, testkit.VersionOld, repo),
+		listed("vulkan-radeon", mesa, testkit.VersionOld, repo),
+		listed("opencl-mesa", mesa, testkit.VersionOld, repo),
 	}}
-	listing := []listedPkg{
+	listing := []repodb.Entry{
 		// still at the classified version
-		listed(mesa, mesa, relOld, repo),
+		listed(mesa, mesa, testkit.VersionOld, repo),
 		// replaced by a newer build since
-		listed("vulkan-radeon", mesa, relNew, repo),
+		listed("vulkan-radeon", mesa, testkit.VersionNew, repo),
 		// opencl-mesa is no longer listed at all; this one belongs to another pkgbase
-		listed("opencl-mesa", "mesa-split", relOld, repo),
+		listed("opencl-mesa", "mesa-split", testkit.VersionOld, repo),
 	}
 
 	got := stillListed(listing, e)
-	if len(got) != 1 || got[0].Name != mesa || got[0].Version != relOld {
-		t.Errorf("got %+v, want only mesa at %s", got, relOld)
+	if len(got) != 1 || got[0].Name != mesa || got[0].Version != testkit.VersionOld {
+		t.Errorf("got %+v, want only mesa at %s", got, testkit.VersionOld)
 	}
 }
 
 func TestWithdrawnFiles(t *testing.T) {
 	t.Parallel()
 
-	dir := filepath.Join("/srv", "repo", "extra-"+testMarchV3, "os", "x86_64")
-	pkgs := []listedPkg{
+	dir := filepath.Join("/srv", "repo", "extra-"+testkit.MarchV3, "os", "x86_64")
+	pkgs := []repodb.Entry{
 		// Name and Version disagree with the file on purpose: only Filename counts
 		{Name: "something-else", Base: "julia", Version: "9.9-9", Filename: "julia-1:2.0-1.1-x86_64.pkg.tar.zst"},
 		{Name: "julia-docs", Base: "julia", Version: "1:2.0-1.1", Filename: "julia-docs-1:2.0-1.1-any.pkg.tar.zst"},
@@ -361,15 +336,15 @@ func TestAddable(t *testing.T) {
 	const file = "nettle-3.10-1.1-x86_64.pkg.tar.zst"
 	for _, tc := range []struct {
 		name    string
-		members []tarMember
+		members []testkit.TarMember
 		raw     []byte
 		ok      bool
 		io      bool // the error is the filesystem's, not the file's
 	}{
-		{name: "pkgname and pkgver", members: []tarMember{{Name: pkginfoName, Content: pkginfo("nettle", "")}}, ok: true},
-		{name: "no .PKGINFO", members: []tarMember{{Name: "usr/share/doc/README", Content: []byte("doc\n")}}},
-		{name: "no pkgver", members: []tarMember{{Name: pkginfoName, Content: []byte("pkgname = nettle\narch = x86_64\n")}}},
-		{name: "no pkgname", members: []tarMember{{Name: pkginfoName, Content: []byte("pkgver = 3.10-1.1\narch = x86_64\n")}}},
+		{name: "pkgname and pkgver", members: []testkit.TarMember{{Name: pkgfile.PkginfoName, Content: testkit.PkgInfo("nettle", "")}}, ok: true},
+		{name: "no .PKGINFO", members: []testkit.TarMember{{Name: "usr/share/doc/README", Content: []byte("doc\n")}}},
+		{name: "no pkgver", members: []testkit.TarMember{{Name: pkgfile.PkginfoName, Content: []byte("pkgname = nettle\narch = x86_64\n")}}},
+		{name: "no pkgname", members: []testkit.TarMember{{Name: pkgfile.PkginfoName, Content: []byte("pkgver = 3.10-1.1\narch = x86_64\n")}}},
 		{name: "random bytes", raw: []byte("not a package")},
 		{name: "missing file", io: true},
 	} {
@@ -379,13 +354,13 @@ func TestAddable(t *testing.T) {
 			path := filepath.Join(t.TempDir(), file)
 			switch {
 			case tc.members != nil:
-				writeTestPackage(t, path, tc.members)
+				testkit.WriteTestPackage(t, path, tc.members)
 			case tc.raw != nil:
 				if err := os.WriteFile(path, tc.raw, 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			err := addable(Package(path))
+			err := addable(pkgfile.Package(path))
 			if (err == nil) != tc.ok {
 				t.Errorf("addable() = %v, want ok %t", err, tc.ok)
 			}
@@ -399,7 +374,7 @@ func TestAddable(t *testing.T) {
 func TestSettleAdded(t *testing.T) {
 	t.Parallel()
 
-	repo := testRepoExt + "-" + testMarchV3
+	repo := testkit.RepoExtra + "-" + testkit.MarchV3
 	const (
 		kernelLTS = "linux-lts"
 		compiler  = "ldc"
@@ -410,56 +385,56 @@ func TestSettleAdded(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name    string
-		listing []listedPkg
+		listing []repodb.Entry
 		file    string
 		want    addOutcome
 	}{
 		{
 			name:    "listed",
-			listing: []listedPkg{inRepo(testPkgLinux, testPkgLinux, relNew, repo)},
+			listing: []repodb.Entry{inRepo(testkit.Linux, testkit.Linux, testkit.VersionNew, repo)},
 			file:    newBuild,
 			want:    addListed,
 		},
 		{
 			name:    "nothing of the pkgname listed",
-			listing: []listedPkg{inRepo("other", "other", relNew, repo)},
+			listing: []repodb.Entry{inRepo("other", "other", testkit.VersionNew, repo)},
 			file:    newBuild,
 			want:    addMissing,
 		},
 		{
 			name:    "listed at an older version",
-			listing: []listedPkg{inRepo(testPkgLinux, testPkgLinux, relOld, repo)},
+			listing: []repodb.Entry{inRepo(testkit.Linux, testkit.Linux, testkit.VersionOld, repo)},
 			file:    newBuild,
 			want:    addMissing,
 		},
 		{
 			name:    "listed at a newer version",
-			listing: []listedPkg{inRepo(testPkgLinux, testPkgLinux, relNew, repo)},
+			listing: []repodb.Entry{inRepo(testkit.Linux, testkit.Linux, testkit.VersionNew, repo)},
 			file:    "linux-1.0-1.1-x86_64.pkg.tar.zst",
 			want:    addSuperseded,
 		},
 		{
 			name:    "an epoch on the listed side",
-			listing: []listedPkg{inRepo(compiler, compiler, "1:1.0-1.1", repo)},
+			listing: []repodb.Entry{inRepo(compiler, compiler, "1:1.0-1.1", repo)},
 			file:    "ldc-2.0-1.1-x86_64.pkg.tar.zst",
 			want:    addSuperseded,
 		},
 		{
 			name:    "an epoch on the file side",
-			listing: []listedPkg{inRepo(compiler, compiler, "2.0-1.1", repo)},
+			listing: []repodb.Entry{inRepo(compiler, compiler, "2.0-1.1", repo)},
 			file:    "ldc-1:1.0-1.1-x86_64.pkg.tar.zst",
 			want:    addMissing,
 		},
 		{
 			name:    "an epoch on both sides",
-			listing: []listedPkg{inRepo(compiler, compiler, "2:1.0-1.1", repo)},
+			listing: []repodb.Entry{inRepo(compiler, compiler, "2:1.0-1.1", repo)},
 			file:    "ldc-1:9.0-1.1-x86_64.pkg.tar.zst",
 			want:    addSuperseded,
 		},
 		{
 			name: "an any file",
-			listing: []listedPkg{{
-				Name: "linux-docs", Base: testPkgLinux, Version: relNew, FullRepo: repo,
+			listing: []repodb.Entry{{
+				Name: "linux-docs", Base: testkit.Linux, Version: testkit.VersionNew, FullRepo: repo,
 				Filename: "linux-docs-1.0-2.1-any.pkg.tar.zst",
 			}},
 			file: "linux-docs-1.0-2.1-any.pkg.tar.zst",
@@ -467,8 +442,8 @@ func TestSettleAdded(t *testing.T) {
 		},
 		{
 			name: "same version listed under another file name",
-			listing: []listedPkg{{
-				Name: testPkgLinux, Base: testPkgLinux, Version: relNew, FullRepo: repo,
+			listing: []repodb.Entry{{
+				Name: testkit.Linux, Base: testkit.Linux, Version: testkit.VersionNew, FullRepo: repo,
 				Filename: "linux-1.0-2.1-any.pkg.tar.zst",
 			}},
 			file: newBuild,
@@ -476,13 +451,13 @@ func TestSettleAdded(t *testing.T) {
 		},
 		{
 			name:    "a newer pkgname sharing the prefix",
-			listing: []listedPkg{inRepo(kernelLTS, kernelLTS, relNew, repo)},
+			listing: []repodb.Entry{inRepo(kernelLTS, kernelLTS, testkit.VersionNew, repo)},
 			file:    "linux-1.0-1.1-x86_64.pkg.tar.zst",
 			want:    addMissing,
 		},
 		{
 			name:    "a newer prefix of the pkgname",
-			listing: []listedPkg{inRepo(testPkgLinux, testPkgLinux, relNew, repo)},
+			listing: []repodb.Entry{inRepo(testkit.Linux, testkit.Linux, testkit.VersionNew, repo)},
 			file:    "linux-lts-1.0-1.1-x86_64.pkg.tar.zst",
 			want:    addMissing,
 		},
@@ -500,25 +475,25 @@ func TestSettleAdded(t *testing.T) {
 func TestRowsListed(t *testing.T) {
 	t.Parallel()
 
-	repo := testRepoExt + "-" + testMarchV3
+	repo := testkit.RepoExtra + "-" + testkit.MarchV3
 	const (
 		qt     = "qt6-base"
 		qtXcb  = "qt6-xcb-private-headers"
 		nettle = "nettle"
 	)
 	file := func(name string) string {
-		return filepath.Join("/srv/repo", repo, "os/x86_64", name+"-"+relNew+"-x86_64.pkg.tar.zst")
+		return filepath.Join("/srv/repo", repo, "os/x86_64", name+"-"+testkit.VersionNew+"-x86_64.pkg.tar.zst")
 	}
 	entry := func(id int, name string) *ProtoPackage {
 		return &ProtoPackage{DBPackage: &ent.DBPackage{ID: id}, PkgFiles: []string{file(name)}}
 	}
-	both := []listedPkg{
-		inRepo(qt, qt, relNew, repo), inRepo(qtXcb, qt, relNew, repo), inRepo(nettle, nettle, relNew, repo),
+	both := []repodb.Entry{
+		inRepo(qt, qt, testkit.VersionNew, repo), inRepo(qtXcb, qt, testkit.VersionNew, repo), inRepo(nettle, nettle, testkit.VersionNew, repo),
 	}
 
 	for _, tc := range []struct {
 		name    string
-		listing []listedPkg
+		listing []repodb.Entry
 		pkgs    []*ProtoPackage
 		want    []int
 	}{
@@ -579,20 +554,20 @@ func TestPurgeBase(t *testing.T) {
 func TestPurgeEntries(t *testing.T) {
 	t.Parallel()
 
-	repo := testRepoExt + "-" + testMarchV3
+	repo := testkit.RepoExtra + "-" + testkit.MarchV3
 	const (
 		baseA = "a"
 		aLibs = "a-libs"
 		taken = "p"
 		loose = "x"
 	)
-	listing := []listedPkg{
-		inRepo(baseA, baseA, relOld, repo),
-		inRepo(aLibs, baseA, relOld, repo),
-		inRepo(taken, "b", relOld, repo),
-		inRepo(loose, loose, relNew, repo),
+	listing := []repodb.Entry{
+		inRepo(baseA, baseA, testkit.VersionOld, repo),
+		inRepo(aLibs, baseA, testkit.VersionOld, repo),
+		inRepo(taken, "b", testkit.VersionOld, repo),
+		inRepo(loose, loose, testkit.VersionNew, repo),
 	}
-	names := func(pkgs []listedPkg) []string {
+	names := func(pkgs []repodb.Entry) []string {
 		out := make([]string, 0, len(pkgs))
 		for _, p := range pkgs {
 			out = append(out, p.Name)
@@ -605,11 +580,11 @@ func TestPurgeEntries(t *testing.T) {
 		t.Errorf("row of %s: owned %v, want [%s %s]", baseA, got, baseA, aLibs)
 	}
 
-	carried := &ProtoPackage{PkgFiles: []string{filepath.Join("/srv/repo", repo, "os/x86_64", "x-"+relOld+"-x86_64.pkg.tar.zst")}}
+	carried := &ProtoPackage{PkgFiles: []string{filepath.Join("/srv/repo", repo, "os/x86_64", "x-"+testkit.VersionOld+"-x86_64.pkg.tar.zst")}}
 	if got := purgeEntries(carried, listing); len(got) != 0 {
 		t.Errorf("a carried file owned %v, an entry of another version", got)
 	}
-	carried.PkgFiles = []string{filepath.Join("/srv/repo", repo, "os/x86_64", "x-"+relNew+"-x86_64.pkg.tar.zst")}
+	carried.PkgFiles = []string{filepath.Join("/srv/repo", repo, "os/x86_64", "x-"+testkit.VersionNew+"-x86_64.pkg.tar.zst")}
 	if got := names(purgeEntries(carried, listing)); !slices.Equal(got, []string{loose}) {
 		t.Errorf("a carried file owned %v, want [%s]", got, loose)
 	}
@@ -622,7 +597,7 @@ func TestPurgeEntries(t *testing.T) {
 func TestPurgeNames(t *testing.T) {
 	t.Parallel()
 
-	repo := testRepoExt + "-" + testMarchV3
+	repo := testkit.RepoExtra + "-" + testkit.MarchV3
 	const (
 		gcc     = "gcc"
 		gccLibs = "gcc-libs"
@@ -633,9 +608,9 @@ func TestPurgeNames(t *testing.T) {
 	pkg := &ProtoPackage{
 		DBPackage: &ent.DBPackage{Packages: []string{gccLibs, gcc}},
 		Srcinfo:   &srcinfo.Srcinfo{Packages: []srcinfo.Package{{Pkgname: gcc}, {Pkgname: gccAda}}},
-		PkgFiles:  []string{filepath.Join("/srv/repo", repo, "os/x86_64", gccGo+"-"+relOld+"-x86_64.pkg.tar.zst")},
+		PkgFiles:  []string{filepath.Join("/srv/repo", repo, "os/x86_64", gccGo+"-"+testkit.VersionOld+"-x86_64.pkg.tar.zst")},
 	}
-	owned := []listedPkg{inRepo(gccAda, gcc, relOld, repo), inRepo(gccObjc, gcc, relOld, repo)}
+	owned := []repodb.Entry{inRepo(gccAda, gcc, testkit.VersionOld, repo), inRepo(gccObjc, gcc, testkit.VersionOld, repo)}
 
 	want := []string{gcc, gccAda, gccGo, gccLibs, gccObjc}
 	if got := purgeNames(pkg, owned); !slices.Equal(got, want) {
@@ -657,10 +632,10 @@ func TestFilesOf(t *testing.T) {
 	entries := []string{
 		older, older + ".sig", newer, newer + ".sig", docs,
 		"linux-lts-6.12.2-1.1-x86_64.pkg.tar.zst", "linux-lts-6.12.2-1.1-x86_64.pkg.tar.zst.sig",
-		"extra-x86-64-v3.db", testPkgLinux,
+		"extra-x86-64-v3.db", testkit.Linux,
 	}
 
-	if got, want := filesOf(entries, []string{testPkgLinux}), []string{older, newer}; !slices.Equal(got, want) {
+	if got, want := filesOf(entries, []string{testkit.Linux}), []string{older, newer}; !slices.Equal(got, want) {
 		t.Errorf("linux: got %v, want %v", got, want)
 	}
 	if got, want := filesOf(entries, []string{"linux-docs"}), []string{docs}; !slices.Equal(got, want) {
@@ -682,9 +657,9 @@ func TestOwnFiles(t *testing.T) {
 	)
 	dir := t.TempDir()
 	files := []string{
-		stagedPackage(t, dir, ownFile, ownBase),
-		stagedPackage(t, dir, otherFile, "vim-other"),
-		stagedPackage(t, dir, badFile, ""),
+		testkit.StagedPackage(t, dir, ownFile, ownBase),
+		testkit.StagedPackage(t, dir, otherFile, "vim-other"),
+		testkit.StagedPackage(t, dir, badFile, ""),
 	}
 
 	own, unreadable := ownFiles(files, ownBase)
@@ -699,24 +674,24 @@ func TestOwnFiles(t *testing.T) {
 func TestForeignFiles(t *testing.T) {
 	t.Parallel()
 
-	repo := testRepoExt + "-" + testMarchV3
+	repo := testkit.RepoExtra + "-" + testkit.MarchV3
 	const (
 		vim   = "vim"
 		other = "gvim"
 	)
-	ownEntry := inRepo(vim, vim, relOld, repo)
-	otherEntry := inRepo(other, "vim-other", relOld, repo)
+	ownEntry := inRepo(vim, vim, testkit.VersionOld, repo)
+	otherEntry := inRepo(other, "vim-other", testkit.VersionOld, repo)
 
 	for _, tc := range []struct {
 		name    string
-		listing []listedPkg
-		owned   []listedPkg
+		listing []repodb.Entry
+		owned   []repodb.Entry
 		want    []string
 	}{
-		{"an owned entry protects nothing", []listedPkg{ownEntry}, []listedPkg{ownEntry}, nil},
+		{"an owned entry protects nothing", []repodb.Entry{ownEntry}, []repodb.Entry{ownEntry}, nil},
 		{
 			"an entry of another pkgbase protects its file",
-			[]listedPkg{ownEntry, otherEntry}, []listedPkg{ownEntry}, []string{otherEntry.Filename},
+			[]repodb.Entry{ownEntry, otherEntry}, []repodb.Entry{ownEntry}, []string{otherEntry.Filename},
 		},
 		{"an empty listing protects nothing", nil, nil, nil},
 	} {
@@ -978,7 +953,7 @@ func TestBuildQueueSurvivesLostSignal(t *testing.T) { //nolint:paralleltest
 		cancel()
 		return errors.New("interrupted")
 	})
-	pkg := estimatePkg("a", testMarchV3, datasize.GB, time.Hour)
+	pkg := estimatePkg("a", testkit.MarchV3, datasize.GB, time.Hour)
 	pkg.Version, pkg.State = verOldRel1, &StateInfo{TagVer: verOldRel1}
 
 	done := make(chan error, 1)
@@ -997,15 +972,15 @@ func TestBuildQueueSurvivesLostSignal(t *testing.T) { //nolint:paralleltest
 
 // TestResetStateRepoAfterKilledGit starts from a checkout whose reset or pull was
 // killed: a half-written file and a leftover lock.
-// not parallel: isolateGit sets the environment
+// not parallel: testkit.IsolateGit sets the environment
 func TestResetStateRepoAfterKilledGit(t *testing.T) { //nolint:paralleltest
 	for _, lock := range []string{"index.lock", "HEAD.lock", "refs/heads/main.lock", "refs/remotes/origin/main.lock"} { //nolint:paralleltest
 		t.Run(lock, func(t *testing.T) {
-			isolateGit(t)
+			testkit.IsolateGit(t)
 
-			src := newStateRepo(t, shallowBoundary())
+			src := testkit.NewStateRepo(t, shallowBoundary())
 			dir := filepath.Join(t.TempDir(), stateDir)
-			if res, err := gitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.dir, dir).CombinedOutput(); err != nil {
+			if res, err := gitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.Dir, dir).CombinedOutput(); err != nil {
 				t.Fatalf("clone: %v: %s", err, res)
 			}
 
@@ -1016,7 +991,7 @@ func TestResetStateRepoAfterKilledGit(t *testing.T) { //nolint:paralleltest
 			if err := os.WriteFile(filepath.Join(dir, ".git", lock), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			src.commit(authorBob, time.Now(), map[string]string{watchFooFile: stateLine(watchFoo, pngV1)})
+			src.Commit(testkit.AuthorBob, time.Now(), map[string]string{testkit.LibpngFile: testkit.StateLine(testkit.Libpng, testkit.LibpngV1)})
 
 			if err := resetStateRepo(t.Context(), dir); err != nil {
 				t.Fatalf("resetStateRepo: %v", err)
@@ -1027,7 +1002,7 @@ func TestResetStateRepoAfterKilledGit(t *testing.T) { //nolint:paralleltest
 			if res, err := gitCommand(t.Context(), dir, "pull").CombinedOutput(); err != nil {
 				t.Errorf("pull after the reset: %v: %s", err, res)
 			}
-			if _, err := os.Stat(filepath.Join(dir, watchFooFile)); err != nil {
+			if _, err := os.Stat(filepath.Join(dir, testkit.LibpngFile)); err != nil {
 				t.Errorf("the pull did not bring the new commit: %v", err)
 			}
 		})
@@ -1036,19 +1011,19 @@ func TestResetStateRepoAfterKilledGit(t *testing.T) { //nolint:paralleltest
 
 // TestResetStateRepoDropsUntracked starts from a checkout whose pull was killed
 // after it wrote a new file and before it recorded it.
-// not parallel: isolateGit sets the environment
+// not parallel: testkit.IsolateGit sets the environment
 func TestResetStateRepoDropsUntracked(t *testing.T) { //nolint:paralleltest
-	isolateGit(t)
+	testkit.IsolateGit(t)
 
-	src := newStateRepo(t, shallowBoundary())
+	src := testkit.NewStateRepo(t, shallowBoundary())
 	dir := filepath.Join(t.TempDir(), stateDir)
-	if res, err := gitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.dir, dir).CombinedOutput(); err != nil {
+	if res, err := gitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.Dir, dir).CombinedOutput(); err != nil {
 		t.Fatalf("clone: %v: %s", err, res)
 	}
 
-	want := stateLine(watchFoo, pngV1)
-	src.commit(authorBob, time.Now(), map[string]string{watchFooFile: want})
-	written := filepath.Join(dir, watchFooFile)
+	want := testkit.StateLine(testkit.Libpng, testkit.LibpngV1)
+	src.Commit(testkit.AuthorBob, time.Now(), map[string]string{testkit.LibpngFile: want})
+	written := filepath.Join(dir, testkit.LibpngFile)
 	if err := os.MkdirAll(filepath.Dir(written), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1063,6 +1038,6 @@ func TestResetStateRepoDropsUntracked(t *testing.T) { //nolint:paralleltest
 		t.Errorf("pull after the reset: %v: %s", err, res)
 	}
 	if got, err := os.ReadFile(written); err != nil || string(got) != want {
-		t.Errorf("%s after the pull = %q, %v, want %q", watchFooFile, got, err, want)
+		t.Errorf("%s after the pull = %q, %v, want %q", testkit.LibpngFile, got, err, want)
 	}
 }

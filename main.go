@@ -2,26 +2,29 @@ package main
 
 import (
 	"context"
+	"flag"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sync"
+	"syscall"
+
 	"entgo.io/ent/dialect"
 	"entgo.io/ent/dialect/sql"
-	"flag"
 	"github.com/Jguer/go-alpm/v2"
 	_ "github.com/jackc/pgx/v5/stdlib" // registers the pgx driver
 	log "github.com/sirupsen/logrus"
 	"github.com/wercker/journalhook"
 	"gopkg.in/yaml.v2"
-	"os"
-	"os/signal"
-	"path/filepath"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/ent/migrate"
-	"sync"
-	"syscall"
+	"somegit.dev/ALHP/ALHP.GO/internal/config"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
 )
 
 var (
-	conf          *Conf
+	conf          *config.Conf
 	repos         []string
 	alpmHandle    *alpm.Handle
 	buildManager  *BuildManager
@@ -318,12 +321,12 @@ func raiseBuildNo(base string, buildNo int, versions ...string) (maxVersionBase 
 			continue
 		}
 
-		_, versionBuildNo, err := splitPkgRel(pkgRel(version))
+		_, versionBuildNo, err := pkgver.SplitPkgRel(pkgver.PkgRel(version))
 		if err != nil {
 			continue
 		}
 
-		if versionBase := upstreamVersion(version); maxVersionBase == "" ||
+		if versionBase := pkgver.Upstream(version); maxVersionBase == "" ||
 			alpm.VerCmp(versionBase, maxVersionBase) > 0 {
 			maxVersionBase = versionBase
 		}

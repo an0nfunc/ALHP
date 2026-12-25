@@ -6,6 +6,7 @@ import (
 	"github.com/Jguer/go-alpm/v2"
 	log "github.com/sirupsen/logrus"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
 )
 
 // Detection of upstream conflicts/replaces entries our pkgrel bump defeats.
@@ -139,7 +140,7 @@ func satisfiesBound(version string, mod alpm.DepMod, bound string) bool {
 // and reporting it would bury the ones we caused under entries left in the repos
 // from renames years ago.
 //
-// upstreamVersion strips one dot-separated component, so an upstream pkgrel
+// pkgver.Upstream strips one dot-separated component, so an upstream pkgrel
 // carrying a dot of its own is stripped back further than the build number
 // alone. The result compares low, which can only add a report, never drop one,
 // and needs a bound written against a fractional upstream pkgrel to happen at
@@ -151,7 +152,7 @@ func (b boundIndex) violatedBy(pkgname, version string) []versionBound {
 	}
 
 	// nothing we appended, so nothing we can be responsible for
-	upstream := upstreamVersion(version)
+	upstream := pkgver.Upstream(version)
 	if upstream == version {
 		return nil
 	}

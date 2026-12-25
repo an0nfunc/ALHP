@@ -4,14 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/Jguer/go-alpm/v2"
-	paconf "github.com/Morganamilo/go-pacmanconf"
-	"github.com/Morganamilo/go-srcinfo"
-	"github.com/c2h5oh/datasize"
-	"github.com/gobwas/glob"
-	"github.com/prometheus/procfs"
-	log "github.com/sirupsen/logrus"
-	"gopkg.in/yaml.v2"
 	"io"
 	"io/fs"
 	"os"
@@ -19,12 +11,21 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"somegit.dev/ALHP/ALHP.GO/ent"
-	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/Jguer/go-alpm/v2"
+	paconf "github.com/Morganamilo/go-pacmanconf"
+	"github.com/Morganamilo/go-srcinfo"
+	"github.com/c2h5oh/datasize"
+	log "github.com/sirupsen/logrus"
+	"gopkg.in/yaml.v2"
+	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/internal/glob"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 )
 
 const (
@@ -56,13 +57,10 @@ const (
 var (
 	// upstream metadata that ends up in filesystem paths and root-run command
 	// arguments; see checkMetaName
-	reValidMeta = regexp.MustCompile(`^[A-Za-z0-9._+:~@-]+$`)
-	reVar       = regexp.MustCompile(`(?mU)^#?[^\S\r\n]*(\w+)[^\S\r\n]*=[^\S\r\n]*([("])([^)"]*)([)"])[^\S\r\n]*$`)
-	reEnvClean  = regexp.MustCompile(`(?m) ([\s\\]+) `)
-	rePkgRel    = regexp.MustCompile(`(?m)^pkgrel\s*=\s*(.+)$`)
-	// rePkgFile matches the name of a package file or its signature and captures the
-	// pkgname.
-	rePkgFile              = regexp.MustCompile(`^(.+)(?:-.+){2}-(?:x86_64|any)\.pkg\.tar\.zst(?:\.sig)*$`)
+	reValidMeta            = regexp.MustCompile(`^[A-Za-z0-9._+:~@-]+$`)
+	reVar                  = regexp.MustCompile(`(?mU)^#?[^\S\r\n]*(\w+)[^\S\r\n]*=[^\S\r\n]*([("])([^)"]*)([)"])[^\S\r\n]*$`)
+	reEnvClean             = regexp.MustCompile(`(?m) ([\s\\]+) `)
+	rePkgRel               = regexp.MustCompile(`(?m)^pkgrel\s*=\s*(.+)$`)
 	reLdError              = regexp.MustCompile(`(?mi).*collect2: error: ld returned (\d+) exit status.*`)
 	reDownloadError        = regexp.MustCompile(`(?m)^error: could not rename .+$`)
 	reDownloadError2       = regexp.MustCompile(`(?m)^error: failed retrieving file '.+' from .*: The requested URL returned error: .+$`)
@@ -76,74 +74,6 @@ var (
 	reReplaceUnderscore    = regexp.MustCompile(`(?m)[_\-]{2,}`)
 	reReplaceTree          = regexp.MustCompile(`(?m)^tree$`)
 )
-
-// Conf mirrors config.yaml.
-type Conf struct {
-	Arch         string
-	Repos, March []string
-	StateRepo    string `yaml:"state_repo"`
-	Basedir      struct {
-		Repo, Work, Debug string
-	}
-	DB struct {
-		Driver    string
-		ConnectTo string `yaml:"connect_to"`
-	} `yaml:"db"`
-	Build struct {
-		Makej       int
-		MemoryLimit datasize.ByteSize `yaml:"memory_limit"`
-		// SoloMemoryLimit lets a package over MemoryLimit build, with nothing next to
-		// it, up to this peak. Below MemoryLimit, or unset, it has no effect.
-		SoloMemoryLimit datasize.ByteSize `yaml:"solo_memory_limit"`
-		// StallTimeout is how long a build may produce neither output nor CPU work
-		// before it is killed. time.ParseDuration string, "0" disables.
-		StallTimeout string `yaml:"stall_timeout"`
-		// SilenceTimeout is how long a build may produce no output at all, however
-		// much CPU it burns, before it is killed. time.ParseDuration string, "0"
-		// disables.
-		SilenceTimeout string `yaml:"silence_timeout"`
-		// Timeout is an absolute wall-clock cap per build, a backstop for hangs that
-		// keep burning CPU. time.ParseDuration string, "0" (the default) disables.
-		Timeout string `yaml:"timeout"`
-		// NetworkIsolation runs each build in its own network namespace via the
-		// alhp-netns helper. A pointer because nil must mean enabled: config is
-		// unmarshaled into a nil *Conf at startup, where an absent key would leave a
-		// plain bool false, but into the existing non-nil one on SIGUSR1 reload,
-		// where yaml merges rather than zeroes. The two sites would disagree.
-		NetworkIsolation *bool `yaml:"network_isolation"`
-	}
-	Logging struct {
-		Level string
-	}
-	Blacklist struct {
-		Packages, Repo []string
-		LTO            []string `yaml:"lto"`
-	}
-	Housekeeping struct {
-		Interval                 string
-		SignatureRecheckInterval string `yaml:"signature_recheck_interval"`
-		StuckBuiltTimeout        string `yaml:"stuck_built_timeout"`
-	}
-	ReleaseSets struct {
-		Mode     string
-		Interval string
-		BurstGap string `yaml:"burst_gap"`
-		Lookback string
-	} `yaml:"release_sets"`
-	Prebuild struct {
-		Levels       []string
-		Slice        string
-		MaxBuildTime string `yaml:"max_build_time"`
-		Keep         string
-	} `yaml:"prebuild"`
-	MaxCloneRetries uint64 `yaml:"max_clone_retries"`
-	Metrics         struct {
-		Port uint32
-	}
-}
-
-// Globs are shell patterns, where ** matches any number of directories.
-type Globs []string
 
 type MultipleStateFilesError struct {
 	error
@@ -461,12 +391,12 @@ func discardPackage(file string) {
 
 // storeDebugPackage copies a debug artifact into the debug store, which is keyed by
 // march alone and holds packages that never get a db row of their own.
-func storeDebugPackage(pkg Package, march string) error {
+func storeDebugPackage(pkg pkgfile.Package, march string) error {
 	if err := os.MkdirAll(filepath.Join(conf.Basedir.Debug, march), 0o755); err != nil {
 		return fmt.Errorf("unable to create folder for debug-packages: %w", err)
 	}
 
-	forPackage := strings.TrimSuffix(pkg.Name(), debugSuffix)
+	forPackage := strings.TrimSuffix(pkg.Name(), pkgfile.DebugSuffix)
 	log.Debugf("[MOVE] found debug package for package %s: %s", forPackage, pkg.Name())
 
 	dest := filepath.Join(conf.Basedir.Debug, march, filepath.Base(string(pkg)))
@@ -478,15 +408,15 @@ func storeDebugPackage(pkg Package, march string) error {
 
 // addable reports why repo-add would reject pkg on its own, nil when it would
 // not: no readable .PKGINFO, or one without pkgname or pkgver.
-func addable(pkg Package) error {
+func addable(pkg pkgfile.Package) error {
 	keys := []string{"pkgname", "pkgver"}
-	values, err := pkg.pkginfoValues(keys...)
+	values, err := pkg.PkginfoValues(keys...)
 	if err != nil {
 		return err
 	}
 	for _, key := range keys {
 		if len(values[key]) == 0 {
-			return fmt.Errorf("%s: no %s in %s", string(pkg), key, pkginfoName)
+			return fmt.Errorf("%s: no %s in %s", string(pkg), key, pkgfile.PkginfoName)
 		}
 	}
 	return nil
@@ -541,7 +471,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 	}()
 
 	for _, file := range pkgFiles {
-		pkg := Package(file)
+		pkg := pkgfile.Package(file)
 
 		// before resolving, not on failing to: debug packages never have a row of
 		// their own, and one named like another pkgbase's package (ruby's
@@ -582,7 +512,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			switch moveDisposition(err) {
 			case dispResolve:
 				// a stale row still claims this pkgname; ask the archive who owns it
-				dbPkg, err = resolveOwner(ctx, pkg, march, repo, db)
+				dbPkg, err = pkgfile.ResolveOwner(ctx, pkg, march, repo, db)
 				if err != nil {
 					log.Warningf("[MOVE] cannot attribute %s, leaving in %s: %v", pkg.Name(), waitingDir, err)
 					kept[keptReasonUnresolved]++
@@ -683,96 +613,6 @@ func packages2slice(pkgs any) []string {
 	default:
 		return []string{}
 	}
-}
-
-// constructVersion joins the parts of a version the way pacman writes it.
-func constructVersion(pkgver, pkgrel, epoch string) string {
-	if epoch == "" {
-		return pkgver + "-" + pkgrel
-	}
-	return epoch + ":" + pkgver + "-" + pkgrel
-}
-
-// driftToMain reports whether a package must be built from the packaging repo's
-// main branch instead of the ref state.git pins.
-//
-// syncVer is what upstream actually publishes, stateVer what state.git records,
-// repoVer what we published ourselves (empty when we never built it). Drift is
-// state.git lagging upstream, so only syncVer against stateVer decides it:
-// comparing against repoVer instead would call every ordinary update drift, since
-// we are behind upstream by definition until we build it, and main carries tags
-// upstream staged for testing or staging but never released.
-//
-// repoVer gates the rebuild rather than defining drift. Once we have caught up
-// with upstream there is nothing left to chase, which is what stops a stale state
-// file from re-triggering a build every cycle.
-func driftToMain(syncVer, stateVer, repoVer string) bool {
-	if alpm.VerCmp(syncVer, stateVer) <= 0 {
-		return false
-	}
-	return repoVer == "" || alpm.VerCmp(syncVer, repoVer) > 0
-}
-
-// aheadOfUpstream reports whether ver is a version no upstream repo carries,
-// which is what a build from main looks like when it picked up a tag staged for
-// testing or staging.
-//
-// Being ahead of stateVer alone is a legitimate drift rebuild, and being ahead of
-// syncVer alone is just building before the mirror synced. Both together mean
-// nothing upstream has this version, and its dependencies may not be installable.
-func aheadOfUpstream(ver, stateVer, syncVer string) bool {
-	return alpm.VerCmp(ver, stateVer) > 0 && alpm.VerCmp(ver, syncVer) > 0
-}
-
-// upstreamVersion strips the build number increasePkgRel appends to pkgrel,
-// recovering the upstream version a published artifact was built from.
-//
-// RepoVersion is the only durable record of what we published, but it carries
-// that build number, and "1.0-1.1" outranks its own upstream "1.0-1": fed to
-// aheadOfUpstream unstripped it would match every package we ever built.
-//
-// The build number is always the last dot-separated component of pkgrel, so the
-// search is anchored after the last dash; stripping the last dot of the whole
-// string would turn a plain "1.2.3-1" into "1.2". When upstream's own pkgrel
-// carries a dot, the result lands below the real version rather than above it,
-// which misses a purge rather than causing a wrong one.
-func upstreamVersion(repoVer string) string {
-	dash := strings.LastIndex(repoVer, "-")
-	if dash < 0 {
-		return repoVer
-	}
-	pkgrel := repoVer[dash+1:]
-	dot := strings.LastIndex(pkgrel, ".")
-	if dot < 0 {
-		return repoVer
-	}
-	return repoVer[:dash+1] + pkgrel[:dot]
-}
-
-// pkgRel returns the pkgrel component of a full version. A version carrying no
-// dash yields the whole string, which splitPkgRel reads as having no build
-// number.
-func pkgRel(version string) string {
-	return version[strings.LastIndex(version, "-")+1:]
-}
-
-// splitPkgRel reads the build number off a pkgrel using the same rule as
-// upstreamVersion, the last dot-separated component. Upstream pkgrels carry a
-// dot of their own often enough that the trailing component cannot be assumed to
-// be ours. A pkgrel without one reports 0, below every number increasePkgRel
-// hands out.
-func splitPkgRel(pkgrel string) (base string, buildNo int, err error) {
-	dot := strings.LastIndex(pkgrel, ".")
-	if dot < 0 {
-		return pkgrel, 0, nil
-	}
-
-	buildNo, err = strconv.Atoi(pkgrel[dot+1:])
-	if err != nil {
-		return "", 0, fmt.Errorf("error while reading buildNo from pkgrel %q: %w", pkgrel, err)
-	}
-
-	return pkgrel[:dot], buildNo, nil
 }
 
 func initALPM(root, dbpath, confFile string) (*alpm.Handle, error) {
@@ -1080,7 +920,7 @@ func setupMakepkg(workDir, march string, makej int, flags map[string]any) error 
 
 	// read makepkg conf.d: the drop-ins devtools pairs with makepkgConf, not the
 	// host's pacman-owned /etc/makepkg.conf.d, which can differ (e.g. rust.conf)
-	makepkgConfExt, err := Glob(filepath.Join(makepkgConfExt, "*.conf"))
+	makepkgConfExt, err := glob.Glob(filepath.Join(makepkgConfExt, "*.conf"))
 	if err != nil {
 		return err
 	}
@@ -1227,65 +1067,6 @@ func Replace[T comparable](arr []T, replace, with T) []T {
 	return arr
 }
 
-// Glob is filepath.Glob with ** for any number of directories.
-func Glob(pattern string) ([]string, error) {
-	if !strings.Contains(pattern, "**") {
-		return filepath.Glob(pattern)
-	}
-	return Globs(strings.Split(pattern, "**")).Expand()
-}
-
-func (globs Globs) Expand() ([]string, error) {
-	var matches = []string{""}
-	for _, g := range globs {
-		var hits []string
-		var hitMap = map[string]bool{}
-		for _, match := range matches {
-			paths, err := filepath.Glob(match + g)
-			if err != nil {
-				return nil, err
-			}
-			for _, path := range paths {
-				err = filepath.WalkDir(path, func(path string, _ os.DirEntry, err error) error {
-					if err != nil {
-						return fs.SkipDir
-					}
-					if _, ok := hitMap[path]; !ok {
-						hits = append(hits, path)
-						hitMap[path] = true
-					}
-					return nil
-				})
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		matches = hits
-	}
-
-	if globs == nil && len(matches) > 0 && matches[0] == "" {
-		matches = matches[1:]
-	}
-
-	return matches, nil
-}
-
-// MatchGlobList reports whether target matches one of the patterns.
-func MatchGlobList(target string, globs []string) bool {
-	for _, lGlob := range globs {
-		tGlob, err := glob.Compile(lGlob)
-		if err != nil {
-			log.Warningf("failed to compile glob %s: %v", lGlob, err)
-			return false
-		}
-		if tGlob.Match(target) {
-			return true
-		}
-	}
-	return false
-}
-
 func Copy(srcPath, dstPath string) (err error) {
 	r, err := os.Open(srcPath)
 	if err != nil {
@@ -1308,224 +1089,4 @@ func Copy(srcPath, dstPath string) (err error) {
 
 	_, err = io.Copy(w, r)
 	return err
-}
-
-func getDescendantPIDs(rootPID int) ([]int, error) {
-	// children is keyed by parent so the walk below is O(processes) instead of
-	// re-scanning every process once per descendant found
-	children := map[int][]int{}
-	var descendants []int
-
-	procEntries, err := os.ReadDir("/proc")
-	if err != nil {
-		return nil, err
-	}
-
-	for _, entry := range procEntries {
-		if !entry.IsDir() || entry.Name()[0] < '0' || entry.Name()[0] > '9' {
-			continue
-		}
-		pidStr := entry.Name()
-		pid, err := strconv.Atoi(pidStr)
-		if err != nil {
-			continue
-		}
-
-		statusPath := filepath.Join("/proc", pidStr, "status")
-		data, err := os.ReadFile(statusPath)
-		if err != nil {
-			continue
-		}
-
-		for line := range strings.SplitSeq(string(data), "\n") {
-			if strings.HasPrefix(line, "PPid:") {
-				fields := strings.Fields(line)
-				if len(fields) == 2 {
-					ppid, _ := strconv.Atoi(fields[1])
-					children[ppid] = append(children[ppid], pid)
-				}
-			}
-		}
-	}
-
-	// copied rather than aliased: the walk appends to queue, which would otherwise
-	// write into the map's own backing array
-	queue := append([]int(nil), children[rootPID]...)
-	for len(queue) > 0 {
-		pid := queue[len(queue)-1]
-		queue = queue[:len(queue)-1]
-		descendants = append(descendants, pid)
-		queue = append(queue, children[pid]...)
-	}
-
-	return descendants, nil
-}
-
-type MemStats struct {
-	RSS  int64
-	Swap int64
-}
-
-func getMemoryStats(pid int) (MemStats, error) {
-	statusPath := fmt.Sprintf("/proc/%d/status", pid)
-	data, err := os.ReadFile(statusPath)
-	if err != nil {
-		return MemStats{}, err
-	}
-
-	stats := MemStats{}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		if strings.HasPrefix(line, "VmRSS:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				kb, _ := strconv.ParseInt(fields[1], 10, 64)
-				stats.RSS = kb
-			}
-		}
-		if strings.HasPrefix(line, "VmSwap:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				kb, _ := strconv.ParseInt(fields[1], 10, 64)
-				stats.Swap = kb
-			}
-		}
-	}
-
-	return stats, nil
-}
-
-// clockTick is the kernel's USER_HZ, the unit of the CPU times in /proc/<pid>/stat.
-// Linux hardcodes this to 100 on every supported architecture. procfs knows the same
-// value but only exposes it for a process' own time, not for its reaped children.
-const clockTick = 100
-
-// getCPUTime returns the CPU time consumed by pid, including the time of the children
-// it has already reaped. Counting reaped children is what keeps the sum over a process
-// tree non-decreasing as build steps come and go: when a process is reaped its time
-// moves into its parent's cutime/cstime rather than disappearing.
-func getCPUTime(pid int) (time.Duration, error) {
-	proc, err := procfs.NewProc(pid)
-	if err != nil {
-		return 0, err
-	}
-
-	stat, err := proc.Stat()
-	if err != nil {
-		return 0, err
-	}
-
-	ticks := int64(stat.UTime) + int64(stat.STime) + int64(stat.CUTime) + int64(stat.CSTime) //nolint:gosec
-	return time.Duration(ticks) * time.Second / clockTick, nil
-}
-
-// cgroupRoot is where the unified cgroup hierarchy is mounted.
-const cgroupRoot = "/sys/fs/cgroup"
-
-// getCgroup returns the unified cgroup pid is in, or "" on a host without one.
-func getCgroup(pid int) (string, error) {
-	proc, err := procfs.NewProc(pid)
-	if err != nil {
-		return "", err
-	}
-
-	cgroups, err := proc.Cgroups()
-	if err != nil {
-		return "", err
-	}
-
-	for _, cgroup := range cgroups {
-		if cgroup.HierarchyID == 0 {
-			return cgroup.Path, nil
-		}
-	}
-
-	return "", nil
-}
-
-// getCgroupMemory returns the memory charged to a cgroup (anonymous, tmpfs and swap,
-// in kB). Page cache is left out, since the kernel drops it under pressure.
-func getCgroupMemory(root, cgroup string) (int64, error) {
-	dir := filepath.Join(root, cgroup)
-	stat, err := os.ReadFile(filepath.Join(dir, "memory.stat"))
-	if err != nil {
-		return 0, err
-	}
-
-	swap, err := os.ReadFile(filepath.Join(dir, "memory.swap.current"))
-	if err != nil {
-		return 0, err
-	}
-
-	total, err := strconv.ParseInt(strings.TrimSpace(string(swap)), 10, 64)
-	if err != nil {
-		return 0, err
-	}
-
-	for line := range strings.SplitSeq(string(stat), "\n") {
-		key, value, _ := strings.Cut(line, " ")
-		if key != "anon" && key != "shmem" {
-			continue
-		}
-
-		n, err := strconv.ParseInt(value, 10, 64)
-		if err != nil {
-			return 0, err
-		}
-		total += n
-	}
-
-	return total / int64(datasize.KB), nil
-}
-
-// treeMemory returns the memory of a process tree, given the summed RSS+swap of its
-// processes per cgroup and the cgroup ALHP itself runs in.
-//
-// The sum counts a shared page once per process, so it can exceed what the host has.
-// The cgroup systemd-nspawn creates for a build counts it once and replaces the sum.
-// ALHP's cgroup and the root hold more than the build, so processes in those (sudo,
-// makechrootpkg) keep the sum, as does a cgroup whose memory can't be read.
-func treeMemory(resident map[string]int64, own string, charged func(cgroup string) (int64, error)) int64 {
-	var memory int64
-	for cgroup, sum := range resident {
-		if cgroup != own && cgroup != "" && cgroup != "/" {
-			if m, err := charged(cgroup); err == nil {
-				sum = m
-			}
-		}
-		memory += sum
-	}
-
-	return memory
-}
-
-// sampleProcessTree returns the memory (swap included, in kB) and CPU time of rootPID
-// and all its descendants. A process that vanished mid-sample contributes nothing.
-func sampleProcessTree(rootPID int) (memory int64, cpu time.Duration) {
-	descendants, err := getDescendantPIDs(rootPID)
-	if err != nil {
-		log.Errorf("failed to get descendants: %v", err)
-	}
-
-	resident := make(map[string]int64)
-	for _, pid := range append(descendants, rootPID) {
-		// cgroup before memory: a process that exits between the two reads adds nothing
-		if cgroup, err := getCgroup(pid); err == nil {
-			if stats, err := getMemoryStats(pid); err == nil {
-				resident[cgroup] += stats.RSS + stats.Swap
-			}
-		}
-
-		if t, err := getCPUTime(pid); err == nil {
-			cpu += t
-		}
-	}
-
-	own, err := getCgroup(os.Getpid())
-	if err != nil {
-		log.Errorf("failed to get own cgroup: %v", err)
-	}
-
-	return treeMemory(resident, own, func(cgroup string) (int64, error) {
-		return getCgroupMemory(cgroupRoot, cgroup)
-	}), cpu
 }

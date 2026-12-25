@@ -4,23 +4,30 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
 	"github.com/Jguer/go-alpm/v2"
 	"github.com/Morganamilo/go-srcinfo"
 	"github.com/c2h5oh/datasize"
 	"github.com/google/uuid"
 	treecopy "github.com/otiai10/copy"
 	log "github.com/sirupsen/logrus"
-	"io"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"slices"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
-	"strconv"
-	"strings"
-	"syscall"
-	"time"
+	"somegit.dev/ALHP/ALHP.GO/internal/glob"
+	"somegit.dev/ALHP/ALHP.GO/internal/kernelrelease"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
+	"somegit.dev/ALHP/ALHP.GO/internal/proc"
+	"somegit.dev/ALHP/ALHP.GO/internal/soname"
 )
 
 // Skip reasons surfaced from the build pipeline. Hoisted so the same string
@@ -31,8 +38,6 @@ const (
 	upstreamDefaultGitBranch = "main"
 	// archAny is the arch of packages that are not architecture specific.
 	archAny = "any"
-	// debugSuffix marks the pkgname of a package carrying debug symbols.
-	debugSuffix = "-debug"
 	// SkipReasonSonameMismatch prefixes the reason of a build we refused to
 	// publish because it links a soname the repos no longer carry.
 	SkipReasonSonameMismatch = "soname mismatch: "
@@ -135,7 +140,7 @@ func (p *ProtoPackage) isEligible(ctx context.Context) bool {
 		p.DBPackage.SkipReason = SkipReasonAnyArch
 		p.DBPackage.Status = dbpackage.StatusSkipped
 		skipping = true
-	case MatchGlobList(p.Pkgbase, conf.Blacklist.Packages):
+	case glob.MatchGlobList(p.Pkgbase, conf.Blacklist.Packages):
 		log.Debugf("skipped %s: package on no-build list", p.Pkgbase)
 		p.DBPackage.SkipReason = "blacklisted"
 		p.DBPackage.Status = dbpackage.StatusSkipped
@@ -231,7 +236,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 
 		return time.Since(start), fmt.Errorf("error generating srcinfo: %w", err)
 	}
-	p.Version = constructVersion(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
+	p.Version = pkgver.Construct(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
 	// the .SRCINFO this came from is fetched over HTTP and is not linted by makepkg;
 	// the version becomes a directory name that helpers running as root are handed
 	if err := checkMetaName("version", p.Version); err != nil {
@@ -251,7 +256,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	// against packages only staging carries and hand users a dependency they
 	// cannot install. Guarded on UseLatest: from the pinned tag, being ahead of
 	// the mirror is just state.git having moved before the mirror synced.
-	if p.UseLatest && p.SyncPkg != nil && aheadOfUpstream(p.Version, p.State.PkgVer, p.SyncPkg.Version()) {
+	if p.UseLatest && p.SyncPkg != nil && pkgver.AheadOfUpstream(p.Version, p.State.PkgVer, p.SyncPkg.Version()) {
 		log.Infof("[P] skipping %s->%s->%s: %s has not released it yet (upstream repo: %s)",
 			p.FullRepo, p.Pkgbase, p.Version, upstreamDefaultGitBranch, p.SyncPkg.Version())
 		// Delayed, not skipped: this resolves itself once upstream promotes the
@@ -579,13 +584,13 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	// read error cannot disarm the housekeeping check for this package. Its
 	// marker stays with it, or a marked baseline would be relabelled.
 	sonames, sonamesFiles := p.DBPackage.Sonames, p.DBPackage.SonamesFiles
-	if scan, sErr := scanPackagesSonames(p.runtimePkgFiles()); sErr != nil {
+	if scan, sErr := soname.ScanPackages(p.runtimePkgFiles()); sErr != nil {
 		log.Warningf("[P] %s->%s error reading sonames: %v", p.FullRepo, p.Pkgbase, sErr)
 	} else {
 		// A plain error, so the queue purges the published kernel and users fall
 		// back to Arch's. Only the reason is stored as the log, since logHK
 		// requeues a failed build whose log matches a transient-error pattern.
-		if drift := unpinnedKernelReleases(scan.KernelReleases, pkgRel(p.Version)); len(drift) > 0 {
+		if drift := kernelrelease.Unpinned(scan.KernelReleases, pkgver.PkgRel(p.Version)); len(drift) > 0 {
 			reason := fmt.Sprintf("kernel release %s carries our build number, prebuilt modules cannot load on it",
 				strings.Join(drift, ", "))
 			log.Warningf("[P] discarding %s->%s->%s: %s", p.FullRepo, p.Pkgbase, p.Version, reason)
@@ -600,14 +605,14 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 
 		buildManager.alpmMutex.Lock()
 		index := p.level.provided()
-		stale, staleErr := staleAgainstDeps(scan, p.srcinfoDepends(), p.level.handle(), index)
+		stale, staleErr := soname.StaleAgainstDeps(scan, p.srcinfoDepends(), p.level.handle(), index)
 		buildManager.alpmMutex.Unlock()
 
 		switch {
 		case staleErr != nil:
 			log.Warningf("[P] %s->%s error resolving sonames: %v", p.FullRepo, p.Pkgbase, staleErr)
 		case len(stale) > 0:
-			reason := SkipReasonSonameMismatch + mismatchStrings(stale)
+			reason := SkipReasonSonameMismatch + soname.MismatchStrings(stale)
 			log.Warningf("[P] discarding %s->%s->%s: %s", p.FullRepo, p.Pkgbase, p.Version, reason)
 			if err := p.discardArtifacts(); err != nil {
 				return time.Since(start), fmt.Errorf("error discarding artifacts: %w", err)
@@ -627,7 +632,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 			p.DBPackage.Update().SetStatus(status).SetSkipReason(reason).ExecX(ctx)
 			return time.Since(start), ErrorNotEligible
 		default:
-			sonames, sonamesFiles = index.baseline(scan)
+			sonames, sonamesFiles = index.Baseline(scan)
 		}
 	}
 
@@ -726,7 +731,7 @@ func (p *ProtoPackage) runtimePkgFiles() []string {
 	for _, file := range p.PkgFiles {
 		// an unreadable archive stays in, so the scan reports it instead of
 		// this loop hiding it
-		if isDebug, err := Package(file).IsDebug(); err == nil && isDebug {
+		if isDebug, err := pkgfile.Package(file).IsDebug(); err == nil && isDebug {
 			continue
 		}
 		files = append(files, file)
@@ -894,7 +899,7 @@ func (p *ProtoPackage) repoVersion() (string, error) {
 //
 // p.Version still carries upstream's pkgrel here, increasePkgRel has not run.
 func (p *ProtoPackage) nextBuildNo() (buildNo int, maxVersionBase string, err error) {
-	_, upstreamBuildNo, err := splitPkgRel(p.Srcinfo.Pkgrel)
+	_, upstreamBuildNo, err := pkgver.SplitPkgRel(p.Srcinfo.Pkgrel)
 	if err != nil {
 		return 0, "", err
 	}
@@ -903,7 +908,7 @@ func (p *ProtoPackage) nextBuildNo() (buildNo int, maxVersionBase string, err er
 	if p.stableRow != nil {
 		stable = buildCounter{base: p.stableRow.MaxVersionBase, no: p.stableRow.BuildNo}
 	}
-	buildNo, maxVersionBase = levelBuildNo(upstreamVersion(p.Version), upstreamBuildNo,
+	buildNo, maxVersionBase = levelBuildNo(pkgver.Upstream(p.Version), upstreamBuildNo,
 		buildCounter{base: p.DBPackage.MaxVersionBase, no: p.DBPackage.BuildNo}, stable)
 	return buildNo, maxVersionBase, nil
 }
@@ -939,7 +944,7 @@ func levelBuildNo(versionBase string, upstreamBuildNo int, own, stable buildCoun
 // build publishes under build number buildNo. buildNo is the trailing pkgrel
 // component verbatim, so it has to clear any build number upstream's own pkgrel
 // carries; nextBuildNo is what guarantees that. A kernel PKGBUILD keeps
-// upstream's pkgrel in its release, see pinKernelRelease.
+// upstream's pkgrel in its release, see kernelrelease.Pin.
 func (p *ProtoPackage) increasePkgRel(ctx context.Context, buildNo int) error {
 	if p.Srcinfo == nil {
 		err := p.genSrcinfo(ctx)
@@ -949,13 +954,13 @@ func (p *ProtoPackage) increasePkgRel(ctx context.Context, buildNo int) error {
 	}
 
 	if p.Version == "" {
-		p.Version = constructVersion(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
+		p.Version = pkgver.Construct(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
 		if err := checkMetaName("version", p.Version); err != nil {
 			return err
 		}
 	}
 
-	pkgRelBase, upstreamBuildNo, err := splitPkgRel(p.Srcinfo.Pkgrel)
+	pkgRelBase, upstreamBuildNo, err := pkgver.SplitPkgRel(p.Srcinfo.Pkgrel)
 	if err != nil {
 		return err
 	}
@@ -982,7 +987,7 @@ func (p *ProtoPackage) increasePkgRel(ctx context.Context, buildNo int) error {
 	}
 
 	nStr := rePkgRel.ReplaceAllLiteralString(string(fStr), "pkgrel="+newPkgRel)
-	nStr, pinned, err := pinKernelRelease(nStr, p.Srcinfo.Pkgrel)
+	nStr, pinned, err := kernelrelease.Pin(nStr, p.Srcinfo.Pkgrel)
 	if err != nil {
 		return fmt.Errorf("error pinning kernel release: %w", err)
 	}
@@ -1093,7 +1098,7 @@ func recvKeys(ctx context.Context, keyserver string, keys []string) error {
 
 	cmd := exec.CommandContext(ctx, "gpg", args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = killProcessGroup(cmd)
+	cmd.Cancel = proc.KillGroup(cmd)
 	cmd.WaitDelay = time.Second
 
 	res, err := cmd.CombinedOutput()
@@ -1224,7 +1229,7 @@ func (p *ProtoPackage) GitVersion(h *alpm.Handle) (string, error) {
 		return "", errors.New("invalid arguments")
 	}
 
-	stateFiles, _ := Glob(filepath.Join(conf.Basedir.Work, stateDir, "**/"+p.Pkgbase))
+	stateFiles, _ := glob.Glob(filepath.Join(conf.Basedir.Work, stateDir, "**/"+p.Pkgbase))
 
 	fStateFiles := depStateFiles(stateFiles, p.level)
 
@@ -1316,7 +1321,7 @@ func printSrcinfo(ctx context.Context, pkgbuild string) (*srcinfo.Srcinfo, error
 	// killing the direct child alone leaves those behind on every deadline, one
 	// leak per attempt for a package that is retried every cycle
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = killProcessGroup(cmd)
+	cmd.Cancel = proc.KillGroup(cmd)
 	// a child still holding the pipe must not outlive the deadline, since
 	// CombinedOutput waits on the pipe rather than on the process
 	cmd.WaitDelay = time.Second
@@ -1373,7 +1378,7 @@ func (p *ProtoPackage) findPkgFiles() error {
 	var fPkg []string
 	for _, file := range pkgs {
 		if !file.IsDir() && !strings.HasSuffix(file.Name(), ".sig") {
-			matches := rePkgFile.FindStringSubmatch(file.Name())
+			matches := pkgfile.FileName.FindStringSubmatch(file.Name())
 
 			if len(matches) > 1 && Contains(realPkgs, matches[1]) {
 				fPkg = append(fPkg, filepath.Join(dir, file.Name()))
@@ -1501,7 +1506,7 @@ func (p *ProtoPackage) metricRepo() string {
 // of its failed source downloads. From the srcinfo, because p.Version carries a
 // new build number on every attempt and would never reach the limit.
 func (p *ProtoPackage) sourceKey() string {
-	return p.metricRepo() + "/" + p.Pkgbase + "/" + constructVersion(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
+	return p.metricRepo() + "/" + p.Pkgbase + "/" + pkgver.Construct(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
 }
 
 func (p *ProtoPackage) IsBuilt() (bool, error) {

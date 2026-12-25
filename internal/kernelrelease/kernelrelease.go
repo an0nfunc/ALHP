@@ -1,4 +1,6 @@
-package main
+// Package kernelrelease gives a rebuilt kernel the same release string as Arch's,
+// so modules built elsewhere still load.
+package kernelrelease
 
 import (
 	"fmt"
@@ -24,16 +26,15 @@ var (
 	rePkgrelRef       = regexp.MustCompile(`\$\{pkgrel\}|\$pkgrel\b`)
 	reKbuildBuildHost = regexp.MustCompile(`(?m)^(\s*(?:export\s+)?KBUILD_BUILD_HOST=).*$`)
 	reUpstreamPkgrel  = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
-	reKernelImage     = regexp.MustCompile(`^usr/lib/modules/([^/]+)/vmlinuz$`)
 )
 
-// pinKernelRelease returns pkgbuild with upstreamPkgrel substituted for
+// Pin returns pkgbuild with upstreamPkgrel substituted for
 // $pkgrel and ${pkgrel} on every line that names a localversion file, and
 // with KBUILD_BUILD_HOST set to kernelBuildHost. pinned reports whether a
 // localversion line was rewritten; when none was, out equals pkgbuild.
 // It errors when a line qualifies but upstreamPkgrel is not
 // integer[.integer].
-func pinKernelRelease(pkgbuild, upstreamPkgrel string) (out string, pinned bool, err error) {
+func Pin(pkgbuild, upstreamPkgrel string) (out string, pinned bool, err error) {
 	lines := strings.Split(pkgbuild, "\n")
 	for i, line := range lines {
 		if !strings.Contains(line, "localversion") || !rePkgrelRef.MatchString(line) {
@@ -54,9 +55,9 @@ func pinKernelRelease(pkgbuild, upstreamPkgrel string) (out string, pinned bool,
 	return out, true, nil
 }
 
-// unpinnedKernelReleases returns, sorted, the releases that carry
+// Unpinned returns, sorted, the releases that carry
 // buildPkgrel as a hyphen-delimited component.
-func unpinnedKernelReleases(releases map[string]struct{}, buildPkgrel string) []string {
+func Unpinned(releases map[string]struct{}, buildPkgrel string) []string {
 	var drift []string
 	for release := range releases {
 		if slices.Contains(strings.Split(release, "-"), buildPkgrel) {

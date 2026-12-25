@@ -13,6 +13,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 // estimatePkg is a queued package with a recorded peak and build time; 0 leaves
@@ -37,7 +38,7 @@ func TestQueueEstimateEnd(t *testing.T) { //nolint:paralleltest
 
 	now := time.Unix(1_792_320_000, 0)
 	pkg := func(name string, gb int, took time.Duration) *ProtoPackage {
-		return estimatePkg(name, testMarchV3, datasize.ByteSize(gb)*datasize.GB, took) //nolint:gosec
+		return estimatePkg(name, testkit.MarchV3, datasize.ByteSize(gb)*datasize.GB, took) //nolint:gosec
 	}
 	tests := []struct {
 		name     string
@@ -59,10 +60,10 @@ func TestQueueEstimateEnd(t *testing.T) { //nolint:paralleltest
 			[]*ProtoPackage{pkg("a", 0, time.Hour), pkg("b", 0, time.Hour), pkg("c", 0, time.Hour), pkg("d", 1, time.Hour)},
 			time.Time{}, 2 * time.Hour},
 		{"unknown builds of one package run one by one",
-			[]*ProtoPackage{estimatePkg("a", testMarchV2, 0, time.Hour), estimatePkg("a", testMarchV3, 0, time.Hour)},
+			[]*ProtoPackage{estimatePkg("a", testkit.MarchV2, 0, time.Hour), estimatePkg("a", testkit.MarchV3, 0, time.Hour)},
 			time.Time{}, 2 * time.Hour},
 		{"builds of one package overlap",
-			[]*ProtoPackage{estimatePkg("a", testMarchV2, datasize.GB, time.Hour), estimatePkg("a", testMarchV3, datasize.GB, time.Hour)},
+			[]*ProtoPackage{estimatePkg("a", testkit.MarchV2, datasize.GB, time.Hour), estimatePkg("a", testkit.MarchV3, datasize.GB, time.Hour)},
 			time.Time{}, time.Hour},
 		{"but not for the same march",
 			[]*ProtoPackage{pkg("a", 1, time.Hour), pkg("a", 1, time.Hour)}, time.Time{}, 2 * time.Hour},
@@ -88,9 +89,9 @@ func TestQueueEstimateFollowsBuilds(t *testing.T) { //nolint:paralleltest
 	conf.Build.MemoryLimit = 50 * datasize.GB
 
 	now := time.Unix(1_792_320_000, 0)
-	v2 := estimatePkg("a", testMarchV2, 40*datasize.GB, time.Hour)
-	v3 := estimatePkg("a", testMarchV3, 40*datasize.GB, time.Hour)
-	v4 := estimatePkg("a", testMarchV4, 40*datasize.GB, time.Hour)
+	v2 := estimatePkg("a", testkit.MarchV2, 40*datasize.GB, time.Hour)
+	v3 := estimatePkg("a", testkit.MarchV3, 40*datasize.GB, time.Hour)
+	v4 := estimatePkg("a", testkit.MarchV4, 40*datasize.GB, time.Hour)
 	e := newQueueEstimate([]*ProtoPackage{v2, v3, v4}, time.Time{})
 	check := func(step string, at, left time.Duration, running int, expected time.Duration) {
 		t.Helper()
@@ -167,8 +168,8 @@ func TestCycleReportsQueueEstimate(t *testing.T) { //nolint:paralleltest
 		return s
 	}
 
-	stable := estimatePkg("a", testMarchV3, datasize.GB, time.Hour)
-	held := estimatePkg("b", testMarchV3, datasize.GB, 0)
+	stable := estimatePkg("a", testkit.MarchV3, datasize.GB, time.Hour)
+	held := estimatePkg("b", testkit.MarchV3, datasize.GB, 0)
 	held.level = &level{name: levelTesting}
 	e := newQueueEstimate([]*ProtoPackage{stable, held}, time.Time{})
 	now := time.Now()
@@ -182,8 +183,8 @@ func TestCycleReportsQueueEstimate(t *testing.T) { //nolint:paralleltest
 		t.Errorf("estimated end %d, want an hour from %d", s.EstimatedEnd, now.Unix())
 	}
 	want := []cycleBuild{
-		{Pkgbase: "a", Repo: "extra-" + testMarchV3, Started: now.Unix(), Expected: 3600},
-		{Pkgbase: "b", Repo: "extra-" + testMarchV3, Level: levelTesting, Started: now.Unix()},
+		{Pkgbase: "a", Repo: "extra-" + testkit.MarchV3, Started: now.Unix(), Expected: 3600},
+		{Pkgbase: "b", Repo: "extra-" + testkit.MarchV3, Level: levelTesting, Started: now.Unix()},
 	}
 	if !slices.Equal(s.Builds, want) {
 		t.Errorf("builds %+v, want %+v", s.Builds, want)
@@ -212,8 +213,8 @@ func TestBuildQueueKeepsEstimate(t *testing.T) { //nolint:paralleltest
 		return errors.New("interrupted")
 	})
 
-	tooBig := estimatePkg("a", testMarchV3, 60*datasize.GB, time.Hour)
-	pkg := estimatePkg("b", testMarchV3, datasize.GB, time.Hour)
+	tooBig := estimatePkg("a", testkit.MarchV3, 60*datasize.GB, time.Hour)
+	pkg := estimatePkg("b", testkit.MarchV3, datasize.GB, time.Hour)
 	pkg.Version, pkg.State = verOldRel1, &StateInfo{TagVer: verOldRel1}
 	if err := b.buildQueue(ctx, []*ProtoPackage{tooBig, pkg}, up, time.Time{}); err != nil {
 		t.Fatal(err)

@@ -1,4 +1,4 @@
-package main
+package kernelrelease
 
 import (
 	"slices"
@@ -92,18 +92,18 @@ func TestPinKernelRelease(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, pinned, err := pinKernelRelease(tc.in, tc.pkgrel)
+			got, pinned, err := Pin(tc.in, tc.pkgrel)
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("pinKernelRelease(%q, %q): expected an error, got %q", tc.in, tc.pkgrel, got)
+					t.Fatalf("Pin(%q, %q): expected an error, got %q", tc.in, tc.pkgrel, got)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("pinKernelRelease(%q, %q): %v", tc.in, tc.pkgrel, err)
+				t.Fatalf("Pin(%q, %q): %v", tc.in, tc.pkgrel, err)
 			}
 			if got != tc.want || pinned != tc.pinned {
-				t.Errorf("pinKernelRelease(%q, %q) = %q, %v; want %q, %v", tc.in, tc.pkgrel, got, pinned, tc.want, tc.pinned)
+				t.Errorf("Pin(%q, %q) = %q, %v; want %q, %v", tc.in, tc.pkgrel, got, pinned, tc.want, tc.pinned)
 			}
 		})
 	}
@@ -137,8 +137,8 @@ func TestUnpinnedKernelReleases(t *testing.T) {
 				releases[r] = struct{}{}
 			}
 
-			if got := unpinnedKernelReleases(releases, tc.buildPkgrel); !slices.Equal(got, tc.want) {
-				t.Errorf("unpinnedKernelReleases(%v, %q) = %v, want %v", tc.releases, tc.buildPkgrel, got, tc.want)
+			if got := Unpinned(releases, tc.buildPkgrel); !slices.Equal(got, tc.want) {
+				t.Errorf("Unpinned(%v, %q) = %v, want %v", tc.releases, tc.buildPkgrel, got, tc.want)
 			}
 		})
 	}

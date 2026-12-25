@@ -8,13 +8,16 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 // pkgnames and files reused across the cases below
 const (
-	pkgNix    = "nix"
-	fileNix   = "nix-2.35.1-2.1-x86_64.pkg.tar.zst"
-	fileOther = "other-1.0-1.1-x86_64.pkg.tar.zst"
+	pkgNix  = "nix"
+	fileNix = "nix-2.35.1-2.1-x86_64.pkg.tar.zst"
 )
 
 func diskState(files ...string) (diskFiles map[string]struct{}, diskByName map[string]string) {
@@ -22,7 +25,7 @@ func diskState(files ...string) (diskFiles map[string]struct{}, diskByName map[s
 	diskByName = make(map[string]string, len(files))
 	for _, f := range files {
 		diskFiles[f] = struct{}{}
-		diskByName[Package(f).Name()] = f
+		diskByName[pkgfile.Package(f).Name()] = f
 	}
 	return diskFiles, diskByName
 }
@@ -59,15 +62,15 @@ func TestDiffRepoDB(t *testing.T) {
 		{
 			// the real multilib-x86-64-v2 case: package invisible to clients
 			name:      "on disk but absent from db",
-			listed:    map[string]string{"other": fileOther},
-			files:     []string{fileOther, "cmucl-21e-1.2-x86_64.pkg.tar.zst"},
+			listed:    map[string]string{"other": testkit.OtherFile},
+			files:     []string{testkit.OtherFile, "cmucl-21e-1.2-x86_64.pkg.tar.zst"},
 			wantReadd: []string{"cmucl-21e-1.2-x86_64.pkg.tar.zst"},
 		},
 		{
 			name:        "db entry with no package at all",
 			listed:      map[string]string{"gone": "gone-1.0-1.1-x86_64.pkg.tar.zst"},
-			files:       []string{fileOther},
-			wantReadd:   []string{fileOther},
+			files:       []string{testkit.OtherFile},
+			wantReadd:   []string{testkit.OtherFile},
 			wantRemove:  []string{"gone"},
 			wantOrphans: []string{"gone"},
 		},
@@ -140,42 +143,6 @@ func TestDiffRepoDB(t *testing.T) {
 	}
 }
 
-// descEntry renders one desc file the way repo-add writes it. An empty base
-// leaves %BASE% out.
-func descEntry(filename, name, base, version string) string {
-	out := "%FILENAME%\n" + filename + "\n\n%NAME%\n" + name + "\n\n"
-	if base != "" {
-		out += "%BASE%\n" + base + "\n\n"
-	}
-	return out + "%VERSION%\n" + version + "\n\n%DEPENDS%\nglibc\n\n"
-}
-
-func TestParseRepoDBListing(t *testing.T) {
-	t.Parallel()
-
-	const fullRepo = "extra-x86-64-v3"
-	out := descEntry("qt6-base-6.10.1-1.1-x86_64.pkg.tar.zst", "qt6-base", "qt6-base", "6.10.1-1.1") +
-		descEntry("qt6-xcb-private-headers-6.10.1-1.1-x86_64.pkg.tar.zst", "qt6-xcb-private-headers", "qt6-base", "6.10.1-1.1") +
-		descEntry(fileOther, "other", "", "1.0-1.1") +
-		descEntry("ldc-3:1.42.0-1.1-x86_64.pkg.tar.zst", "ldc", "ldc", "3:1.42.0-1.1")
-
-	want := []listedPkg{
-		{Name: "qt6-base", Base: "qt6-base", Version: "6.10.1-1.1",
-			Filename: "qt6-base-6.10.1-1.1-x86_64.pkg.tar.zst", FullRepo: fullRepo},
-		{Name: "qt6-xcb-private-headers", Base: "qt6-base", Version: "6.10.1-1.1",
-			Filename: "qt6-xcb-private-headers-6.10.1-1.1-x86_64.pkg.tar.zst", FullRepo: fullRepo},
-		{Name: "other", Base: "other", Version: "1.0-1.1", Filename: fileOther, FullRepo: fullRepo},
-		{Name: "ldc", Base: "ldc", Version: "3:1.42.0-1.1",
-			Filename: "ldc-3:1.42.0-1.1-x86_64.pkg.tar.zst", FullRepo: fullRepo},
-	}
-	if got := parseRepoDBListing(out, fullRepo); !slices.Equal(got, want) {
-		t.Errorf("got %+v\nwant %+v", got, want)
-	}
-	if got := parseRepoDBListing("", fullRepo); len(got) != 0 {
-		t.Errorf("empty input: got %+v", got)
-	}
-}
-
 // withRepoConf points conf at a temporary repo dir. Callers must not run in
 // parallel with each other.
 func withRepoConf(t *testing.T, repos ...string) {
@@ -225,7 +192,7 @@ func writeRepoDBRaw(t *testing.T, fullRepo string, content []byte) {
 	}
 }
 
-func listingNames(pkgs []listedPkg) []string {
+func listingNames(pkgs []repodb.Entry) []string {
 	out := make([]string, 0, len(pkgs))
 	for _, p := range pkgs {
 		out = append(out, p.FullRepo+"/"+p.Name)
@@ -238,8 +205,8 @@ func listingNames(pkgs []listedPkg) []string {
 func TestReadRepoListing(t *testing.T) { //nolint:paralleltest
 	const fullRepo = "core-x86-64-v3"
 	twoPkgs := map[string]string{
-		"nettle-3.10-1.1": descEntry("nettle-3.10-1.1-x86_64.pkg.tar.zst", "nettle", "nettle", "3.10-1.1"),
-		"gmp-6.3.0-2.1":   descEntry("gmp-6.3.0-2.1-x86_64.pkg.tar.zst", "gmp", "gmp", "6.3.0-2.1"),
+		"nettle-3.10-1.1": testkit.DescEntry("nettle-3.10-1.1-x86_64.pkg.tar.zst", "nettle", "nettle", "3.10-1.1"),
+		"gmp-6.3.0-2.1":   testkit.DescEntry("gmp-6.3.0-2.1-x86_64.pkg.tar.zst", "gmp", "gmp", "6.3.0-2.1"),
 	}
 
 	for _, tc := range []struct {
@@ -291,12 +258,12 @@ func TestReadRepoListing(t *testing.T) { //nolint:paralleltest
 func TestReadMarchListing(t *testing.T) { //nolint:paralleltest
 	const (
 		base = "qt6-base"
-		core = "core-" + testMarchV3
-		ext  = "extra-" + testMarchV3
+		core = "core-" + testkit.MarchV3
+		ext  = "extra-" + testkit.MarchV3
 	)
 	splitPkgs := map[string]string{
-		"qt6-base-6.10.1-1.1": descEntry("qt6-base-6.10.1-1.1-x86_64.pkg.tar.zst", base, base, "6.10.1-1.1"),
-		"qt6-xcb-private-headers-6.10.1-1.1": descEntry("qt6-xcb-private-headers-6.10.1-1.1-x86_64.pkg.tar.zst",
+		"qt6-base-6.10.1-1.1": testkit.DescEntry("qt6-base-6.10.1-1.1-x86_64.pkg.tar.zst", base, base, "6.10.1-1.1"),
+		"qt6-xcb-private-headers-6.10.1-1.1": testkit.DescEntry("qt6-xcb-private-headers-6.10.1-1.1-x86_64.pkg.tar.zst",
 			"qt6-xcb-private-headers", base, "6.10.1-1.1"),
 	}
 
@@ -314,7 +281,7 @@ func TestReadMarchListing(t *testing.T) { //nolint:paralleltest
 		{
 			name: "pkgbase in two repos",
 			dbs: map[string]map[string]string{
-				core: {"qt6-base-6.10.0-1.1": descEntry("qt6-base-6.10.0-1.1-x86_64.pkg.tar.zst", base, base, "6.10.0-1.1")},
+				core: {"qt6-base-6.10.0-1.1": testkit.DescEntry("qt6-base-6.10.0-1.1-x86_64.pkg.tar.zst", base, base, "6.10.0-1.1")},
 				ext:  splitPkgs,
 			},
 			want: []string{core + "/qt6-base", ext + "/qt6-base", ext + "/qt6-xcb-private-headers"},
@@ -333,7 +300,7 @@ func TestReadMarchListing(t *testing.T) { //nolint:paralleltest
 			writeRepoDBRaw(t, tc.corrupt, []byte("\x8f\x02corrupt"))
 		}
 
-		got, err := readMarchListing(t.Context(), testMarchV3)
+		got, err := readMarchListing(t.Context(), testkit.MarchV3)
 		if tc.corrupt != "" {
 			if err == nil {
 				t.Errorf("%s: got %v, want an error", tc.name, got)

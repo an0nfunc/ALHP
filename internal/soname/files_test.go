@@ -1,4 +1,4 @@
-package main
+package soname
 
 import (
 	"archive/tar"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/Jguer/go-alpm/v2"
 	"github.com/klauspost/compress/zstd"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 const (
@@ -56,7 +57,7 @@ func (e *syncEntry) desc() []byte {
 }
 
 // writeSyncArchive writes members as a sync DB tarball compressed with codec.
-func writeSyncArchive(t *testing.T, path string, members []tarMember, codec string) {
+func writeSyncArchive(t *testing.T, path string, members []testkit.TarMember, codec string) {
 	t.Helper()
 
 	f, err := os.Create(path)
@@ -99,19 +100,19 @@ func writeSyncArchive(t *testing.T, path string, members []tarMember, codec stri
 func writeFilesDB(t *testing.T, path string, entries []syncEntry, codec string) {
 	t.Helper()
 
-	members := make([]tarMember, 0, 2*len(entries))
+	members := make([]testkit.TarMember, 0, 2*len(entries))
 	for _, e := range entries {
 		files := "%FILES%\n" + strings.Join(e.Files, "\n") + "\n"
 		members = append(members,
-			tarMember{Name: e.dir() + "/desc", Content: e.desc()},
-			tarMember{Name: e.dir() + "/files", Content: []byte(files)})
+			testkit.TarMember{Name: e.dir() + "/desc", Content: e.desc()},
+			testkit.TarMember{Name: e.dir() + "/files", Content: []byte(files)})
 	}
 	writeSyncArchive(t, path, members, codec)
 }
 
 // testSyncIndex lays out a dbpath whose .db and .files agree, opens a handle on
 // it and builds the soname index through the production path.
-func testSyncIndex(t *testing.T, dbs map[string][]syncEntry) (*alpm.Handle, sonameIndex) {
+func testSyncIndex(t *testing.T, dbs map[string][]syncEntry) (*alpm.Handle, Index) {
 	t.Helper()
 
 	root := t.TempDir()
@@ -121,9 +122,9 @@ func testSyncIndex(t *testing.T, dbs map[string][]syncEntry) (*alpm.Handle, sona
 		t.Fatal(err)
 	}
 	for name, entries := range dbs {
-		members := make([]tarMember, 0, len(entries))
+		members := make([]testkit.TarMember, 0, len(entries))
 		for _, e := range entries {
-			members = append(members, tarMember{Name: e.dir() + "/desc", Content: e.desc()})
+			members = append(members, testkit.TarMember{Name: e.dir() + "/desc", Content: e.desc()})
 		}
 		writeSyncArchive(t, filepath.Join(syncDir, name+".db"), members, codecGzip)
 		writeFilesDB(t, filepath.Join(syncDir, name+".files"), entries, codecGzip)
@@ -142,9 +143,9 @@ func testSyncIndex(t *testing.T, dbs map[string][]syncEntry) (*alpm.Handle, sona
 		}
 	}
 
-	idx, err := collectSonameIndex(h, syncDir, "test")
+	idx, err := CollectIndex(h, syncDir, "test")
 	if err != nil {
-		t.Fatalf("collectSonameIndex: %v", err)
+		t.Fatalf("CollectIndex: %v", err)
 	}
 	return h, idx
 }
@@ -164,14 +165,14 @@ func TestCollectFileSonames(t *testing.T) {
 		}},
 	}
 	core := []syncEntry{
-		{Name: depGlibc, Version: "2.42-1", Files: []string{"usr/lib/libc.so.6", "usr/lib/ld-linux-x86-64.so.2"}},
+		{Name: testkit.Glibc, Version: "2.42-1", Files: []string{"usr/lib/libc.so.6", "usr/lib/ld-linux-x86-64.so.2"}},
 	}
 	writeFilesDB(t, filepath.Join(syncDir, "extra.files"), extra, codecGzip)
 	writeFilesDB(t, filepath.Join(syncDir, "core.files"), core, codecZstd)
 
 	files, byPkg, err := collectFileSonames(syncDir, map[string]map[string]string{
-		testRepoExt: {pkgCmarkGfm: "0.29.0.gfm.13-1", pkgLib32Zlib: "1.3.1-2", pkgZstd: "1:1.5.6-1", "python-foo": "2-1"},
-		"core":      {depGlibc: "2.42-1"},
+		testkit.RepoExtra: {pkgCmarkGfm: "0.29.0.gfm.13-1", pkgLib32Zlib: "1.3.1-2", pkgZstd: "1:1.5.6-1", "python-foo": "2-1"},
+		"core":            {testkit.Glibc: "2.42-1"},
 	})
 	if err != nil {
 		t.Fatalf("collectFileSonames: %v", err)
@@ -181,18 +182,18 @@ func TestCollectFileSonames(t *testing.T) {
 		{Base: "libcmark-gfm.so", Bits: 64}: {"0.29.0.gfm.13": pkgCmarkGfm},
 		{Base: "libz.so", Bits: 32}:         {"1": pkgLib32Zlib, "1.3.1": pkgLib32Zlib},
 		{Base: "libzstd.so", Bits: 64}:      {"1": pkgZstd, "1.5.6": pkgZstd},
-		{Base: "libc.so", Bits: 64}:         {"6": depGlibc},
-		{Base: baseLdLinux, Bits: 64}:       {"2": depGlibc},
+		{Base: "libc.so", Bits: 64}:         {"6": testkit.Glibc},
+		{Base: baseLdLinux, Bits: 64}:       {"2": testkit.Glibc},
 	}
 	if !maps.EqualFunc(files, want, maps.Equal) {
 		t.Errorf("files = %v, want %v", files, want)
 	}
 
 	wantByPkg := map[string][]sonameKey{
-		pkgCmarkGfm:  {{Base: "libcmark-gfm.so", Bits: 64}},
-		pkgLib32Zlib: {{Base: "libz.so", Bits: 32}},
-		pkgZstd:      {{Base: "libzstd.so", Bits: 64}},
-		depGlibc:     {{Base: baseLdLinux, Bits: 64}, {Base: "libc.so", Bits: 64}},
+		pkgCmarkGfm:   {{Base: "libcmark-gfm.so", Bits: 64}},
+		pkgLib32Zlib:  {{Base: "libz.so", Bits: 32}},
+		pkgZstd:       {{Base: "libzstd.so", Bits: 64}},
+		testkit.Glibc: {{Base: baseLdLinux, Bits: 64}, {Base: "libc.so", Bits: 64}},
 	}
 	if !maps.EqualFunc(byPkg, wantByPkg, slices.Equal) {
 		t.Errorf("filesByPkg = %v, want %v", byPkg, wantByPkg)
@@ -206,10 +207,10 @@ func TestCollectFileSonamesSnapshotMismatch(t *testing.T) {
 
 	syncDir := t.TempDir()
 	writeFilesDB(t, filepath.Join(syncDir, "extra.files"), []syncEntry{
-		{Name: testPkgbase, Version: verFoo, Files: []string{fileLibfoo}},
+		{Name: testkit.Pkgbase, Version: verFoo, Files: []string{fileLibfoo}},
 	}, codecGzip)
 	writeFilesDB(t, filepath.Join(syncDir, "extra-testing.files"), []syncEntry{
-		{Name: testPkgbase, Version: verFoo, Files: []string{fileLibfoo}},
+		{Name: testkit.Pkgbase, Version: verFoo, Files: []string{fileLibfoo}},
 	}, codecGzip)
 
 	tests := []struct {
@@ -218,19 +219,19 @@ func TestCollectFileSonamesSnapshotMismatch(t *testing.T) {
 		wantErr    bool
 	}{
 		{"both in step", map[string]map[string]string{
-			testRepoExt: {testPkgbase: verFoo}, "extra-testing": {testPkgbase: verFoo},
+			testkit.RepoExtra: {testkit.Pkgbase: verFoo}, "extra-testing": {testkit.Pkgbase: verFoo},
 		}, false},
 		{"testing lags, stable in step", map[string]map[string]string{
-			testRepoExt: {testPkgbase: verFoo}, "extra-testing": {testPkgbase: "2-1"},
+			testkit.RepoExtra: {testkit.Pkgbase: verFoo}, "extra-testing": {testkit.Pkgbase: "2-1"},
 		}, true},
 		{"db carries a package the file list lacks", map[string]map[string]string{
-			testRepoExt: {testPkgbase: verFoo, "bar": verFoo},
+			testkit.RepoExtra: {testkit.Pkgbase: verFoo, "bar": verFoo},
 		}, true},
 		{"file list carries a package the db lacks", map[string]map[string]string{
-			testRepoExt: {},
+			testkit.RepoExtra: {},
 		}, true},
 		{"no file list for a registered db", map[string]map[string]string{
-			testRepoExt: {testPkgbase: verFoo}, "core": {},
+			testkit.RepoExtra: {testkit.Pkgbase: verFoo}, "core": {},
 		}, true},
 	}
 	for _, tt := range tests {
@@ -247,13 +248,13 @@ func TestSonameIndexCmarkGfmRegression(t *testing.T) {
 	t.Parallel()
 
 	cmark := func(gfm string) syncEntry {
-		return syncEntry{Name: pkgCmarkGfm, Version: "0.29.0.gfm." + gfm + "-1", Depends: []string{depGlibc}, Files: []string{
+		return syncEntry{Name: pkgCmarkGfm, Version: "0.29.0.gfm." + gfm + "-1", Depends: []string{testkit.Glibc}, Files: []string{
 			"usr/", "usr/lib/", "usr/lib/libcmark-gfm.so", "usr/lib/libcmark-gfm.so.0.29.0.gfm." + gfm,
 		}}
 	}
-	glibc := syncEntry{Name: depGlibc, Version: "2.42-1", Files: []string{"usr/lib/libc.so.6"}}
-	libmupdf := syncEntry{Name: pkgLibmupdf, Version: verMupdf, Depends: []string{pkgCmarkGfm, depGlibc}}
-	scan := &packageSonames{
+	glibc := syncEntry{Name: testkit.Glibc, Version: "2.42-1", Files: []string{"usr/lib/libc.so.6"}}
+	libmupdf := syncEntry{Name: pkgLibmupdf, Version: verMupdf, Depends: []string{pkgCmarkGfm, testkit.Glibc}}
+	scan := &Scan{
 		Needed: map[soname]struct{}{
 			{Name: soCmarkGfm13, Bits: 64}: {},
 			{Name: soLibc6, Bits: 64}:      {},
@@ -261,18 +262,18 @@ func TestSonameIndexCmarkGfmRegression(t *testing.T) {
 		Shipped: map[string]struct{}{},
 	}
 
-	_, before := testSyncIndex(t, map[string][]syncEntry{testRepoExt: {cmark("13"), glibc, libmupdf}})
-	if !before.complete {
+	_, before := testSyncIndex(t, map[string][]syncEntry{testkit.RepoExtra: {cmark("13"), glibc, libmupdf}})
+	if !before.Complete {
 		t.Fatal("index built from consistent .db and .files is not complete")
 	}
-	recorded, marked := before.baseline(scan)
+	recorded, marked := before.Baseline(scan)
 	if want := []string{"libc.so.6|64", soCmarkGfm13 + "|64"}; !slices.Equal(recorded, want) || !marked {
 		t.Fatalf("baseline = %v marked %v, want %v marked", recorded, marked, want)
 	}
 
-	h, after := testSyncIndex(t, map[string][]syncEntry{testRepoExt: {cmark("14"), glibc, libmupdf}})
+	h, after := testSyncIndex(t, map[string][]syncEntry{testkit.RepoExtra: {cmark("14"), glibc, libmupdf}})
 	if stale := staleRecorded(recorded, after.provided); len(stale) != 1 || stale[0].Needed.Name != soCmarkGfm13 {
-		t.Errorf("staleRecorded = %v, want %s", mismatchStrings(stale), soCmarkGfm13)
+		t.Errorf("staleRecorded = %v, want %s", MismatchStrings(stale), soCmarkGfm13)
 	}
 
 	scope := make(map[sonameKey]struct{})
@@ -280,15 +281,15 @@ func TestSonameIndexCmarkGfmRegression(t *testing.T) {
 		scope[key] = struct{}{}
 	}
 	if stale := staleInScope(scan, scope, after.provided); len(stale) != 1 {
-		t.Errorf("staleInScope = %v, want %s", mismatchStrings(stale), soCmarkGfm13)
+		t.Errorf("staleInScope = %v, want %s", MismatchStrings(stale), soCmarkGfm13)
 	}
 
-	stale, err := staleAgainstDeps(scan, []string{pkgCmarkGfm, depGlibc}, h, after)
+	stale, err := StaleAgainstDeps(scan, []string{pkgCmarkGfm, testkit.Glibc}, h, after)
 	if err != nil {
-		t.Fatalf("staleAgainstDeps: %v", err)
+		t.Fatalf("StaleAgainstDeps: %v", err)
 	}
 	if len(stale) != 1 || stale[0].Needed.Name != soCmarkGfm13 {
-		t.Errorf("staleAgainstDeps = %v, want %s", mismatchStrings(stale), soCmarkGfm13)
+		t.Errorf("StaleAgainstDeps = %v, want %s", MismatchStrings(stale), soCmarkGfm13)
 	}
 }
 
@@ -297,7 +298,7 @@ func TestSonameIndexCmarkGfmRegression(t *testing.T) {
 func TestStaleAgainstDepsSharedKey(t *testing.T) {
 	t.Parallel()
 
-	h, idx := testSyncIndex(t, map[string][]syncEntry{testRepoExt: {
+	h, idx := testSyncIndex(t, map[string][]syncEntry{testkit.RepoExtra: {
 		{Name: "jack2", Version: "1.9.22-1", Provides: []string{"libjack.so=0-64"}},
 		{Name: "pipewire-jack", Version: "1:1.4.9-1", Provides: []string{"libjack.so=0-64"}},
 		{Name: "foo-a", Version: verFoo, Files: []string{fileLibfoo}},
@@ -317,14 +318,14 @@ func TestStaleAgainstDepsSharedKey(t *testing.T) {
 		if stored == other {
 			other = tt.pkgs[1]
 		}
-		scan := &packageSonames{Needed: map[soname]struct{}{{Name: tt.need, Bits: 64}: {}}, Shipped: map[string]struct{}{}}
-		stale, err := staleAgainstDeps(scan, []string{other}, h, idx)
+		scan := &Scan{Needed: map[soname]struct{}{{Name: tt.need, Bits: 64}: {}}, Shipped: map[string]struct{}{}}
+		stale, err := StaleAgainstDeps(scan, []string{other}, h, idx)
 		if err != nil {
-			t.Fatalf("staleAgainstDeps: %v", err)
+			t.Fatalf("StaleAgainstDeps: %v", err)
 		}
 		if len(stale) != 1 {
 			t.Errorf("%s: dep on %s (stored provider %s) found %v, want one mismatch", tt.need, other, stored,
-				mismatchStrings(stale))
+				MismatchStrings(stale))
 		}
 	}
 }
@@ -332,18 +333,18 @@ func TestStaleAgainstDepsSharedKey(t *testing.T) {
 func TestSplitDepends(t *testing.T) {
 	t.Parallel()
 
-	h, _ := testSyncIndex(t, map[string][]syncEntry{testRepoExt: {
-		{Name: pkgLibmupdf, Version: verMupdf, Depends: []string{pkgCmarkGfm, depGlibc}},
-		{Name: "mupdf", Version: verMupdf, Depends: []string{pkgLibmupdf, depGlibc}},
+	h, _ := testSyncIndex(t, map[string][]syncEntry{testkit.RepoExtra: {
+		{Name: pkgLibmupdf, Version: verMupdf, Depends: []string{pkgCmarkGfm, testkit.Glibc}},
+		{Name: "mupdf", Version: verMupdf, Depends: []string{pkgLibmupdf, testkit.Glibc}},
 		{Name: "mupdf-tools", Version: verMupdf, Depends: []string{pkgLibmupdf, "openssl"}},
 	}})
-	db, err := h.SyncDBByName(testRepoExt)
+	db, err := h.SyncDBByName(testkit.RepoExtra)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got := splitDepends(db, []string{"mupdf", "mupdf-tools", pkgLibmupdf, "absent"})
-	if want := []string{pkgCmarkGfm, depGlibc, pkgLibmupdf, "openssl"}; !slices.Equal(got, want) {
-		t.Errorf("splitDepends = %v, want %v", got, want)
+	got := SplitDepends(db, []string{"mupdf", "mupdf-tools", pkgLibmupdf, "absent"})
+	if want := []string{pkgCmarkGfm, testkit.Glibc, pkgLibmupdf, "openssl"}; !slices.Equal(got, want) {
+		t.Errorf("SplitDepends = %v, want %v", got, want)
 	}
 }

@@ -1,8 +1,10 @@
-package main
+package soname
 
 import (
 	"slices"
 	"testing"
+
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 // sonames reused across the table tests below
@@ -74,13 +76,13 @@ func testProvided() providedSonames {
 	provided := providedSonames{
 		{Base: "liblowdown.so", Bits: 64}: {"4": "lowdown"},
 		{Base: "libjxl.so", Bits: 64}:     {"0.12": "libjxl"},
-		{Base: "libc.so", Bits: 64}:       {"6": depGlibc},
+		{Base: "libc.so", Bits: 64}:       {"6": testkit.Glibc},
 		{Base: "libz.so", Bits: 32}:       {"1": pkgLib32Zlib},
 		// parallel-installed versions of the same base
 		{Base: "libLLVM.so", Bits: 64}: {"22.1": "llvm-libs"},
 	}
 	provided.merge(providedSonames{
-		{Base: baseLdLinux, Bits: 64}:  {"2": depGlibc},
+		{Base: baseLdLinux, Bits: 64}:  {"2": testkit.Glibc},
 		{Base: "libLLVM.so", Bits: 64}: {"20.1": "llvm20-libs", "22.1": "llvm-libs"},
 	})
 	return provided
@@ -168,7 +170,7 @@ func TestStaleRecorded(t *testing.T) {
 
 	stale := staleRecorded(recorded, provided)
 	if len(stale) != 2 {
-		t.Fatalf("got %d stale entries (%s), want 2", len(stale), mismatchStrings(stale))
+		t.Fatalf("got %d stale entries (%s), want 2", len(stale), MismatchStrings(stale))
 	}
 	for _, m := range stale {
 		if m.Needed.Name != soLowdown3 && m.Needed.Name != "libjxl.so.0.11" {
@@ -184,7 +186,7 @@ func TestStaleRecorded(t *testing.T) {
 func TestPackageSonamesExternal(t *testing.T) {
 	t.Parallel()
 
-	scan := &packageSonames{
+	scan := &Scan{
 		Needed: map[soname]struct{}{
 			{Name: soLowdown3, Bits: 64}: {},
 			{Name: soLLVM20, Bits: 64}:   {},
@@ -209,7 +211,7 @@ func TestPackageSonamesTrackable(t *testing.T) {
 	t.Parallel()
 
 	provided := testProvided()
-	scan := &packageSonames{
+	scan := &Scan{
 		Needed: map[soname]struct{}{
 			{Name: soLibc6, Bits: 64}:          {}, // recorded
 			{Name: soLowdown3, Bits: 64}:       {}, // not currently resolvable
@@ -224,7 +226,7 @@ func TestPackageSonamesTrackable(t *testing.T) {
 	// a package with nothing trackable must still return a non-nil slice: it is
 	// what distinguishes "scanned, nothing to record" from "never scanned", and
 	// housekeeping re-scans the latter every cycle
-	empty := &packageSonames{
+	empty := &Scan{
 		Needed:  map[soname]struct{}{{Name: soLibc6, Bits: 64}: {}},
 		Shipped: map[string]struct{}{},
 	}
@@ -241,57 +243,6 @@ func TestPackageSonamesTrackable(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("entry %d: got %q, want %q (sorted output expected)", i, got[i], want[i])
 		}
-	}
-}
-
-func TestParseRepoDBDesc(t *testing.T) {
-	t.Parallel()
-
-	// two entries as repo-add writes them, concatenated the way bsdtar emits
-	// them, including a field we do not care about between the two we do
-	desc := `%FILENAME%
-nix-2.35.1-2.1-x86_64.pkg.tar.zst
-
-%NAME%
-nix
-
-%BASE%
-nix
-
-%VERSION%
-2.35.1-2.1
-
-%DEPENDS%
-lowdown
-sqlite
-
-%FILENAME%
-geeqie-2.9-3.1-x86_64.pkg.tar.zst
-
-%NAME%
-geeqie
-
-%VERSION%
-2.9-3.1
-`
-
-	got := parseRepoDBDesc(desc)
-	want := map[string]string{
-		"nix":    "nix-2.35.1-2.1-x86_64.pkg.tar.zst",
-		"geeqie": "geeqie-2.9-3.1-x86_64.pkg.tar.zst",
-	}
-
-	if len(got) != len(want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	for name, filename := range want {
-		if got[name] != filename {
-			t.Errorf("%s: got %q, want %q", name, got[name], filename)
-		}
-	}
-
-	if got := parseRepoDBDesc(""); len(got) != 0 {
-		t.Errorf("empty input: got %v, want empty", got)
 	}
 }
 
@@ -326,7 +277,7 @@ func TestSonamePrefixRule(t *testing.T) {
 		}
 		stale := staleRecorded([]string{s.String()}, provided)
 		if (len(stale) == 0) != tt.wantSatisfied {
-			t.Errorf("staleRecorded(%s) = %v, want stale %v", tt.need, mismatchStrings(stale), !tt.wantSatisfied)
+			t.Errorf("staleRecorded(%s) = %v, want stale %v", tt.need, MismatchStrings(stale), !tt.wantSatisfied)
 		}
 	}
 }
@@ -334,15 +285,15 @@ func TestSonamePrefixRule(t *testing.T) {
 // testIndexes are the same repo state with and without its file-list part:
 // libfile.so is only shipped as a file at 1, while a provides entry carries its
 // base at 2 only, as when two packages ship the same base differently.
-func testIndexes() (complete, incomplete sonameIndex) {
+func testIndexes() (complete, incomplete Index) {
 	provides := func() providedSonames {
 		return providedSonames{
 			{Base: "liblowdown.so", Bits: 64}: {"4": "lowdown"},
 			{Base: "libfile.so", Bits: 64}:    {"2": "other-lib"},
 		}
 	}
-	incomplete = sonameIndex{provided: provides()}
-	complete = sonameIndex{provided: provides(), complete: true,
+	incomplete = Index{provided: provides()}
+	complete = Index{provided: provides(), Complete: true,
 		filesByPkg: map[string][]sonameKey{"file": {{Base: "libfile.so", Bits: 64}}}}
 	complete.provided.merge(providedSonames{{Base: "libfile.so", Bits: 64}: {"1": "file"}})
 	return complete, incomplete
@@ -352,7 +303,7 @@ func TestSonameIndexBaseline(t *testing.T) {
 	t.Parallel()
 
 	complete, incomplete := testIndexes()
-	scan := &packageSonames{
+	scan := &Scan{
 		Needed: map[soname]struct{}{
 			{Name: "liblowdown.so.4", Bits: 64}: {},
 			{Name: "libfile.so.1", Bits: 64}:    {},
@@ -360,11 +311,11 @@ func TestSonameIndexBaseline(t *testing.T) {
 		Shipped: map[string]struct{}{},
 	}
 
-	got, marked := complete.baseline(scan)
+	got, marked := complete.Baseline(scan)
 	if want := []string{"libfile.so.1|64", "liblowdown.so.4|64"}; !slices.Equal(got, want) || !marked {
 		t.Errorf("complete: baseline = %v marked %v, want %v marked", got, marked, want)
 	}
-	got, marked = incomplete.baseline(scan)
+	got, marked = incomplete.Baseline(scan)
 	if want := []string{"liblowdown.so.4|64"}; !slices.Equal(got, want) || marked {
 		t.Errorf("incomplete: baseline = %v marked %v, want %v unmarked", got, marked, want)
 	}
@@ -383,7 +334,7 @@ func TestRecordedVerdict(t *testing.T) {
 		desc         string
 		recorded     []string
 		marked       bool
-		index        sonameIndex
+		index        Index
 		budget       bool
 		wantStale    bool
 		wantBackfill bool
@@ -402,10 +353,10 @@ func TestRecordedVerdict(t *testing.T) {
 		{"incomplete, never scanned", nil, false, incomplete, true, false, false},
 	}
 	for _, tt := range tests {
-		gotStale, gotBackfill := recordedVerdict(tt.recorded, tt.marked, tt.index, tt.budget)
+		gotStale, gotBackfill := RecordedVerdict(tt.recorded, tt.marked, tt.index, tt.budget)
 		if (len(gotStale) > 0) != tt.wantStale || gotBackfill != tt.wantBackfill {
 			t.Errorf("%s: stale %v backfill %v, want stale %v backfill %v", tt.desc,
-				mismatchStrings(gotStale), gotBackfill, tt.wantStale, tt.wantBackfill)
+				MismatchStrings(gotStale), gotBackfill, tt.wantStale, tt.wantBackfill)
 		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/internal/proc"
 )
 
 const (
@@ -167,7 +168,7 @@ func buildCommand(ctx context.Context, spec *buildSpec) (*exec.Cmd, func(), erro
 	prepareBuildCmd(cmd, spec.pkgbuild)
 
 	if !spec.isolated {
-		cmd.Cancel = killProcessGroup(cmd)
+		cmd.Cancel = proc.KillGroup(cmd)
 
 		return cmd, func() {}, nil
 	}

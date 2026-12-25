@@ -2,20 +2,23 @@ package main
 
 import (
 	"context"
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	"errors"
 	"fmt"
-	"github.com/Jguer/go-alpm/v2"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/stdlib"
-	log "github.com/sirupsen/logrus"
 	"path/filepath"
 	"slices"
+	"time"
+
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	"github.com/Jguer/go-alpm/v2"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib" // registers the pgx driver
+	log "github.com/sirupsen/logrus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/ent/migrate"
-	"time"
+	"somegit.dev/ALHP/ALHP.GO/internal/config"
+	"somegit.dev/ALHP/ALHP.GO/internal/soname"
 )
 
 // Pre-release levels ALHP can build ahead from. Stable has no name.
@@ -41,7 +44,7 @@ type level struct {
 	// level is set up, and never read for stable, which uses the globals
 	entClient   *ent.Client
 	syncHandle  *alpm.Handle
-	sonameIndex sonameIndex
+	sonameIndex soname.Index
 }
 
 func (l *level) stable() bool {
@@ -71,7 +74,7 @@ func (l *level) handle() *alpm.Handle {
 
 // provided is the soname index of the level's sync DBs. Callers hold
 // alpmMutex, as for buildManager.sonameIndex.
-func (l *level) provided() sonameIndex {
+func (l *level) provided() soname.Index {
 	if l.stable() {
 		return buildManager.sonameIndex
 	}
@@ -213,17 +216,17 @@ func prebuildLevels(names []string, driver string) ([]string, error) {
 
 // prebuildSlice is how long a cycle keeps starting pre-builds after its publish.
 func prebuildSlice() time.Duration {
-	return confDuration(conf.Prebuild.Slice, defaultSlice, "prebuild.slice")
+	return config.Duration(conf.Prebuild.Slice, defaultSlice, "prebuild.slice")
 }
 
 // prebuildMaxBuildTime caps a pre-build; zero means no limit.
 func prebuildMaxBuildTime() time.Duration {
-	return confDuration(conf.Prebuild.MaxBuildTime, defaultMaxBuild, "prebuild.max_build_time")
+	return config.Duration(conf.Prebuild.MaxBuildTime, defaultMaxBuild, "prebuild.max_build_time")
 }
 
 // prebuildKeep is how long a held build is kept after its tag left every repo.
 func prebuildKeep() time.Duration {
-	return confDuration(conf.Prebuild.Keep, defaultKeep, "prebuild.keep")
+	return config.Duration(conf.Prebuild.Keep, defaultKeep, "prebuild.keep")
 }
 
 // levels are the configured pre-release levels that could be set up, testing

@@ -8,19 +8,20 @@ import (
 
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 // not parallel: withConf mutates the package-level conf
 func TestLogFilesSeparateLevels(t *testing.T) { //nolint:paralleltest
 	withConf(t)
 	conf.Basedir.Repo = t.TempDir()
-	conf.March = []string{testMarchV3}
+	conf.March = []string{testkit.MarchV3}
 	logs := filepath.Join(conf.Basedir.Repo, "logs")
 
-	stableLog := filepath.Join(logs, testMarchV3, "foo.log")
-	dottedLog := filepath.Join(logs, testMarchV3, "python-foo.bar.log")
-	testingLog := filepath.Join(logs, levelTesting, testMarchV3, "foo.log")
-	for _, path := range []string{stableLog, dottedLog, testingLog, filepath.Join(logs, testMarchV3, "sub", "bar.log")} {
+	stableLog := filepath.Join(logs, testkit.MarchV3, "foo.log")
+	dottedLog := filepath.Join(logs, testkit.MarchV3, "python-foo.bar.log")
+	testingLog := filepath.Join(logs, levelTesting, testkit.MarchV3, "foo.log")
+	for _, path := range []string{stableLog, dottedLog, testingLog, filepath.Join(logs, testkit.MarchV3, "sub", "bar.log")} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -35,10 +36,10 @@ func TestLogFilesSeparateLevels(t *testing.T) { //nolint:paralleltest
 		want  []logFile
 	}{
 		{"stable", nil, []logFile{
-			{path: stableLog, pkgbase: testPkgbase, march: testMarchV3},
-			{path: dottedLog, pkgbase: "python-foo.bar", march: testMarchV3},
+			{path: stableLog, pkgbase: testkit.Pkgbase, march: testkit.MarchV3},
+			{path: dottedLog, pkgbase: "python-foo.bar", march: testkit.MarchV3},
 		}},
-		{levelTesting, &level{name: levelTesting}, []logFile{{path: testingLog, pkgbase: testPkgbase, march: testMarchV3}}},
+		{levelTesting, &level{name: levelTesting}, []logFile{{path: testingLog, pkgbase: testkit.Pkgbase, march: testkit.MarchV3}}},
 		{levelStaging, &level{name: levelStaging}, nil},
 	}
 	for _, tt := range tests {
@@ -125,7 +126,7 @@ func TestStateVersion(t *testing.T) { //nolint:paralleltest
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, testPkgbase), []byte("foo 1:2.0-3 2.0-3 abc123\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, testkit.Pkgbase), []byte("foo 1:2.0-3 2.0-3 abc123\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "broken"), []byte("broken 1-1\n"), 0o600); err != nil {
@@ -137,7 +138,7 @@ func TestStateVersion(t *testing.T) { //nolint:paralleltest
 		want    string
 		wantOK  bool
 	}{
-		{testPkgbase, "1:2.0-3", true},
+		{testkit.Pkgbase, "1:2.0-3", true},
 		{"missing", "", false},
 		{"broken", "", false},
 	} {
@@ -152,27 +153,27 @@ func TestRemoveLevelLogStaysInDir(t *testing.T) {
 	t.Parallel()
 
 	levelDir := filepath.Join(t.TempDir(), "logs", levelTesting)
-	dir := filepath.Join(levelDir, testMarchV3)
+	dir := filepath.Join(levelDir, testkit.MarchV3)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	own, victim := filepath.Join(dir, testPkgbase+".log"), filepath.Join(levelDir, "victim.log")
+	own, victim := filepath.Join(dir, testkit.Pkgbase+".log"), filepath.Join(levelDir, "victim.log")
 	for _, path := range []string{own, victim} {
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	if err := removeLevelLog(dir, testPkgbase); err != nil {
-		t.Errorf("removeLevelLog(%s): %v", testPkgbase, err)
+	if err := removeLevelLog(dir, testkit.Pkgbase); err != nil {
+		t.Errorf("removeLevelLog(%s): %v", testkit.Pkgbase, err)
 	}
 	if _, err := os.Stat(own); !os.IsNotExist(err) {
 		t.Errorf("%s still there after its removal: %v", own, err)
 	}
-	if err := removeLevelLog(dir, testPkgbase); err != nil {
+	if err := removeLevelLog(dir, testkit.Pkgbase); err != nil {
 		t.Errorf("removeLevelLog of a missing log: %v", err)
 	}
-	if err := removeLevelLog(filepath.Join(levelDir, "x86-64-v4"), testPkgbase); err != nil {
+	if err := removeLevelLog(filepath.Join(levelDir, "x86-64-v4"), testkit.Pkgbase); err != nil {
 		t.Errorf("removeLevelLog in a missing directory: %v", err)
 	}
 

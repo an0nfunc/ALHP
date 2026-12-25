@@ -4,17 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/Jguer/go-alpm/v2"
-	"github.com/Morganamilo/go-srcinfo"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"somegit.dev/ALHP/ALHP.GO/ent"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/Jguer/go-alpm/v2"
+	"github.com/Morganamilo/go-srcinfo"
+	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 // mozillaPrimary is the shape validpgpkeys takes: a primary fingerprint, with
@@ -450,7 +453,7 @@ func TestNextBuildNoNeverReusesAFilename(t *testing.T) {
 			published := make(map[string]bool, len(tc.versions))
 
 			for i, version := range tc.versions {
-				upstreamPkgRel := pkgRel(version)
+				upstreamPkgRel := pkgver.PkgRel(version)
 				if err := os.WriteFile(pkgbuild, []byte("pkgrel="+upstreamPkgRel+"\n"), 0o600); err != nil {
 					t.Fatalf("unable to write temp. PKGBUILD: %v", err)
 				}
@@ -723,7 +726,7 @@ func TestIsBuilt(t *testing.T) { //nolint:paralleltest
 	withConf(t)
 	conf.Basedir.Work = t.TempDir()
 
-	fullRepo := testRepoExt + "-" + testMarchV3
+	fullRepo := testkit.RepoExtra + "-" + testkit.MarchV3
 	dir := filepath.Join(conf.Basedir.Work, waitingDir, fullRepo)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -733,7 +736,7 @@ func TestIsBuilt(t *testing.T) { //nolint:paralleltest
 			t.Fatal(err)
 		}
 	}
-	row := &ProtoPackage{FullRepo: fullRepo, DBPackage: &ent.DBPackage{Packages: []string{testPkgLinux}}}
+	row := &ProtoPackage{FullRepo: fullRepo, DBPackage: &ent.DBPackage{Packages: []string{testkit.Linux}}}
 
 	stage("linux-lts-6.12.1-1.1-x86_64.pkg.tar.zst")
 	if built, err := row.IsBuilt(); err != nil || built {
@@ -865,11 +868,11 @@ func TestLevelBuildNo(t *testing.T) {
 	}
 
 	for _, tt := range nextBuildNoCases {
-		_, upstreamNo, err := splitPkgRel(tt.upstreamPkgRel)
+		_, upstreamNo, err := pkgver.SplitPkgRel(tt.upstreamPkgRel)
 		if err != nil {
 			t.Fatal(err)
 		}
-		buildNo, maxBase := levelBuildNo(upstreamVersion(tt.version), upstreamNo,
+		buildNo, maxBase := levelBuildNo(pkgver.Upstream(tt.version), upstreamNo,
 			buildCounter{tt.maxVersionBase, tt.buildNo}, buildCounter{})
 		if buildNo != tt.wantBuildNo || maxBase != tt.wantMaxVersion {
 			t.Errorf("zero stable counter, %s: got %d %s, want %d %s", tt.name, buildNo, maxBase,

@@ -3,23 +3,30 @@ package main
 import (
 	"context"
 	"fmt"
-	"github.com/Jguer/go-alpm/v2"
-	log "github.com/sirupsen/logrus"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"somegit.dev/ALHP/ALHP.GO/ent"
-	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Jguer/go-alpm/v2"
+	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/internal/config"
+	"somegit.dev/ALHP/ALHP.GO/internal/glob"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
+	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
+	"somegit.dev/ALHP/ALHP.GO/internal/soname"
 )
 
 const defaultSigRecheckInterval = 24 * time.Hour
 
 func sigRecheckInterval() time.Duration {
-	return confDuration(conf.Housekeeping.SignatureRecheckInterval, defaultSigRecheckInterval,
+	return config.Duration(conf.Housekeeping.SignatureRecheckInterval, defaultSigRecheckInterval,
 		"housekeeping.signature_recheck_interval")
 }
 
@@ -29,7 +36,7 @@ func sigRecheckInterval() time.Duration {
 const defaultStuckBuiltTimeout = time.Hour
 
 func stuckBuiltTimeout() time.Duration {
-	return confDuration(conf.Housekeeping.StuckBuiltTimeout, defaultStuckBuiltTimeout, "housekeeping.stuck_built_timeout")
+	return config.Duration(conf.Housekeeping.StuckBuiltTimeout, defaultStuckBuiltTimeout, "housekeeping.stuck_built_timeout")
 }
 
 // waitingMatches reports whether any staged artifact belongs to one of packages.
@@ -37,7 +44,7 @@ func stuckBuiltTimeout() time.Duration {
 // alone is not a build we could publish.
 func waitingMatches(files, packages []string) bool {
 	for _, file := range files {
-		if Contains(packages, Package(file).Name()) {
+		if Contains(packages, pkgfile.Package(file).Name()) {
 			return true
 		}
 	}
@@ -56,11 +63,11 @@ func hasWaitingArtifacts(fullRepo string, dbPkg *ent.DBPackage) bool {
 	return waitingMatches(files, dbPkg.Packages)
 }
 
-func housekeeping(ctx context.Context, repo, march string, index sonameIndex, wg *sync.WaitGroup) error {
+func housekeeping(ctx context.Context, repo, march string, index soname.Index, wg *sync.WaitGroup) error {
 	defer wg.Done()
 	fullRepo := repo + "-" + march
 	log.Debugf("[%s] start housekeeping", fullRepo)
-	packages, err := Glob(filepath.Join(conf.Basedir.Repo, fullRepo, "/**/*.pkg.tar.zst"))
+	packages, err := glob.Glob(filepath.Join(conf.Basedir.Repo, fullRepo, "/**/*.pkg.tar.zst"))
 	if err != nil {
 		return err
 	}
@@ -80,7 +87,7 @@ func housekeeping(ctx context.Context, repo, march string, index sonameIndex, wg
 	log.Debugf("[HK/%s] removing orphans, signature check", fullRepo)
 	backfilled := 0
 	for _, path := range packages {
-		mPackage := Package(path)
+		mPackage := pkgfile.Package(path)
 
 		dbPkg, err := mPackage.DBPackage(ctx, db)
 		switch {
@@ -97,7 +104,7 @@ func housekeeping(ctx context.Context, repo, march string, index sonameIndex, wg
 			// a stale row still claims this pkgname after an upstream pkgname move.
 			// Skipping would exempt a published package from every check below for as
 			// long as the collision lasts, so attribute it via its own .PKGINFO instead
-			dbPkg, err = resolveOwner(ctx, mPackage, *mPackage.MArch(), mPackage.Repo(), db)
+			dbPkg, err = pkgfile.ResolveOwner(ctx, mPackage, *mPackage.MArch(), mPackage.Repo(), db)
 			if err != nil {
 				// the checks below purge and requeue, so an unattributable artifact
 				// has to be left alone rather than acted on against a guessed row
@@ -131,7 +138,7 @@ func housekeeping(ctx context.Context, repo, march string, index sonameIndex, wg
 			pkgResolved.DB().Name() != pkg.Repo.String() ||
 			pkgResolved.Architecture() != pkg.Arch ||
 			pkgResolved.Name() != mPackage.Name() ||
-			MatchGlobList(pkg.Pkgbase, conf.Blacklist.Packages) {
+			glob.MatchGlobList(pkg.Pkgbase, conf.Blacklist.Packages) {
 			switch {
 			case err != nil:
 				log.Infof("[HK] %s->%s not included in repo (resolve error: %v)", pkg.FullRepo, mPackage.Name(), err)
@@ -147,7 +154,7 @@ func housekeeping(ctx context.Context, repo, march string, index sonameIndex, wg
 			case pkgResolved.Name() != mPackage.Name():
 				log.Infof("[HK] %s->%s not included in repo (name mismatch: repo:%s != pkg:%s)", pkg.FullRepo,
 					mPackage.Name(), pkgResolved.Name(), mPackage.Name())
-			case MatchGlobList(pkg.Pkgbase, conf.Blacklist.Packages):
+			case glob.MatchGlobList(pkg.Pkgbase, conf.Blacklist.Packages):
 				log.Infof("[HK] %s->%s not included in repo (blacklisted pkgbase %s)", pkg.FullRepo, mPackage.Name(), pkg.Pkgbase)
 			}
 
@@ -227,7 +234,7 @@ func housekeeping(ctx context.Context, repo, march string, index sonameIndex, wg
 		// away, the requeue then supersedes it with a pkgrel-bumped rebuild.
 		// Only settled packages, for the same reason as the drift check below.
 		if pkg.DBPackage.Status == dbpackage.StatusLatest {
-			stale, backfill := recordedVerdict(pkg.DBPackage.Sonames, pkg.DBPackage.SonamesFiles, index,
+			stale, backfill := soname.RecordedVerdict(pkg.DBPackage.Sonames, pkg.DBPackage.SonamesFiles, index,
 				backfilled < sonameBackfillPerRepo)
 			if backfill {
 				backfilled++
@@ -240,7 +247,7 @@ func housekeeping(ctx context.Context, repo, march string, index sonameIndex, wg
 			}
 
 			if keepServed {
-				stale = slices.DeleteFunc(stale, func(m SonameMismatch) bool {
+				stale = slices.DeleteFunc(stale, func(m soname.Mismatch) bool {
 					kept := buildManager.releases.keepsSoname(march, pkg.Pkgbase, m.Providers, idx)
 					if kept {
 						log.Debugf("[HK] %s->%s keeping despite %s", pkg.FullRepo, pkg.Pkgbase, m)
@@ -251,7 +258,7 @@ func housekeeping(ctx context.Context, repo, march string, index sonameIndex, wg
 
 			if len(stale) > 0 {
 				log.Infof("[HK] %s->%s soname mismatch (%s), purging+requeue", pkg.FullRepo, pkg.Pkgbase,
-					mismatchStrings(stale))
+					soname.MismatchStrings(stale))
 				pkg.DBPackage, err = pkg.DBPackage.Update().
 					SetStatus(dbpackage.StatusQueued).
 					ClearTagRev().
@@ -432,7 +439,7 @@ func housekeeping(ctx context.Context, repo, march string, index sonameIndex, wg
 			// Keyed on RepoVersion, not Version: isEligible rewrites Version to
 			// state.PkgVer on any later pass, so the row stops recording what it
 			// actually published.
-			if pkg.SyncPkg != nil && aheadOfUpstream(upstreamVersion(dbPkg.RepoVersion), state.PkgVer, pkg.SyncPkg.Version()) {
+			if pkg.SyncPkg != nil && pkgver.AheadOfUpstream(pkgver.Upstream(dbPkg.RepoVersion), state.PkgVer, pkg.SyncPkg.Version()) {
 				log.Infof("[HK] %s->%s published %s which upstream never released (state: %s, upstream repo: %s), purging",
 					fullRepo, dbPkg.Pkgbase, dbPkg.RepoVersion, state.PkgVer, pkg.SyncPkg.Version())
 				pkg.DBPackage, err = pkg.DBPackage.Update().
@@ -476,7 +483,7 @@ func housekeeping(ctx context.Context, repo, march string, index sonameIndex, wg
 			}
 			buildManager.repoPurge[fullRepo] <- []*ProtoPackage{pkg}
 		case dbPkg.Status == dbpackage.StatusSkipped && dbPkg.SkipReason == "blacklisted" &&
-			!MatchGlobList(pkg.Pkgbase, conf.Blacklist.Packages):
+			!glob.MatchGlobList(pkg.Pkgbase, conf.Blacklist.Packages):
 			log.Infof("[HK] requeue previously blacklisted package %s->%s", fullRepo, dbPkg.Pkgbase)
 			err = dbPkg.Update().SetStatus(dbpackage.StatusQueued).ClearSkipReason().ClearTagRev().Exec(ctx)
 			if err != nil {
@@ -497,28 +504,6 @@ func housekeeping(ctx context.Context, repo, march string, index sonameIndex, wg
 	return nil
 }
 
-// recordedVerdict is housekeeping's soname check for one latest row: what its
-// recorded baseline finds stale, and whether to re-scan it.
-//
-// Against an incomplete index only unmarked rows are judged: a marked baseline
-// can hold a file-derived entry whose base has a provides entry at another
-// version, and judged against provides alone it would purge a good package.
-//
-// Rows not baselined against the file lists (unmarked, or nil; an empty
-// baseline is a scan with nothing trackable) are re-scanned while the index is
-// complete, their old baseline staying in force until then. A row found stale
-// is not: the re-scan is scoped to declared deps, so on a transitively linked
-// library it would find nothing and record a marked baseline without the
-// stale entry.
-func recordedVerdict(recorded []string, marked bool, index sonameIndex, budgetLeft bool,
-) (stale []SonameMismatch, backfill bool) {
-	if index.complete || !marked {
-		stale = staleRecorded(recorded, index.provided)
-	}
-	backfill = len(stale) == 0 && index.complete && (recorded == nil || !marked) && budgetLeft
-	return stale, backfill
-}
-
 // backfillSonames reads the needed sonames off a published package and reports
 // the ones the repos no longer satisfy. When the package is fine its baseline
 // is stored, so later cycles are a map lookup instead of another pass over the
@@ -528,8 +513,8 @@ func recordedVerdict(recorded []string, marked bool, index sonameIndex, budgetLe
 // ALHP builds the same PKGBUILD, so the dependency lists are the same, and no
 // clone is needed to read them.
 func backfillSonames(ctx context.Context, pkg *ProtoPackage, syncPkg alpm.IPackage,
-	index sonameIndex,
-) ([]SonameMismatch, error) {
+	index soname.Index,
+) ([]soname.Mismatch, error) {
 	if err := pkg.findPkgFiles(); err != nil {
 		return nil, err
 	}
@@ -540,20 +525,20 @@ func backfillSonames(ctx context.Context, pkg *ProtoPackage, syncPkg alpm.IPacka
 	// to keep covering every version on disk.
 	published := make([]string, 0, len(pkg.PkgFiles))
 	for _, file := range pkg.runtimePkgFiles() {
-		if Package(file).Version() == pkg.DBPackage.RepoVersion {
+		if pkgfile.Package(file).Version() == pkg.DBPackage.RepoVersion {
 			published = append(published, file)
 		}
 	}
 
-	scan, err := scanPackagesSonames(published)
+	scan, err := soname.ScanPackages(published)
 	if err != nil {
 		return nil, err
 	}
 
 	if len(scan.Needed) > 0 {
 		buildManager.alpmMutex.Lock()
-		deps := splitDepends(syncPkg.DB(), append([]string{syncPkg.Name()}, pkg.DBPackage.Packages...))
-		stale, sErr := staleAgainstDeps(scan, deps, alpmHandle, index)
+		deps := soname.SplitDepends(syncPkg.DB(), append([]string{syncPkg.Name()}, pkg.DBPackage.Packages...))
+		stale, sErr := soname.StaleAgainstDeps(scan, deps, alpmHandle, index)
 		buildManager.alpmMutex.Unlock()
 		if sErr != nil {
 			return nil, sErr
@@ -565,28 +550,11 @@ func backfillSonames(ctx context.Context, pkg *ProtoPackage, syncPkg alpm.IPacka
 
 	// record even when there is nothing trackable, so this package is not
 	// re-scanned on every future cycle
-	recorded, marked := index.baseline(scan)
+	recorded, marked := index.Baseline(scan)
 	if err := pkg.DBPackage.Update().SetSonames(recorded).SetSonamesFiles(marked).Exec(ctx); err != nil {
 		return nil, fmt.Errorf("error recording sonames: %w", err)
 	}
 	return nil, nil
-}
-
-// splitDepends is the union of the depends db lists for the given pkgnames,
-// matching what srcinfoDepends reads at build time for the whole pkgbase.
-func splitDepends(db alpm.IDB, pkgnames []string) []string {
-	var deps []string
-	for _, name := range pkgnames {
-		pkg := db.Pkg(name)
-		if pkg == nil {
-			continue
-		}
-		for _, dep := range pkg.Depends().Slice() {
-			deps = append(deps, dep.Name)
-		}
-	}
-	slices.Sort(deps)
-	return slices.Compact(deps)
 }
 
 // repoDBHK compares a repo's pacman db against the package files on disk.
@@ -604,7 +572,7 @@ func repoDBHK(ctx context.Context, fullRepo string, onDisk []string) error {
 		return err
 	}
 
-	listed, err := repoDBEntries(ctx, dbFile)
+	listed, err := repodb.Files(ctx, dbFile)
 	if err != nil {
 		return err
 	}
@@ -626,10 +594,10 @@ func repoDBHK(ctx context.Context, fullRepo string, onDisk []string) error {
 			continue
 		}
 		diskFiles[filepath.Base(path)] = struct{}{}
-		name := Package(path).Name()
+		name := pkgfile.Package(path).Name()
 		// paccache can leave more than one version behind, keep the newest
 		if prev, ok := diskByName[name]; !ok ||
-			alpm.VerCmp(Package(path).Version(), Package(prev).Version()) > 0 {
+			alpm.VerCmp(pkgfile.Package(path).Version(), pkgfile.Package(prev).Version()) > 0 {
 			diskByName[name] = path
 		}
 	}
@@ -663,7 +631,7 @@ func repoDBHK(ctx context.Context, fullRepo string, onDisk []string) error {
 		// the glob is a prefix match, so an unrelated split package can match:
 		// only a file whose pkgname is this one counts
 		return slices.ContainsFunc(matches, func(match string) bool {
-			return Package(match).Name() == name
+			return pkgfile.Package(match).Name() == name
 		})
 	})
 
@@ -728,7 +696,7 @@ func diffRepoDB(fullRepo string, listed map[string]string, diskFiles map[string]
 		}
 		// the db lists an older version whose file still exists, which a
 		// partially applied repo-add leaves behind
-		if alpm.VerCmp(Package(path).Version(), Package(filename).Version()) > 0 {
+		if alpm.VerCmp(pkgfile.Package(path).Version(), pkgfile.Package(filename).Version()) > 0 {
 			log.Infof("[HK] %s->%s db lists %s but %s is newer, re-adding", fullRepo, name,
 				filename, filepath.Base(path))
 			readd(name, path)
@@ -738,14 +706,6 @@ func diffRepoDB(fullRepo string, listed map[string]string, diskFiles map[string]
 	return fix, orphans
 }
 
-// fields of a repo db desc entry that repoDBEntries and parseRepoDBListing read
-const (
-	dbDescFilename = "%FILENAME%"
-	dbDescName     = "%NAME%"
-	dbDescBase     = "%BASE%"
-	dbDescVersion  = "%VERSION%"
-)
-
 const (
 	// maxDBFixFraction bounds how much of a db one check may drop, as 1/n.
 	maxDBFixFraction = 10
@@ -754,97 +714,12 @@ const (
 	sonameBackfillPerRepo = 50
 )
 
-// repoDBEntries maps pkgname to the %FILENAME% the repo db advertises for it.
-// Read via bsdtar since the db is tar.xz and the stdlib has no xz decoder.
-func repoDBEntries(ctx context.Context, dbFile string) (map[string]string, error) {
-	cmd := exec.CommandContext(ctx, "bsdtar", "-xOf", dbFile, "*/desc")
-	out, err := cmd.Output()
-	if err != nil {
-		// an empty db has no members to match, which bsdtar reports as an error
-		if cmd.ProcessState.ExitCode() == 1 && len(out) == 0 {
-			return map[string]string{}, nil
-		}
-		return nil, fmt.Errorf("error reading %s: %w", dbFile, err)
-	}
-
-	return parseRepoDBDesc(string(out)), nil
-}
-
-// parseRepoDBDesc pulls pkgname and %FILENAME% out of concatenated desc files.
-func parseRepoDBDesc(out string) map[string]string {
-	entries := make(map[string]string)
-	var name, filename string
-	flush := func() {
-		if name != "" && filename != "" {
-			entries[name] = filename
-		}
-		name, filename = "", ""
-	}
-
-	// every field is a %NAME% line followed by its value, so read ahead by one
-	// instead of tracking which section we are in
-	lines := strings.Split(out, "\n")
-	for i, line := range lines {
-		if i+1 >= len(lines) {
-			break
-		}
-		switch line {
-		case dbDescFilename:
-			// the first field of every entry, so the previous one is complete
-			flush()
-			filename = lines[i+1]
-		case dbDescName:
-			name = lines[i+1]
-		}
-	}
-	flush()
-
-	return entries
-}
-
-// parseRepoDBListing reads the entries of concatenated desc files. An entry
-// without %BASE% is its own pkgbase.
-func parseRepoDBListing(out, fullRepo string) []listedPkg {
-	var pkgs []listedPkg
-	cur := listedPkg{FullRepo: fullRepo}
-	flush := func() {
-		if cur.Name != "" && cur.Filename != "" {
-			if cur.Base == "" {
-				cur.Base = cur.Name
-			}
-			pkgs = append(pkgs, cur)
-		}
-		cur = listedPkg{FullRepo: fullRepo}
-	}
-
-	lines := strings.Split(out, "\n")
-	for i, line := range lines {
-		if i+1 >= len(lines) {
-			break
-		}
-		switch line {
-		case dbDescFilename:
-			flush()
-			cur.Filename = lines[i+1]
-		case dbDescName:
-			cur.Name = lines[i+1]
-		case dbDescBase:
-			cur.Base = lines[i+1]
-		case dbDescVersion:
-			cur.Version = lines[i+1]
-		}
-	}
-	flush()
-
-	return pkgs
-}
-
 // readRepoListing lists the entries of a repo database. A database that does
 // not exist yet lists nothing, but one that exists and cannot be read is an
-// error, so a corrupt database never passes for an empty one. repoDBEntries'
+// error, so a corrupt database never passes for an empty one. repodb.Files'
 // rule cannot tell the two apart: bsdtar answers a corrupt file the way it
 // answers an empty archive, and lists a zero-byte file as an empty archive.
-func readRepoListing(ctx context.Context, fullRepo string) ([]listedPkg, error) {
+func readRepoListing(ctx context.Context, fullRepo string) ([]repodb.Entry, error) {
 	dbFile := repoDBPath(fullRepo)
 	stat, err := os.Stat(dbFile)
 	if os.IsNotExist(err) {
@@ -871,14 +746,14 @@ func readRepoListing(ctx context.Context, fullRepo string) ([]listedPkg, error) 
 	if err != nil {
 		return nil, fmt.Errorf("error reading %s: %w", dbFile, err)
 	}
-	return parseRepoDBListing(string(out), fullRepo), nil
+	return repodb.Parse(string(out), fullRepo), nil
 }
 
 // readMarchListing lists every repo of one march by pkgbase. One unreadable
 // database makes the whole march unreadable, because a member it would have
 // listed would otherwise count as absent.
-func readMarchListing(ctx context.Context, march string) (marchListing, error) {
-	listing := make(marchListing)
+func readMarchListing(ctx context.Context, march string) (repodb.Listing, error) {
+	listing := make(repodb.Listing)
 	for _, repo := range conf.Repos {
 		pkgs, err := readRepoListing(ctx, repo+"-"+march)
 		if err != nil {
@@ -1146,7 +1021,7 @@ func heldDirHK(ctx context.Context, l *level, fullRepo string, rows []*ent.DBPac
 		if strings.HasSuffix(file, ".sig") {
 			continue
 		}
-		if base, err := Package(file).Pkgbase(); err == nil {
+		if base, err := pkgfile.Package(file).Pkgbase(); err == nil {
 			byBase[base] = append(byBase[base], file)
 		}
 	}

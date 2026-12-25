@@ -6,26 +6,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 const (
-	testMarchV4     = "x86-64-v4"
 	testMarchZnver4 = "znver4"
-	testRepoCore    = "core"
-	testRepoExt     = "extra"
-
-	setPython    = "python"
-	setPythonFoo = "python-foo"
-	setZlib      = "zlib"
-	setLibsoup   = "libsoup3"
-	authorAlice  = "alice@archlinux.org"
-	authorBob    = "bob@archlinux.org"
-
-	// relTarget is the version a release set asks for.
-	relTarget = "1.0-2"
-	// relOld and relNew are ALHP versions just below it and at it.
-	relOld = "1.0-1.1"
-	relNew = "1.0-2.1"
+	setZlib         = "zlib"
+	setLibsoup      = "libsoup3"
 )
 
 var burstStart = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
@@ -46,35 +35,35 @@ func TestGroupBursts(t *testing.T) {
 		{
 			name: "two authors interleaved",
 			changes: []stableChange{
-				change("a1", authorAlice, 0, relTarget),
-				change("b1", authorBob, 30*time.Second, relTarget),
-				change("a2", authorAlice, 90*time.Second, relTarget),
-				change("b2", authorBob, 140*time.Second, relTarget),
+				change("a1", testkit.AuthorAlice, 0, testkit.VersionTarget),
+				change("b1", testkit.AuthorBob, 30*time.Second, testkit.VersionTarget),
+				change("a2", testkit.AuthorAlice, 90*time.Second, testkit.VersionTarget),
+				change("b2", testkit.AuthorBob, 140*time.Second, testkit.VersionTarget),
 			},
 			want: [][]string{{"a1", "a2"}, {"b1", "b2"}},
 		},
 		{
 			name: "exactly gap apart",
 			changes: []stableChange{
-				change("a1", authorAlice, 0, relTarget),
-				change("a2", authorAlice, gap, relTarget),
+				change("a1", testkit.AuthorAlice, 0, testkit.VersionTarget),
+				change("a2", testkit.AuthorAlice, gap, testkit.VersionTarget),
 			},
 			want: [][]string{{"a1", "a2"}},
 		},
 		{
 			name: "one nanosecond past gap",
 			changes: []stableChange{
-				change("a1", authorAlice, 0, relTarget),
-				change("a2", authorAlice, gap+time.Nanosecond, relTarget),
+				change("a1", testkit.AuthorAlice, 0, testkit.VersionTarget),
+				change("a2", testkit.AuthorAlice, gap+time.Nanosecond, testkit.VersionTarget),
 			},
 			want: [][]string{{"a1"}, {"a2"}},
 		},
 		{
 			name: "gap measured from the last change, not the first",
 			changes: []stableChange{
-				change("a1", authorAlice, 0, relTarget),
-				change("a2", authorAlice, gap, relTarget),
-				change("a3", authorAlice, 2*gap, relTarget),
+				change("a1", testkit.AuthorAlice, 0, testkit.VersionTarget),
+				change("a2", testkit.AuthorAlice, gap, testkit.VersionTarget),
+				change("a3", testkit.AuthorAlice, 2*gap, testkit.VersionTarget),
 			},
 			want: [][]string{{"a1", "a2", "a3"}},
 		},
@@ -100,8 +89,8 @@ func TestGroupBursts(t *testing.T) {
 
 func testDepIndex() *depIndex {
 	idx := newDepIndex()
-	idx.add(setPython, setPython, nil, []string{"glibc"})
-	idx.add(setPythonFoo, setPythonFoo, nil, []string{"python>=3.14"})
+	idx.add(testkit.Python, testkit.Python, nil, []string{"glibc"})
+	idx.add(testkit.PythonFoo, testkit.PythonFoo, nil, []string{"python>=3.14"})
 	idx.add(setZlib, setZlib, nil, nil)
 	// one soname provided by two pkgbases
 	idx.add("qux", "qux", []string{"libqux.so=1-64"}, nil)
@@ -129,73 +118,73 @@ func TestDeriveSets(t *testing.T) {
 		{
 			name: "linked pair, unlinked third",
 			changes: []stableChange{
-				change(setPython, authorAlice, 0, "3.14.1-1"),
-				change(setPythonFoo, authorAlice, time.Second, "1.0-3"),
-				change(setZlib, authorAlice, 2*time.Second, "1.3-1"),
+				change(testkit.Python, testkit.AuthorAlice, 0, "3.14.1-1"),
+				change(testkit.PythonFoo, testkit.AuthorAlice, time.Second, "1.0-3"),
+				change(setZlib, testkit.AuthorAlice, 2*time.Second, "1.3-1"),
 			},
-			want: []map[string]string{{setPython: "3.14.1-1", setPythonFoo: "1.0-3"}},
+			want: []map[string]string{{testkit.Python: "3.14.1-1", testkit.PythonFoo: "1.0-3"}},
 		},
 		{
 			name: "provided name with two providers links both",
 			changes: []stableChange{
-				change("qux", authorAlice, 0, relTarget),
-				change("lib32-qux", authorAlice, time.Second, relTarget),
-				change("qux-app", authorAlice, 2*time.Second, relTarget),
+				change("qux", testkit.AuthorAlice, 0, testkit.VersionTarget),
+				change("lib32-qux", testkit.AuthorAlice, time.Second, testkit.VersionTarget),
+				change("qux-app", testkit.AuthorAlice, 2*time.Second, testkit.VersionTarget),
 			},
-			want: []map[string]string{{"qux": relTarget, "lib32-qux": relTarget, "qux-app": relTarget}},
+			want: []map[string]string{{"qux": testkit.VersionTarget, "lib32-qux": testkit.VersionTarget, "qux-app": testkit.VersionTarget}},
 		},
 		{
 			name: "package name wins over a provider",
 			changes: []stableChange{
-				change("libbar", authorAlice, 0, relTarget),
-				change("libbar-git", authorAlice, time.Second, relTarget),
-				change("bar-app", authorAlice, 2*time.Second, relTarget),
+				change("libbar", testkit.AuthorAlice, 0, testkit.VersionTarget),
+				change("libbar-git", testkit.AuthorAlice, time.Second, testkit.VersionTarget),
+				change("bar-app", testkit.AuthorAlice, 2*time.Second, testkit.VersionTarget),
 			},
-			want: []map[string]string{{"libbar": relTarget, "bar-app": relTarget}},
+			want: []map[string]string{{"libbar": testkit.VersionTarget, "bar-app": testkit.VersionTarget}},
 		},
 		{
 			name: "same pkgbase twice in a burst",
 			changes: []stableChange{
-				change(setPython, authorAlice, 0, "3.14.1-1"),
-				change(setPythonFoo, authorAlice, time.Second, "1.0-3"),
-				change(setPython, authorAlice, 2*time.Second, "3.14.1-2"),
+				change(testkit.Python, testkit.AuthorAlice, 0, "3.14.1-1"),
+				change(testkit.PythonFoo, testkit.AuthorAlice, time.Second, "1.0-3"),
+				change(testkit.Python, testkit.AuthorAlice, 2*time.Second, "3.14.1-2"),
 			},
-			want: []map[string]string{{setPython: "3.14.1-2", setPythonFoo: "1.0-3"}},
+			want: []map[string]string{{testkit.Python: "3.14.1-2", testkit.PythonFoo: "1.0-3"}},
 		},
 		{
 			name: "identical times, later element wins",
 			changes: []stableChange{
-				change(setPython, authorAlice, 0, "3.14.1-2"),
-				change(setPythonFoo, authorAlice, 0, "1.0-3"),
-				change(setPython, authorAlice, 0, "3.14.1-1"),
+				change(testkit.Python, testkit.AuthorAlice, 0, "3.14.1-2"),
+				change(testkit.PythonFoo, testkit.AuthorAlice, 0, "1.0-3"),
+				change(testkit.Python, testkit.AuthorAlice, 0, "3.14.1-1"),
 			},
-			want: []map[string]string{{setPython: "3.14.1-1", setPythonFoo: "1.0-3"}},
+			want: []map[string]string{{testkit.Python: "3.14.1-1", testkit.PythonFoo: "1.0-3"}},
 		},
 		{
 			name:    "single member yields no set",
-			changes: []stableChange{change(setPythonFoo, authorAlice, 0, "1.0-3")},
+			changes: []stableChange{change(testkit.PythonFoo, testkit.AuthorAlice, 0, "1.0-3")},
 		},
 		{
 			name: "linked packages by different authors",
 			changes: []stableChange{
-				change(setPython, authorAlice, 0, "3.14.1-1"),
-				change(setPythonFoo, authorBob, time.Second, "1.0-3"),
+				change(testkit.Python, testkit.AuthorAlice, 0, "3.14.1-1"),
+				change(testkit.PythonFoo, testkit.AuthorBob, time.Second, "1.0-3"),
 			},
 		},
 		{
 			name: "linked packages in different bursts",
 			changes: []stableChange{
-				change(setPython, authorAlice, 0, "3.14.1-1"),
-				change(setPythonFoo, authorAlice, gap+time.Second, "1.0-3"),
+				change(testkit.Python, testkit.AuthorAlice, 0, "3.14.1-1"),
+				change(testkit.PythonFoo, testkit.AuthorAlice, gap+time.Second, "1.0-3"),
 			},
 		},
 		{
 			name: "optdepends with a description",
 			changes: []stableChange{
-				change("qt6-svg", authorAlice, 0, relTarget),
-				change("kde-app", authorAlice, time.Second, relTarget),
+				change("qt6-svg", testkit.AuthorAlice, 0, testkit.VersionTarget),
+				change("kde-app", testkit.AuthorAlice, time.Second, testkit.VersionTarget),
 			},
-			want: []map[string]string{{"qt6-svg": relTarget, "kde-app": relTarget}},
+			want: []map[string]string{{"qt6-svg": testkit.VersionTarget, "kde-app": testkit.VersionTarget}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -219,7 +208,7 @@ func TestDeriveSets(t *testing.T) {
 		})
 	}
 
-	if sets := deriveSets([]stableChange{change(setPython, authorAlice, 0, relTarget)}, gap, nil); sets != nil {
+	if sets := deriveSets([]stableChange{change(testkit.Python, testkit.AuthorAlice, 0, testkit.VersionTarget)}, gap, nil); sets != nil {
 		t.Errorf("nil index: got %v, want nothing", sets)
 	}
 }
@@ -242,7 +231,7 @@ func TestDepIndex(t *testing.T) {
 func TestReleaseSetLabel(t *testing.T) {
 	t.Parallel()
 
-	two := releaseSet{Members: map[string]string{"b": relTarget, "a": relTarget}}
+	two := releaseSet{Members: map[string]string{"b": testkit.VersionTarget, "a": testkit.VersionTarget}}
 	if got := two.label(); got != "a, b" {
 		t.Errorf("two members: %q", got)
 	}
@@ -265,13 +254,13 @@ func TestAtLeast(t *testing.T) {
 		{"1:2.0-1.1", "1:2.0-1", true},
 		{"2.0-1.1", "1:0.9-1", false},
 		// dotted target, build number above the dot
-		{"1.0-2.2", relNew, true},
+		{"1.0-2.2", testkit.VersionNew, true},
 		// dotted target, build number not above the dot
-		{relNew, relNew, false},
-		{"1.0-3.1", relNew, true},
-		{"1.0-2.5", relTarget, true},
+		{testkit.VersionNew, testkit.VersionNew, false},
+		{"1.0-3.1", testkit.VersionNew, true},
+		{"1.0-2.5", testkit.VersionTarget, true},
 		// a build of a dotted upstream pkgrel carries both dots
-		{"1.0-2.1.1", relNew, true},
+		{"1.0-2.1.1", testkit.VersionNew, true},
 		{"1.0-2.1.1", "1.0-2.2", false},
 	} {
 		if got := atLeast(tc.alhp, tc.target); got != tc.want {
@@ -280,8 +269,8 @@ func TestAtLeast(t *testing.T) {
 	}
 }
 
-func listed(name, base, version, fullRepo string) listedPkg {
-	return listedPkg{
+func listed(name, base, version, fullRepo string) repodb.Entry {
+	return repodb.Entry{
 		Name: name, Base: base, Version: version, FullRepo: fullRepo,
 		Filename: name + "-" + version + "-x86_64.pkg.tar.zst",
 	}
@@ -290,25 +279,25 @@ func listed(name, base, version, fullRepo string) listedPkg {
 func TestClassify(t *testing.T) {
 	t.Parallel()
 
-	repo := testRepoExt + "-" + testMarchV3
+	repo := testkit.RepoExtra + "-" + testkit.MarchV3
 	for _, tc := range []struct {
 		name   string
-		listed []listedPkg
+		listed []repodb.Entry
 		want   memberClass
 	}{
 		{"nothing listed", nil, classAbsent},
-		{"below target", []listedPkg{listed("a", "a", relOld, repo)}, classOld},
-		{"split package half updated", []listedPkg{
-			listed("a", "a", relNew, repo), listed("a-docs", "a", relOld, repo),
+		{"below target", []repodb.Entry{listed("a", "a", testkit.VersionOld, repo)}, classOld},
+		{"split package half updated", []repodb.Entry{
+			listed("a", "a", testkit.VersionNew, repo), listed("a-docs", "a", testkit.VersionOld, repo),
 		}, classOld},
-		{"listed in two repos, one old", []listedPkg{
-			listed("a", "a", relNew, repo), listed("a", "a", relOld, testRepoCore+"-"+testMarchV3),
+		{"listed in two repos, one old", []repodb.Entry{
+			listed("a", "a", testkit.VersionNew, repo), listed("a", "a", testkit.VersionOld, testkit.RepoCore+"-"+testkit.MarchV3),
 		}, classOld},
-		{"all at least the target", []listedPkg{
-			listed("a", "a", relNew, repo), listed("a-docs", "a", "1.0-3.1", repo),
+		{"all at least the target", []repodb.Entry{
+			listed("a", "a", testkit.VersionNew, repo), listed("a-docs", "a", "1.0-3.1", repo),
 		}, classNew},
 	} {
-		if got := classify(tc.listed, relTarget); got != tc.want {
+		if got := classify(tc.listed, testkit.VersionTarget); got != tc.want {
 			t.Errorf("%s: got %d, want %d", tc.name, got, tc.want)
 		}
 	}
@@ -318,18 +307,18 @@ func TestClassify(t *testing.T) {
 type marchClasses map[string]memberClass
 
 // listingOf lists every old or new member once, in extra unless inCore names it.
-func listingOf(march string, members marchClasses, inCore ...string) marchListing {
-	out := make(marchListing)
+func listingOf(march string, members marchClasses, inCore ...string) repodb.Listing {
+	out := make(repodb.Listing)
 	for base, c := range members {
-		repo := testRepoExt
+		repo := testkit.RepoExtra
 		if slices.Contains(inCore, base) {
-			repo = testRepoCore
+			repo = testkit.RepoCore
 		}
 		switch c {
 		case classOld:
-			out[base] = []listedPkg{listed(base, base, relOld, repo+"-"+march)}
+			out[base] = []repodb.Entry{listed(base, base, testkit.VersionOld, repo+"-"+march)}
 		case classNew:
-			out[base] = []listedPkg{listed(base, base, relNew, repo+"-"+march)}
+			out[base] = []repodb.Entry{listed(base, base, testkit.VersionNew, repo+"-"+march)}
 		case classAbsent:
 		}
 	}
@@ -339,17 +328,17 @@ func listingOf(march string, members marchClasses, inCore ...string) marchListin
 func setOf(members ...string) releaseSet {
 	s := releaseSet{Members: make(map[string]string)}
 	for _, m := range members {
-		s.Members[m] = relTarget
+		s.Members[m] = testkit.VersionTarget
 	}
 	return s
 }
 
 // withdrawFrom removes the packages of w from listings, as an applied withdrawal
 // does.
-func withdrawFrom(listings map[string]marchListing, w withdrawal) {
+func withdrawFrom(listings map[string]repodb.Listing, w withdrawal) {
 	for _, listing := range listings {
-		listing[w.Pkgbase] = slices.DeleteFunc(listing[w.Pkgbase], func(p listedPkg) bool {
-			return p.FullRepo == w.FullRepo && slices.ContainsFunc(w.Pkgs, func(o listedPkg) bool {
+		listing[w.Pkgbase] = slices.DeleteFunc(listing[w.Pkgbase], func(p repodb.Entry) bool {
+			return p.FullRepo == w.FullRepo && slices.ContainsFunc(w.Pkgs, func(o repodb.Entry) bool {
 				return o.Name == p.Name && o.Version == p.Version
 			})
 		})
@@ -367,135 +356,135 @@ func withdrawalKeys(ws []withdrawal) []string {
 func TestApplyRules(t *testing.T) {
 	t.Parallel()
 
-	allMarches := []string{testMarchV2, testMarchV3, testMarchV4}
+	allMarches := []string{testkit.MarchV2, testkit.MarchV3, testkit.MarchV4}
 	ab := []releaseSet{setOf("A", "B")}
 	oldOld := marchClasses{"A": classOld, "B": classOld}
 	newAbsent := marchClasses{"A": classNew}
-	extra := func(march, base string) string { return testRepoExt + "-" + march + "/" + base }
+	extra := func(march, base string) string { return testkit.RepoExtra + "-" + march + "/" + base }
 
 	for _, tc := range []struct {
 		name     string
 		sets     []releaseSet
 		marches  []string
-		listings map[string]marchListing
+		listings map[string]repodb.Listing
 		want     []string
 	}{
 		{
 			name: "all old in every march",
 			sets: ab,
-			listings: map[string]marchListing{
-				testMarchV2: listingOf(testMarchV2, oldOld),
-				testMarchV3: listingOf(testMarchV3, oldOld),
-				testMarchV4: listingOf(testMarchV4, oldOld),
+			listings: map[string]repodb.Listing{
+				testkit.MarchV2: listingOf(testkit.MarchV2, oldOld),
+				testkit.MarchV3: listingOf(testkit.MarchV3, oldOld),
+				testkit.MarchV4: listingOf(testkit.MarchV4, oldOld),
 			},
 		},
 		{
 			name: "one absent, two old in two repos",
 			sets: []releaseSet{setOf("A", "B", "C")},
-			listings: map[string]marchListing{
-				testMarchV2: {},
-				testMarchV3: listingOf(testMarchV3, oldOld, "A"),
-				testMarchV4: {},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV2: {},
+				testkit.MarchV3: listingOf(testkit.MarchV3, oldOld, "A"),
+				testkit.MarchV4: {},
 			},
-			want: []string{testRepoCore + "-" + testMarchV3 + "/A", extra(testMarchV3, "B")},
+			want: []string{testkit.RepoCore + "-" + testkit.MarchV3 + "/A", extra(testkit.MarchV3, "B")},
 		},
 		{
 			name: "one new, one old",
 			sets: ab,
-			listings: map[string]marchListing{
-				testMarchV2: {},
-				testMarchV3: listingOf(testMarchV3, marchClasses{"A": classNew, "B": classOld}),
-				testMarchV4: {},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV2: {},
+				testkit.MarchV3: listingOf(testkit.MarchV3, marchClasses{"A": classNew, "B": classOld}),
+				testkit.MarchV4: {},
 			},
-			want: []string{extra(testMarchV3, "B")},
+			want: []string{extra(testkit.MarchV3, "B")},
 		},
 		{
 			name: "all absent",
 			sets: ab,
-			listings: map[string]marchListing{
-				testMarchV2: {}, testMarchV3: {}, testMarchV4: {},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV2: {}, testkit.MarchV3: {}, testkit.MarchV4: {},
 			},
 		},
 		{
 			name: "all new",
 			sets: ab,
-			listings: map[string]marchListing{
-				testMarchV2: {},
-				testMarchV3: listingOf(testMarchV3, marchClasses{"A": classNew, "B": classNew}),
-				testMarchV4: {},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV2: {},
+				testkit.MarchV3: listingOf(testkit.MarchV3, marchClasses{"A": classNew, "B": classNew}),
+				testkit.MarchV4: {},
 			},
 		},
 		{
 			name: "rule 2",
 			sets: ab,
-			listings: map[string]marchListing{
-				testMarchV2: listingOf(testMarchV2, oldOld),
-				testMarchV3: listingOf(testMarchV3, newAbsent),
-				testMarchV4: {},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV2: listingOf(testkit.MarchV2, oldOld),
+				testkit.MarchV3: listingOf(testkit.MarchV3, newAbsent),
+				testkit.MarchV4: {},
 			},
-			want: []string{extra(testMarchV2, "A"), extra(testMarchV2, "B")},
+			want: []string{extra(testkit.MarchV2, "A"), extra(testkit.MarchV2, "B")},
 		},
 		{
 			name: "rule 2 below all new",
 			sets: ab,
-			listings: map[string]marchListing{
-				testMarchV2: listingOf(testMarchV2, oldOld),
-				testMarchV3: listingOf(testMarchV3, marchClasses{"A": classNew, "B": classNew}),
-				testMarchV4: {},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV2: listingOf(testkit.MarchV2, oldOld),
+				testkit.MarchV3: listingOf(testkit.MarchV3, marchClasses{"A": classNew, "B": classNew}),
+				testkit.MarchV4: {},
 			},
 		},
 		{
 			name: "rule 2 below all absent",
 			sets: ab,
-			listings: map[string]marchListing{
-				testMarchV2: listingOf(testMarchV2, oldOld),
-				testMarchV3: {},
-				testMarchV4: {},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV2: listingOf(testkit.MarchV2, oldOld),
+				testkit.MarchV3: {},
+				testkit.MarchV4: {},
 			},
 		},
 		{
 			name: "rule 2 below all old",
 			sets: ab,
-			listings: map[string]marchListing{
-				testMarchV2: listingOf(testMarchV2, oldOld),
-				testMarchV3: listingOf(testMarchV3, oldOld),
-				testMarchV4: {},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV2: listingOf(testkit.MarchV2, oldOld),
+				testkit.MarchV3: listingOf(testkit.MarchV3, oldOld),
+				testkit.MarchV4: {},
 			},
 		},
 		{
 			name: "rule 2 does not look ahead",
 			sets: ab,
-			listings: map[string]marchListing{
-				testMarchV2: listingOf(testMarchV2, oldOld),
-				testMarchV3: listingOf(testMarchV3, marchClasses{"A": classNew, "B": classOld}),
-				testMarchV4: {},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV2: listingOf(testkit.MarchV2, oldOld),
+				testkit.MarchV3: listingOf(testkit.MarchV3, marchClasses{"A": classNew, "B": classOld}),
+				testkit.MarchV4: {},
 			},
-			want: []string{extra(testMarchV3, "B")},
+			want: []string{extra(testkit.MarchV3, "B")},
 		},
 		{
 			name: "unreadable march is not acted on and does not trigger rule 2",
 			sets: ab,
-			listings: map[string]marchListing{
-				testMarchV2: listingOf(testMarchV2, oldOld),
-				testMarchV4: {},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV2: listingOf(testkit.MarchV2, oldOld),
+				testkit.MarchV4: {},
 			},
 		},
 		{
 			name:    "a march without a level is higher than a leveled one",
 			sets:    ab,
-			marches: []string{testMarchV3, testMarchZnver4},
-			listings: map[string]marchListing{
-				testMarchV3:     listingOf(testMarchV3, oldOld),
+			marches: []string{testkit.MarchV3, testMarchZnver4},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV3: listingOf(testkit.MarchV3, oldOld),
 				testMarchZnver4: listingOf(testMarchZnver4, newAbsent),
 			},
-			want: []string{extra(testMarchV3, "A"), extra(testMarchV3, "B")},
+			want: []string{extra(testkit.MarchV3, "A"), extra(testkit.MarchV3, "B")},
 		},
 		{
 			name:    "a leveled march is higher than one without a level",
 			sets:    ab,
-			marches: []string{testMarchV3, testMarchZnver4},
-			listings: map[string]marchListing{
-				testMarchV3:     listingOf(testMarchV3, newAbsent),
+			marches: []string{testkit.MarchV3, testMarchZnver4},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV3: listingOf(testkit.MarchV3, newAbsent),
 				testMarchZnver4: listingOf(testMarchZnver4, oldOld),
 			},
 			want: []string{extra(testMarchZnver4, "A"), extra(testMarchZnver4, "B")},
@@ -503,12 +492,12 @@ func TestApplyRules(t *testing.T) {
 		{
 			name: "two sets sharing a member",
 			sets: []releaseSet{setOf("A", "B"), setOf("B", "C", "D")},
-			listings: map[string]marchListing{
-				testMarchV2: {},
-				testMarchV3: listingOf(testMarchV3, marchClasses{"B": classOld, "C": classOld, "D": classNew}),
-				testMarchV4: {},
+			listings: map[string]repodb.Listing{
+				testkit.MarchV2: {},
+				testkit.MarchV3: listingOf(testkit.MarchV3, marchClasses{"B": classOld, "C": classOld, "D": classNew}),
+				testkit.MarchV4: {},
 			},
-			want: []string{extra(testMarchV3, "B"), extra(testMarchV3, "C")},
+			want: []string{extra(testkit.MarchV3, "B"), extra(testkit.MarchV3, "C")},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -531,11 +520,11 @@ func TestApplyRules(t *testing.T) {
 func TestApplyRulesWithdrawsOnlyOldPackages(t *testing.T) {
 	t.Parallel()
 
-	repo := testRepoExt + "-" + testMarchV3
-	listings := map[string]marchListing{testMarchV3: {
-		"A": {listed("a-docs", "A", relOld, repo), listed("a", "A", relNew, repo)},
+	repo := testkit.RepoExtra + "-" + testkit.MarchV3
+	listings := map[string]repodb.Listing{testkit.MarchV3: {
+		"A": {listed("a-docs", "A", testkit.VersionOld, repo), listed("a", "A", testkit.VersionNew, repo)},
 	}}
-	got := applyRules([]releaseSet{setOf("A", "B")}, []string{testMarchV3}, listings)
+	got := applyRules([]releaseSet{setOf("A", "B")}, []string{testkit.MarchV3}, listings)
 	if len(got) != 1 || len(got[0].Pkgs) != 1 || got[0].Pkgs[0].Name != "a-docs" {
 		t.Errorf("got %+v, want only a-docs", got)
 	}
@@ -590,16 +579,16 @@ func TestBelowTarget(t *testing.T) {
 func TestEntirelyOld(t *testing.T) {
 	t.Parallel()
 
-	listings := map[string]marchListing{
-		testMarchV2: listingOf(testMarchV2, marchClasses{"A": classOld, "B": classOld}),
-		testMarchV3: listingOf(testMarchV3, marchClasses{"A": classNew, "B": classOld}),
+	listings := map[string]repodb.Listing{
+		testkit.MarchV2: listingOf(testkit.MarchV2, marchClasses{"A": classOld, "B": classOld}),
+		testkit.MarchV3: listingOf(testkit.MarchV3, marchClasses{"A": classNew, "B": classOld}),
 	}
-	got := entirelyOld([]releaseSet{setOf("A", "B")}, []string{testMarchV2, testMarchV3}, listings)
-	if _, ok := got[testMarchV2][0]; !ok {
-		t.Errorf("set not reported entirely old in %s: %v", testMarchV2, got)
+	got := entirelyOld([]releaseSet{setOf("A", "B")}, []string{testkit.MarchV2, testkit.MarchV3}, listings)
+	if _, ok := got[testkit.MarchV2][0]; !ok {
+		t.Errorf("set not reported entirely old in %s: %v", testkit.MarchV2, got)
 	}
-	if len(got[testMarchV3]) != 0 {
-		t.Errorf("set reported entirely old in %s: %v", testMarchV3, got)
+	if len(got[testkit.MarchV3]) != 0 {
+		t.Errorf("set reported entirely old in %s: %v", testkit.MarchV3, got)
 	}
 }
 
@@ -609,7 +598,7 @@ func TestEntirelyOld(t *testing.T) {
 func TestRulesLeaveNoMix(t *testing.T) {
 	t.Parallel()
 
-	marches := []string{testMarchV4, testMarchV3, testMarchV2}
+	marches := []string{testkit.MarchV4, testkit.MarchV3, testkit.MarchV2}
 	members := []string{"A", "B", "C"}
 	sets := []releaseSet{setOf(members...)}
 	all := []memberClass{classAbsent, classOld, classNew}
@@ -621,7 +610,7 @@ func TestRulesLeaveNoMix(t *testing.T) {
 	}
 
 	for n := range combinations {
-		listings := make(map[string]marchListing)
+		listings := make(map[string]repodb.Listing)
 		rest := n
 		for _, march := range marches {
 			cls := make(marchClasses)
@@ -655,7 +644,7 @@ func TestRulesLeaveNoMix(t *testing.T) {
 			old := 0
 			for _, m := range members {
 				for _, march := range chain {
-					if c := classify(listings[march][m], relTarget); c != classAbsent {
+					if c := classify(listings[march][m], testkit.VersionTarget); c != classAbsent {
 						if c == classOld {
 							old++
 						}
@@ -671,13 +660,13 @@ func TestRulesLeaveNoMix(t *testing.T) {
 	}
 }
 
-func describe(marches, members []string, listings map[string]marchListing) string {
+func describe(marches, members []string, listings map[string]repodb.Listing) string {
 	letters := map[memberClass]string{classAbsent: "-", classOld: "o", classNew: "n"}
 	var b strings.Builder
 	for _, march := range marches {
 		b.WriteString(march + "[")
 		for _, m := range members {
-			b.WriteString(letters[classify(listings[march][m], relTarget)])
+			b.WriteString(letters[classify(listings[march][m], testkit.VersionTarget)])
 		}
 		b.WriteString("] ")
 	}

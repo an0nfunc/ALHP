@@ -4,9 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/Morganamilo/go-srcinfo"
-	"github.com/sethvargo/go-retry"
-	log "github.com/sirupsen/logrus"
 	"io"
 	"net/http"
 	"os"
@@ -19,6 +16,12 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/Morganamilo/go-srcinfo"
+	"github.com/sethvargo/go-retry"
+	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/internal/glob"
+	"somegit.dev/ALHP/ALHP.GO/internal/proc"
 )
 
 // upstreamUserAgent names ALHP on every request to gitlab.archlinux.org, HTTP and
@@ -474,7 +477,7 @@ func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd.Env = append(os.Environ(), "GIT_HTTP_USER_AGENT="+upstreamUserAgent, "GIT_TERMINAL_PROMPT=0",
 		"GIT_ASKPASS=", "LC_ALL=C")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = killProcessGroup(cmd)
+	cmd.Cancel = proc.KillGroup(cmd)
 	cmd.WaitDelay = time.Second
 
 	return cmd
@@ -485,7 +488,7 @@ func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 // one fails. ALHP must have no other git command running there.
 func removeGitLocks(gitDir string) {
 	locks, _ := filepath.Glob(filepath.Join(gitDir, "*.lock"))
-	refLocks, _ := Glob(filepath.Join(gitDir, "refs", "**", "*.lock"))
+	refLocks, _ := glob.Glob(filepath.Join(gitDir, "refs", "**", "*.lock"))
 	for _, lock := range append(locks, refLocks...) {
 		if err := os.Remove(lock); err != nil {
 			log.Warningf("error removing leftover git lock: %v", err)

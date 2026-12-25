@@ -12,6 +12,9 @@ import (
 
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/soname"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 const (
@@ -20,7 +23,6 @@ const (
 	heldFile    = "foo-1.0-2.1-x86_64.pkg.tar.zst"
 	heldLibFile = "foo-libs-1.0-2.1-x86_64.pkg.tar.zst"
 	heldDbgFile = "foo-debug-1.0-2.1-x86_64.pkg.tar.zst"
-	depGlibc    = "glibc"
 )
 
 // heldPackage writes a package of pkgbase into dir whose .PKGINFO carries the
@@ -28,17 +30,17 @@ const (
 func heldPackage(t *testing.T, dir, file, pkgbase string, lines ...string) string {
 	t.Helper()
 
-	body := "pkgname = " + Package(file).Name() + "\npkgbase = " + pkgbase + "\npkgver = 1.0-2.1\n" +
+	body := "pkgname = " + pkgfile.Package(file).Name() + "\npkgbase = " + pkgbase + "\npkgver = 1.0-2.1\n" +
 		strings.Join(lines, "\n") + "\n"
 	path := filepath.Join(dir, file)
-	writeTestPackage(t, path, []tarMember{{Name: pkginfoName, Content: []byte(body)}})
+	testkit.WriteTestPackage(t, path, []testkit.TarMember{{Name: pkgfile.PkginfoName, Content: []byte(body)}})
 	return path
 }
 
 func TestHeldOutcome(t *testing.T) {
 	t.Parallel()
 
-	mismatch := []SonameMismatch{{Version: "2"}}
+	mismatch := []soname.Mismatch{{Version: "2"}}
 	syncErr := errors.New("sync DB unreadable")
 	tests := []struct {
 		name       string
@@ -168,10 +170,10 @@ func TestHeldDepends(t *testing.T) {
 		want    []string
 		wantErr bool
 	}{
-		{"one package", []string{single}, []string{"cmake", depGlibc}, false},
-		{"split packages, versions stripped", []string{single, lib}, []string{"cmake", depGlibc, "libbar.so", "zlib"}, false},
+		{"one package", []string{single}, []string{"cmake", testkit.Glibc}, false},
+		{"split packages, versions stripped", []string{single, lib}, []string{"cmake", testkit.Glibc, "libbar.so", "zlib"}, false},
 		{"no depends", []string{bare}, nil, false},
-		{"debug package not read", []string{single, dbg}, []string{"cmake", depGlibc}, false},
+		{"debug package not read", []string{single, dbg}, []string{"cmake", testkit.Glibc}, false},
 		{"unreadable", []string{single, bad}, nil, true},
 	}
 	for _, tt := range tests {
@@ -211,10 +213,10 @@ func TestNewTakeover(t *testing.T) {
 	}
 
 	bare := &ent.DBPackage{Packages: []string{heldBase}, MaxVersionBase: heldTag, BuildNo: 1, Lto: dbpackage.LtoEnabled,
-		LastVersionBuild: relNew, BuildTimeStart: start}
+		LastVersionBuild: testkit.VersionNew, BuildTimeStart: start}
 	got = newTakeover(bare, state, nil, false)
 	want = takeover{packages: bare.Packages, counter: buildCounter{heldTag, 1}, version: heldTag, tagRev: tag,
-		lto: dbpackage.LtoEnabled, lastVersionBuild: relNew, buildTimeStart: start}
+		lto: dbpackage.LtoEnabled, lastVersionBuild: testkit.VersionNew, buildTimeStart: start}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("without statistics: got %+v, want %+v", got, want)
 	}

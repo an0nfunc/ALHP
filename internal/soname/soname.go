@@ -1,4 +1,6 @@
-package main
+// Package soname finds the libraries packages provide and need, and the packages
+// built against ones that are gone.
+package soname
 
 import (
 	"archive/tar"
@@ -13,6 +15,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +24,47 @@ import (
 	"github.com/klauspost/compress/zstd"
 	log "github.com/sirupsen/logrus"
 )
+
+// RecordedVerdict is housekeeping's soname check for one latest row: what its
+// recorded baseline finds stale, and whether to re-scan it.
+//
+// Against an incomplete index only unmarked rows are judged: a marked baseline
+// can hold a file-derived entry whose base has a provides entry at another
+// version, and judged against provides alone it would purge a good package.
+//
+// Rows not baselined against the file lists (unmarked, or nil; an empty
+// baseline is a scan with nothing trackable) are re-scanned while the index is
+// complete, their old baseline staying in force until then. A row found stale
+// is not: the re-scan is scoped to declared deps, so on a transitively linked
+// library it would find nothing and record a marked baseline without the
+// stale entry.
+func RecordedVerdict(recorded []string, marked bool, index Index, budgetLeft bool,
+) (stale []Mismatch, backfill bool) {
+	if index.Complete || !marked {
+		stale = staleRecorded(recorded, index.provided)
+	}
+	backfill = len(stale) == 0 && index.Complete && (recorded == nil || !marked) && budgetLeft
+	return stale, backfill
+}
+
+// SplitDepends is the union of the depends db lists for the given pkgnames,
+// matching what srcinfoDepends reads at build time for the whole pkgbase.
+func SplitDepends(db alpm.IDB, pkgnames []string) []string {
+	var deps []string
+	for _, name := range pkgnames {
+		pkg := db.Pkg(name)
+		if pkg == nil {
+			continue
+		}
+		for _, dep := range pkg.Depends().Slice() {
+			deps = append(deps, dep.Name)
+		}
+	}
+	slices.Sort(deps)
+	return slices.Compact(deps)
+}
+
+var reKernelImage = regexp.MustCompile(`^usr/lib/modules/([^/]+)/vmlinuz$`)
 
 // Detection of packages linked against a soname version that no longer exists.
 //
@@ -109,30 +153,30 @@ type sonameKey struct {
 // carries each version.
 type providedSonames map[sonameKey]map[string]string
 
-// sonameIndex is everything the soname checks read off one sync DB snapshot.
+// Index is everything the soname checks read off one sync DB snapshot.
 // It travels as one value so a provides map and a completeness flag from
 // different refreshes can never be paired.
-type sonameIndex struct {
+type Index struct {
 	// provided holds the provides entries, merged with the file lists when
 	// complete.
 	provided providedSonames
 	// filesByPkg lists the keys each pkgname ships as files.
 	filesByPkg map[string][]sonameKey
-	// complete reports that the file lists are merged in and describe the same
+	// Complete reports that the file lists are merged in and describe the same
 	// snapshot as the DBs.
-	complete bool
+	Complete bool
 }
 
-// collectSonameIndex builds the index for h's sync DBs. Their files sit in
+// CollectIndex builds the index for h's sync DBs. Their files sit in
 // syncDir, passed in because go-alpm's DBPath frees the handle's own string.
 // Without matching file lists the index stays provides-only and incomplete
 // rather than failing. Callers must hold the lock that guards h.
-func collectSonameIndex(h *alpm.Handle, syncDir, label string) (sonameIndex, error) {
+func CollectIndex(h *alpm.Handle, syncDir, label string) (Index, error) {
 	dbs, err := h.SyncDBs()
 	if err != nil {
-		return sonameIndex{}, err
+		return Index{}, err
 	}
-	idx := sonameIndex{provided: make(providedSonames)}
+	idx := Index{provided: make(providedSonames)}
 	dbVersions := make(map[string]map[string]string)
 	for _, db := range dbs.Slice() {
 		versions := make(map[string]string)
@@ -150,7 +194,7 @@ func collectSonameIndex(h *alpm.Handle, syncDir, label string) (sonameIndex, err
 		return idx, nil
 	}
 	idx.provided.merge(files)
-	idx.filesByPkg, idx.complete = byPkg, true
+	idx.filesByPkg, idx.Complete = byPkg, true
 	return idx, nil
 }
 
@@ -364,9 +408,9 @@ func carries(versions map[string]string, version string) bool {
 	return false
 }
 
-// SonameMismatch is a needed soname whose base is provided by the repos, but
+// Mismatch is a needed soname whose base is provided by the repos, but
 // only at other versions.
-type SonameMismatch struct {
+type Mismatch struct {
 	Needed soname
 	// Version is the soname version Needed asks for.
 	Version   string
@@ -374,7 +418,7 @@ type SonameMismatch struct {
 	Available []string
 }
 
-func (m SonameMismatch) String() string {
+func (m Mismatch) String() string {
 	return fmt.Sprintf("%s (need %s, %s provide %s)", m.Needed.Name, m.Version,
 		strings.Join(m.Providers, ","), strings.Join(m.Available, ","))
 }
@@ -383,7 +427,7 @@ func (m SonameMismatch) String() string {
 // if nothing carries its base at all. The latter is not an error: such sonames
 // (libs bundled under another name, unversioned soname files, names whose base
 // holds the version) are linked the same way in upstream Arch's own packages.
-func (p providedSonames) mismatch(s soname) *SonameMismatch {
+func (p providedSonames) mismatch(s soname) *Mismatch {
 	base, version, ok := s.base()
 	if !ok {
 		return nil
@@ -393,7 +437,7 @@ func (p providedSonames) mismatch(s soname) *SonameMismatch {
 		return nil
 	}
 
-	return &SonameMismatch{
+	return &Mismatch{
 		Needed:    s,
 		Version:   version,
 		Providers: slices.Compact(slices.Sorted(maps.Values(versions))),
@@ -401,8 +445,8 @@ func (p providedSonames) mismatch(s soname) *SonameMismatch {
 	}
 }
 
-// packageSonames is what inspecting a pkgbase's built packages found.
-type packageSonames struct {
+// Scan is what inspecting a pkgbase's built packages found.
+type Scan struct {
 	// Needed is every DT_NEEDED entry across the packages' ELF objects.
 	Needed map[soname]struct{}
 	// Shipped holds the soname-shaped file names the packages carry, used to
@@ -413,18 +457,18 @@ type packageSonames struct {
 	KernelReleases map[string]struct{}
 }
 
-func newPackageSonames() *packageSonames {
-	return &packageSonames{
+func newPackageSonames() *Scan {
+	return &Scan{
 		Needed:         make(map[soname]struct{}),
 		Shipped:        make(map[string]struct{}),
 		KernelReleases: make(map[string]struct{}),
 	}
 }
 
-// scanPackagesSonames reads DT_NEEDED from every ELF object in the given
+// ScanPackages reads DT_NEEDED from every ELF object in the given
 // packages, as produced by one pkgbase's split packages. One zstd decoder is
 // reused across all of them: each carries async block decoders worth ~34MB.
-func scanPackagesSonames(pkgFiles []string) (*packageSonames, error) {
+func ScanPackages(pkgFiles []string) (*Scan, error) {
 	res := newPackageSonames()
 	if len(pkgFiles) == 0 {
 		return res, nil
@@ -447,7 +491,7 @@ func scanPackagesSonames(pkgFiles []string) (*packageSonames, error) {
 // scanFile adds one .pkg.tar.zst to the result. Non-ELF members and objects
 // without a dynamic section are skipped, as is any member that fails to parse,
 // rather than failing the whole package.
-func (s *packageSonames) scanFile(pkgFile string, zr *zstd.Decoder) error {
+func (s *Scan) scanFile(pkgFile string, zr *zstd.Decoder) error {
 	f, err := os.Open(pkgFile)
 	if err != nil {
 		return err
@@ -527,7 +571,7 @@ func (s *packageSonames) scanFile(pkgFile string, zr *zstd.Decoder) error {
 
 // external drops sonames the package satisfies from its own payload; only the
 // remainder is resolved through the repos.
-func (s *packageSonames) external() []soname {
+func (s *Scan) external() []soname {
 	out := make([]soname, 0, len(s.Needed))
 	for need := range s.Needed {
 		if _, bundled := s.Shipped[need.Name]; bundled {
@@ -544,7 +588,7 @@ func (s *packageSonames) external() []soname {
 //
 // Never nil: a package with nothing to record still has to be distinguishable
 // from one that was never scanned, or housekeeping re-scans it forever.
-func (s *packageSonames) trackable(provided providedSonames) []string {
+func (s *Scan) trackable(provided providedSonames) []string {
 	out := []string{}
 	for _, need := range s.external() {
 		if provided.satisfied(need) {
@@ -558,8 +602,8 @@ func (s *packageSonames) trackable(provided providedSonames) []string {
 // staleRecorded reports recorded sonames that are no longer provided at the
 // recorded version. Malformed entries are ignored so a schema change can never
 // wedge housekeeping.
-func staleRecorded(recorded []string, provided providedSonames) []SonameMismatch {
-	var stale []SonameMismatch
+func staleRecorded(recorded []string, provided providedSonames) []Mismatch {
+	var stale []Mismatch
 	for _, entry := range recorded {
 		s, err := parseSoname(entry)
 		if err != nil {
@@ -572,13 +616,13 @@ func staleRecorded(recorded []string, provided providedSonames) []SonameMismatch
 	return stale
 }
 
-// baseline is what a scan records with this index, and whether it is marked as
+// Baseline is what a scan records with this index, and whether it is marked as
 // recorded against the file lists.
-func (idx sonameIndex) baseline(scan *packageSonames) (sonames []string, files bool) {
-	return scan.trackable(idx.provided), idx.complete
+func (idx Index) Baseline(scan *Scan) (sonames []string, files bool) {
+	return scan.trackable(idx.provided), idx.Complete
 }
 
-// staleAgainstDeps checks freshly scanned sonames without relying on a
+// StaleAgainstDeps checks freshly scanned sonames without relying on a
 // recorded baseline, for packages built before sonames were tracked and for
 // verifying a build's own artifacts.
 //
@@ -586,8 +630,8 @@ func (idx sonameIndex) baseline(scan *packageSonames) (sonames []string, files b
 // satisfier's own provides and the soname files it ships. Scope comes from the
 // satisfier itself rather than the provider names in the index, which keep one
 // of two packages carrying the same key and version.
-func staleAgainstDeps(scan *packageSonames, deps []string, h *alpm.Handle, index sonameIndex,
-) ([]SonameMismatch, error) {
+func StaleAgainstDeps(scan *Scan, deps []string, h *alpm.Handle, index Index,
+) ([]Mismatch, error) {
 	dbs, err := h.SyncDBs()
 	if err != nil {
 		return nil, err
@@ -618,8 +662,8 @@ func staleAgainstDeps(scan *packageSonames, deps []string, h *alpm.Handle, index
 // index matters because FindSatisfier returns only one of possibly several
 // providers of a dep string, and repos carry bases at different versions from
 // different packages (libavcodec.so, libfltk.so, ...).
-func staleInScope(scan *packageSonames, scope map[sonameKey]struct{}, provided providedSonames) []SonameMismatch {
-	var stale []SonameMismatch
+func staleInScope(scan *Scan, scope map[sonameKey]struct{}, provided providedSonames) []Mismatch {
+	var stale []Mismatch
 	for _, need := range scan.external() {
 		base, _, ok := need.base()
 		if !ok {
@@ -635,7 +679,7 @@ func staleInScope(scan *packageSonames, scope map[sonameKey]struct{}, provided p
 	return stale
 }
 
-func mismatchStrings(mismatches []SonameMismatch) string {
+func MismatchStrings(mismatches []Mismatch) string {
 	out := make([]string, 0, len(mismatches))
 	for _, m := range mismatches {
 		out = append(out, m.String())

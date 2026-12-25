@@ -15,6 +15,7 @@ import (
 
 	"github.com/Morganamilo/go-srcinfo"
 	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 )
 
 // Rewriting the upper-bounded conflicts/replaces entries our pkgrel bump defeats.
@@ -29,7 +30,7 @@ import (
 //
 // PKGBUILD text is rewritten here, which the rest of ALHP deliberately avoids:
 // the only other edits are rePkgRel, line-anchored on a variable every PKGBUILD
-// must define, and pinKernelRelease, limited to PKGBUILDs that write $pkgrel
+// must define, and kernelrelease.Pin, limited to PKGBUILDs that write $pkgrel
 // into a localversion file. What makes this one acceptable is that the result
 // is proven before the package can ship, by prepareBoundRewrite's three
 // assertions and the artifact check in checkArtifactBounds. A rewrite that
@@ -89,7 +90,7 @@ var (
 // rewriteLEBound turns an upper bound into the strict bound one upstream pkgrel
 // above it, reporting false for the bounds that must be left alone.
 //
-// The decomposition matches splitPkgRel and upstreamVersion, the last
+// The decomposition matches pkgver.SplitPkgRel and pkgver.Upstream, the last
 // dot-separated component of pkgrel, so the increment and the build-number strip
 // agree by construction. Splitting on the last dash leaves an epoch untouched,
 // so "1:3.26.4-5" needs no special case.
@@ -852,7 +853,7 @@ func (p *ProtoPackage) reparseSrcinfo(ctx context.Context) (*srcinfo.Srcinfo, er
 // `replaces` plural. Both are read in one pass, since the cost here is
 // decompressing the archive rather than matching the lines.
 func artifactBounds(pkgFile string) ([]string, error) {
-	values, err := Package(pkgFile).pkginfoValues("conflict", "replaces")
+	values, err := pkgfile.Package(pkgFile).PkginfoValues("conflict", "replaces")
 	if err != nil {
 		return nil, err
 	}

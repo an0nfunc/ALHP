@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 // not parallel: withConf mutates the package-level conf
@@ -13,7 +15,7 @@ func TestLevelNames(t *testing.T) { //nolint:paralleltest
 	conf.Arch = "x86_64"
 	conf.Basedir.Repo, conf.Basedir.Work = t.TempDir(), t.TempDir()
 	repo, work := conf.Basedir.Repo, conf.Basedir.Work
-	const fullRepo = testRepoCore + "-" + testMarchV3
+	const fullRepo = testkit.RepoCore + "-" + testkit.MarchV3
 
 	type want struct {
 		stable     bool
@@ -29,10 +31,10 @@ func TestLevelNames(t *testing.T) { //nolint:paralleltest
 	}
 	stableWant := want{
 		stable: true, stateDir: "core-x86_64", chroot: "chroot",
-		pacmanConf: "/usr/share/devtools/pacman.conf.d/multilib.conf", syncDB: testRepoCore,
+		pacmanConf: "/usr/share/devtools/pacman.conf.d/multilib.conf", syncDB: testkit.RepoCore,
 		targetDir: filepath.Join(work, "to_be_moved", fullRepo),
 		filesDir:  filepath.Join(repo, fullRepo, "os", "x86_64"),
-		logDir:    filepath.Join(repo, "logs", testMarchV3),
+		logDir:    filepath.Join(repo, "logs", testkit.MarchV3),
 		order:     []string{""},
 	}
 	tests := []struct {
@@ -48,7 +50,7 @@ func TestLevelNames(t *testing.T) { //nolint:paralleltest
 			pacmanConf: "/usr/share/devtools/pacman.conf.d/multilib-testing.conf", syncDB: "core-testing",
 			targetDir: filepath.Join(work, "held", levelTesting, fullRepo),
 			filesDir:  filepath.Join(work, "held", levelTesting, fullRepo),
-			logDir:    filepath.Join(repo, "logs", levelTesting, testMarchV3),
+			logDir:    filepath.Join(repo, "logs", levelTesting, testkit.MarchV3),
 			schema:    "prebuild_testing",
 			order:     []string{levelTesting, ""},
 		}},
@@ -57,7 +59,7 @@ func TestLevelNames(t *testing.T) { //nolint:paralleltest
 			pacmanConf: "/usr/share/devtools/pacman.conf.d/multilib-staging.conf", syncDB: "core-staging",
 			targetDir: filepath.Join(work, "held", levelStaging, fullRepo),
 			filesDir:  filepath.Join(work, "held", levelStaging, fullRepo),
-			logDir:    filepath.Join(repo, "logs", levelStaging, testMarchV3),
+			logDir:    filepath.Join(repo, "logs", levelStaging, testkit.MarchV3),
 			schema:    "prebuild_staging",
 			order:     []string{levelStaging, levelTesting, ""},
 		}},
@@ -73,13 +75,13 @@ func TestLevelNames(t *testing.T) { //nolint:paralleltest
 			t.Errorf("%s: available() = %t", tt.name, got)
 		}
 		for _, c := range []struct{ what, got, want string }{
-			{"stateDir", l.stateDir(testRepoCore), tt.stateDir},
+			{"stateDir", l.stateDir(testkit.RepoCore), tt.stateDir},
 			{"chrootBase", l.chrootBase(), tt.chroot},
 			{"pacmanConf", l.pacmanConf(), tt.pacmanConf},
-			{"syncDBName", l.syncDBName(testRepoCore), tt.syncDB},
+			{"syncDBName", l.syncDBName(testkit.RepoCore), tt.syncDB},
 			{"targetDir", l.targetDir(fullRepo), tt.targetDir},
 			{"filesDir", l.filesDir(fullRepo), tt.filesDir},
-			{"logDir", l.logDir(testMarchV3), tt.logDir},
+			{"logDir", l.logDir(testkit.MarchV3), tt.logDir},
 			{"schema", l.schema(), tt.schema},
 		} {
 			if c.got != c.want {
@@ -201,7 +203,7 @@ func TestQueueIdentity(t *testing.T) {
 	t.Parallel()
 
 	at := func(l *level) *ProtoPackage {
-		return &ProtoPackage{Pkgbase: testPkgbase, FullRepo: testRepoCore + "-" + testMarchV3, level: l}
+		return &ProtoPackage{Pkgbase: testkit.Pkgbase, FullRepo: testkit.RepoCore + "-" + testkit.MarchV3, level: l}
 	}
 	tests := []struct {
 		name      string
@@ -237,7 +239,7 @@ func TestMetricRepo(t *testing.T) {
 		{&level{name: levelTesting}, "core-testing-x86-64-v3"},
 		{&level{name: levelStaging}, "core-staging-x86-64-v3"},
 	} {
-		p := &ProtoPackage{Repo: testRepoCore, March: testMarchV3, FullRepo: testRepoCore + "-" + testMarchV3, level: tt.level}
+		p := &ProtoPackage{Repo: testkit.RepoCore, March: testkit.MarchV3, FullRepo: testkit.RepoCore + "-" + testkit.MarchV3, level: tt.level}
 		if got := p.metricRepo(); got != tt.want {
 			t.Errorf("level %q: got %q, want %q", tt.level.String(), got, tt.want)
 		}

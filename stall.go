@@ -3,13 +3,12 @@ package main
 import (
 	"errors"
 	"fmt"
-	log "github.com/sirupsen/logrus"
 	"io"
-	"os"
-	"os/exec"
 	"sync/atomic"
-	"syscall"
 	"time"
+
+	"somegit.dev/ALHP/ALHP.GO/internal/config"
+	"somegit.dev/ALHP/ALHP.GO/internal/proc"
 )
 
 var (
@@ -67,8 +66,8 @@ type stallLimits struct {
 // newStallLimits reads the configured windows. Zero disables that window.
 func newStallLimits(stall, silence string) stallLimits {
 	return stallLimits{
-		stall:   confDuration(stall, defaultStallTimeout, "build.stall_timeout"),
-		silence: confDuration(silence, defaultSilenceTimeout, "build.silence_timeout"),
+		stall:   config.Duration(stall, defaultStallTimeout, "build.stall_timeout"),
+		silence: config.Duration(silence, defaultSilenceTimeout, "build.silence_timeout"),
 	}
 }
 
@@ -92,25 +91,7 @@ func (l stallLimits) reason(cause error) string {
 
 // buildTimeout returns the absolute wall-clock cap per build. Zero (the default) disables it.
 func buildTimeout() time.Duration {
-	return confDuration(conf.Build.Timeout, 0, "build.timeout")
-}
-
-// confDuration parses raw, the value of the setting called name. An empty,
-// invalid or negative one gives def.
-func confDuration(raw string, def time.Duration, name string) time.Duration {
-	if raw == "" {
-		return def
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil {
-		log.Warningf("invalid %s %q, falling back to %s: %v", name, raw, def, err)
-		return def
-	}
-	if d < 0 {
-		log.Warningf("negative %s %q, falling back to %s", name, raw, def)
-		return def
-	}
-	return d
+	return config.Duration(conf.Build.Timeout, 0, "build.timeout")
 }
 
 // killReason classifies a build's cancel cause, reporting the Prometheus label and
@@ -129,28 +110,6 @@ func killReason(cause error) (metric, skipReason string, ok bool) {
 		return "timeout", SkipReasonTimeout, true
 	default:
 		return "", "", false
-	}
-}
-
-// killProcessGroup builds a cmd.Cancel function that SIGKILLs the entire process
-// group of cmd. It requires SysProcAttr.Setpgid, which makes the group id equal to
-// the child's pid; signaling the pid alone would leave nested containers running.
-// Unlike the default Cancel, which goes through os.Process and so is protected
-// against pid reuse, this signals a raw pid. Cmd.Wait reaps the child before it
-// resolves the cancel handshake, so a cancel landing in that window signals a
-// released pid; that needs a full pid wraparound inside a microsecond to bite.
-//
-// Only works when ALHP itself runs as root. makechrootpkg elevates via sudo, so
-// the whole build tree is root-owned; signaling it from an unprivileged ALHP
-// returns EPERM and kills nothing. That is why network-isolated builds route
-// cancellation through the alhp-netns helper instead, which does the killing as
-// root. This path remains for build.network_isolation: false.
-func killProcessGroup(cmd *exec.Cmd) func() error {
-	return func() error {
-		if cmd.Process == nil {
-			return os.ErrProcessDone
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 }
 
@@ -266,7 +225,7 @@ func (m *buildMonitor) poll(pid int, out *progressWriter, limits stallLimits, on
 		default:
 		}
 
-		memory, cpu := sampleProcessTree(pid)
+		memory, cpu := proc.SampleTree(pid)
 		if memory > peakMemory {
 			peakMemory = memory
 		}

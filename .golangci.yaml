@@ -26,6 +26,7 @@ linters:
     - noinlineerr
     - nonamedreturns
     - tagalign
+    - testpackage
     - varnamelen
     - wrapcheck
     - wsl

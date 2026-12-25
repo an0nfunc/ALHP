@@ -6,6 +6,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"somegit.dev/ALHP/ALHP.GO/internal/config"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 // TestCancelPipeReachesGrandchild is the sibling of TestKillProcessGroup for the
@@ -36,7 +39,7 @@ kill -KILL 0`
 	}
 	defer release()
 
-	grandchild := startGrandchildTree(t, cmd)
+	grandchild := testkit.StartGrandchildTree(t, cmd)
 	cancel()
 
 	waited := make(chan error, 1)
@@ -51,7 +54,7 @@ kill -KILL 0`
 		t.Fatal("Wait did not return after cancel")
 	}
 
-	requireGone(t, grandchild)
+	testkit.RequireGone(t, grandchild)
 }
 
 // testBuildID stands in for the uuid build() mints per build.
@@ -71,7 +74,7 @@ func withConf(t *testing.T) {
 	t.Helper()
 
 	prev := conf
-	conf = &Conf{}
+	conf = &config.Conf{}
 	t.Cleanup(func() { conf = prev })
 }
 

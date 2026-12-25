@@ -15,6 +15,9 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/internal/config"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
 )
 
 // The release watcher follows state.git while a build cycle runs.
@@ -77,7 +80,7 @@ func releaseSetsMode() string {
 }
 
 func releaseSetsInterval() time.Duration {
-	d := confDuration(conf.ReleaseSets.Interval, defaultReleaseInterval, "release_sets.interval")
+	d := config.Duration(conf.ReleaseSets.Interval, defaultReleaseInterval, "release_sets.interval")
 	if d < minReleaseInterval {
 		log.Warningf("release_sets.interval %s is below %s, falling back to %s",
 			d, minReleaseInterval, defaultReleaseInterval)
@@ -87,11 +90,11 @@ func releaseSetsInterval() time.Duration {
 }
 
 func releaseSetsBurstGap() time.Duration {
-	return confDuration(conf.ReleaseSets.BurstGap, defaultBurstGap, "release_sets.burst_gap")
+	return config.Duration(conf.ReleaseSets.BurstGap, defaultBurstGap, "release_sets.burst_gap")
 }
 
 func releaseSetsLookback() time.Duration {
-	return confDuration(conf.ReleaseSets.Lookback, defaultReleaseLookback, "release_sets.lookback")
+	return config.Duration(conf.ReleaseSets.Lookback, defaultReleaseLookback, "release_sets.lookback")
 }
 
 // stableChanges reads the added and modified state files of the stable repos
@@ -284,7 +287,7 @@ func (w *releaseWatcher) currentSets() []releaseSet {
 // against listings in memory.
 type passIO struct {
 	// read returns the listings of the readable marches only.
-	read func(ctx context.Context) map[string]marchListing
+	read func(ctx context.Context) map[string]repodb.Listing
 	// withdraw returns once the withdrawals were applied or given up on.
 	withdraw func(ctx context.Context, w []withdrawal)
 }
@@ -384,8 +387,8 @@ func runPass(ctx context.Context, sets []releaseSet, marches []string, io passIO
 
 // listedIn returns the packages of w that listings still carries, and false when
 // the march of w could not be read.
-func listedIn(listings map[string]marchListing, w withdrawal) ([]listedPkg, bool) {
-	_, march := splitFullRepo(w.FullRepo)
+func listedIn(listings map[string]repodb.Listing, w withdrawal) ([]repodb.Entry, bool) {
+	_, march := repodb.SplitRepo(w.FullRepo)
 	listing, ok := listings[march]
 	if !ok {
 		return nil, false
@@ -406,8 +409,8 @@ func setsOf(pkgbase string, sets []releaseSet) string {
 
 // readMarchListings reads every march of conf.March, leaving out the ones whose
 // databases cannot be read.
-func readMarchListings(ctx context.Context) map[string]marchListing {
-	listings := make(map[string]marchListing, len(conf.March))
+func readMarchListings(ctx context.Context) map[string]repodb.Listing {
+	listings := make(map[string]repodb.Listing, len(conf.March))
 	for _, march := range conf.March {
 		listing, err := readMarchListing(ctx, march)
 		if err != nil {
@@ -563,7 +566,7 @@ func (w *releaseWatcher) run(ctx context.Context) {
 // cannot be read is left for movePackagesLive to judge.
 func supersededStaged(files []string, sets []releaseSet) (drop, pkgbases []string) {
 	for _, file := range files {
-		pkg := Package(file)
+		pkg := pkgfile.Package(file)
 		base, err := pkg.Pkgbase()
 		if err != nil {
 			log.Debugf("[RS] leaving %s staged, pkgbase unreadable: %v", filepath.Base(file), err)

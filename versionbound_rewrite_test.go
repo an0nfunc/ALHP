@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/Morganamilo/go-srcinfo"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
 func TestRewriteLEBound(t *testing.T) {
@@ -404,11 +406,11 @@ func TestArtifactBounds(t *testing.T) {
 	}, "\n")
 
 	path := filepath.Join(t.TempDir(), "geocode-glib-3.26.4-6-x86_64.pkg.tar.zst")
-	writeTestPackage(t, path, []tarMember{
+	testkit.WriteTestPackage(t, path, []testkit.TarMember{
 		// real archives carry .PKGINFO third, so the fixture does too
 		{Name: ".BUILDINFO", Content: []byte("format = 2\n")},
 		{Name: ".MTREE", Content: []byte("#mtree\n")},
-		{Name: pkginfoName, Content: []byte(pkginfo)},
+		{Name: pkgfile.PkginfoName, Content: []byte(pkginfo)},
 		{Name: "usr/lib/libgeocode-glib-2.so", Content: []byte("payload")},
 	})
 

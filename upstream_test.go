@@ -18,10 +18,8 @@ import (
 	"time"
 
 	"github.com/sethvargo/go-retry"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
-
-// testRef is the tag the tests clone and fetch.
-const testRef = "1-1"
 
 const testSrcinfo = `pkgbase = libsigc++
 	pkgver = 2.12.1
@@ -50,18 +48,6 @@ func testUpstream(t *testing.T, baseURL string, clone func(ctx context.Context, 
 		cloneSlots:     make(chan struct{}, maxConcurrentClones),
 		srcinfos:       make(map[string]*onceResult),
 		trees:          make(map[string]*onceResult),
-	}
-}
-
-// fakeClone stands in for git: it writes a PKGBUILD into dir and counts calls.
-func fakeClone(calls *atomic.Int64) func(ctx context.Context, url, ref, dir string) error {
-	return func(_ context.Context, _, ref, dir string) error {
-		calls.Add(1)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-
-		return os.WriteFile(filepath.Join(dir, "PKGBUILD"), []byte("pkgver="+ref+"\n"), 0o600)
 	}
 }
 
@@ -140,7 +126,7 @@ func TestFetchSrcinfoRejectsOversizedBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if _, err := testUpstream(t, srv.URL, nil).fetchSrcinfo(t.Context(), testPkgbase, testRef); err == nil {
+	if _, err := testUpstream(t, srv.URL, nil).fetchSrcinfo(t.Context(), testkit.Pkgbase, testkit.Tag); err == nil {
 		t.Fatal("fetchSrcinfo accepted a body over maxSrcinfoSize")
 	}
 }
@@ -156,7 +142,7 @@ func TestFetchSrcinfoRefusesInvalidMeta(t *testing.T) {
 	defer srv.Close()
 
 	u := testUpstream(t, srv.URL, nil)
-	for _, tc := range []struct{ pkgbase, ref string }{{"..", testRef}, {testPkgbase, "../../x"}, {testPkgbase, "a?b"}} {
+	for _, tc := range []struct{ pkgbase, ref string }{{"..", testkit.Tag}, {testkit.Pkgbase, "../../x"}, {testkit.Pkgbase, "a?b"}} {
 		if _, err := u.fetchSrcinfo(t.Context(), tc.pkgbase, tc.ref); !errors.Is(err, ErrInvalidMeta) {
 			t.Errorf("fetchSrcinfo(%q, %q) = %v, want ErrInvalidMeta", tc.pkgbase, tc.ref, err)
 		}
@@ -170,13 +156,13 @@ func TestTreeClonesOncePerKey(t *testing.T) {
 	t.Parallel()
 
 	var calls atomic.Int64
-	u := testUpstream(t, "https://example.invalid", fakeClone(&calls))
+	u := testUpstream(t, "https://example.invalid", testkit.FakeClone(&calls))
 
 	var wg sync.WaitGroup
 	dirs := make([]string, 8)
 	for i := range dirs {
 		wg.Go(func() {
-			dir, err := u.tree(t.Context(), testPkgbase, testRef)
+			dir, err := u.tree(t.Context(), testkit.Pkgbase, testkit.Tag)
 			if err != nil {
 				t.Errorf("tree: %v", err)
 			}
@@ -188,11 +174,11 @@ func TestTreeClonesOncePerKey(t *testing.T) {
 	if n := calls.Load(); n != 1 {
 		t.Errorf("%d concurrent callers on one key cloned %d times, want 1", len(dirs), n)
 	}
-	if want := filepath.Join(u.cacheDir, testPkgbase, testRef); slices.ContainsFunc(dirs, func(d string) bool { return d != want }) {
+	if want := filepath.Join(u.cacheDir, testkit.Pkgbase, testkit.Tag); slices.ContainsFunc(dirs, func(d string) bool { return d != want }) {
 		t.Errorf("tree dirs = %q, want all %q", dirs, want)
 	}
 
-	if _, err := u.tree(t.Context(), testPkgbase, "main"); err != nil {
+	if _, err := u.tree(t.Context(), testkit.Pkgbase, "main"); err != nil {
 		t.Fatalf("tree at another ref: %v", err)
 	}
 	if n := calls.Load(); n != 2 {
@@ -204,11 +190,11 @@ func TestTreeCachesFailure(t *testing.T) {
 	t.Parallel()
 
 	var calls atomic.Int64
-	u := testUpstream(t, "https://example.invalid", transientClone(&calls))
+	u := testUpstream(t, "https://example.invalid", testkit.TransientClone(&calls))
 	u.maxRetries = 0
 
 	for range 3 {
-		if _, err := u.tree(t.Context(), testPkgbase, testRef); err == nil {
+		if _, err := u.tree(t.Context(), testkit.Pkgbase, testkit.Tag); err == nil {
 			t.Fatal("tree succeeded on a failing clone")
 		}
 	}
@@ -221,9 +207,9 @@ func TestTreeRefusesInvalidMeta(t *testing.T) {
 	t.Parallel()
 
 	var calls atomic.Int64
-	u := testUpstream(t, "https://example.invalid", fakeClone(&calls))
+	u := testUpstream(t, "https://example.invalid", testkit.FakeClone(&calls))
 
-	for _, tc := range []struct{ pkgbase, ref string }{{"..", testRef}, {testPkgbase, "../../x"}, {testPkgbase, ""}} {
+	for _, tc := range []struct{ pkgbase, ref string }{{"..", testkit.Tag}, {testkit.Pkgbase, "../../x"}, {testkit.Pkgbase, ""}} {
 		_, err := u.tree(t.Context(), tc.pkgbase, tc.ref)
 		if !errors.Is(err, ErrInvalidMeta) {
 			t.Errorf("tree(%q, %q) = %v, want ErrInvalidMeta", tc.pkgbase, tc.ref, err)
@@ -243,11 +229,11 @@ func TestSetupBuildDirCopiesCachedTree(t *testing.T) { //nolint:paralleltest
 	conf.Basedir.Work = t.TempDir()
 
 	var calls atomic.Int64
-	u := clonedBy(t, fakeClone(&calls))
+	u := clonedBy(t, testkit.FakeClone(&calls))
 
 	setup := func(march string) string {
 		t.Helper()
-		p := &ProtoPackage{Pkgbase: testPkgbase, Version: testRef, March: march, State: &StateInfo{TagVer: testRef}}
+		p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Version: testkit.Tag, March: march, State: &StateInfo{TagVer: testkit.Tag}}
 		dir, err := p.setupBuildDir(t.Context(), u)
 		if err != nil {
 			t.Fatalf("setupBuildDir(%s): %v", march, err)
@@ -259,15 +245,15 @@ func TestSetupBuildDirCopiesCachedTree(t *testing.T) { //nolint:paralleltest
 		return dir
 	}
 
-	v3 := setup(testMarchV3)
-	if want := filepath.Join(conf.Basedir.Work, buildDir, testMarchV3, testPkgbase+"-"+testRef); v3 != want {
+	v3 := setup(testkit.MarchV3)
+	if want := filepath.Join(conf.Basedir.Work, buildDir, testkit.MarchV3, testkit.Pkgbase+"-"+testkit.Tag); v3 != want {
 		t.Errorf("build dir = %q, want %q", v3, want)
 	}
 	if err := os.Truncate(filepath.Join(v3, "PKGBUILD"), 0); err != nil {
 		t.Fatal(err)
 	}
 
-	cache, err := u.tree(t.Context(), testPkgbase, testRef)
+	cache, err := u.tree(t.Context(), testkit.Pkgbase, testkit.Tag)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +275,7 @@ func TestNewUpstreamStartsEmpty(t *testing.T) {
 	t.Parallel()
 
 	dir := filepath.Join(t.TempDir(), "srccache")
-	stale := filepath.Join(dir, testPkgbase, testRef)
+	stale := filepath.Join(dir, testkit.Pkgbase, testkit.Tag)
 	if err := os.MkdirAll(stale, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +322,7 @@ func TestFetchSrcinfoNotFoundIsAnAnswer(t *testing.T) {
 	var status atomic.Int64
 	u := testUpstream(t, statusServer(t, &status, new(atomic.Int64)).URL, nil)
 	fetch := func(ref int) error {
-		_, err := u.fetchSrcinfo(t.Context(), testPkgbase, strconv.Itoa(ref))
+		_, err := u.fetchSrcinfo(t.Context(), testkit.Pkgbase, strconv.Itoa(ref))
 		return err
 	}
 
@@ -380,13 +366,13 @@ func TestFetchSrcinfoBreakerOpens(t *testing.T) {
 			u := testUpstream(t, srv.URL, nil)
 
 			for i := range maxUpstreamFailures {
-				if _, err := u.fetchSrcinfo(t.Context(), testPkgbase, strconv.Itoa(i)); errors.Is(err, ErrUpstreamUnavailable) {
+				if _, err := u.fetchSrcinfo(t.Context(), testkit.Pkgbase, strconv.Itoa(i)); errors.Is(err, ErrUpstreamUnavailable) {
 					t.Fatalf("breaker open after %d failures, want %d", i, maxUpstreamFailures)
 				}
 			}
 			sent := requests.Load()
 
-			_, err := u.fetchSrcinfo(t.Context(), testPkgbase, "next")
+			_, err := u.fetchSrcinfo(t.Context(), testkit.Pkgbase, "next")
 			if !errors.Is(err, ErrUpstreamUnavailable) || !errors.Is(err, errSourceUnavailable) {
 				t.Errorf("fetch after %d failures = %v, want ErrUpstreamUnavailable", maxUpstreamFailures, err)
 			}
@@ -395,19 +381,6 @@ func TestFetchSrcinfoBreakerOpens(t *testing.T) {
 			}
 		})
 	}
-}
-
-// failClone stands in for a git that fails every clone with msg.
-func failClone(calls *atomic.Int64, msg string) func(ctx context.Context, url, ref, dir string) error {
-	return func(context.Context, string, string, string) error {
-		calls.Add(1)
-		return errors.New(msg)
-	}
-}
-
-// transientClone fails the way a network outage does.
-func transientClone(calls *atomic.Int64) func(ctx context.Context, url, ref, dir string) error {
-	return failClone(calls, "fatal: unable to access 'https://gitlab.archlinux.org/': Could not resolve host: gitlab.archlinux.org")
 }
 
 var (
@@ -453,10 +426,10 @@ func TestTreeAnsweredIsNotRetried(t *testing.T) {
 			t.Parallel()
 
 			var calls atomic.Int64
-			u := testUpstream(t, "https://example.invalid", failClone(&calls, msg))
+			u := testUpstream(t, "https://example.invalid", testkit.FailClone(&calls, msg))
 			u.failures.Store(maxUpstreamFailures - 1)
 
-			if _, err := u.tree(t.Context(), testPkgbase, testRef); !errors.Is(err, errSourceUnavailable) {
+			if _, err := u.tree(t.Context(), testkit.Pkgbase, testkit.Tag); !errors.Is(err, errSourceUnavailable) {
 				t.Errorf("tree = %v, want errSourceUnavailable", err)
 			}
 			if n := calls.Load(); n != 1 {
@@ -473,7 +446,7 @@ func TestTreeRetriesTransientFailure(t *testing.T) {
 	t.Parallel()
 
 	var calls, failed atomic.Int64
-	fail, succeed := transientClone(&failed), fakeClone(&calls)
+	fail, succeed := testkit.TransientClone(&failed), testkit.FakeClone(&calls)
 	u := testUpstream(t, "https://example.invalid", func(ctx context.Context, url, ref, dir string) error {
 		if failed.Load() < 2 {
 			return fail(ctx, url, ref, dir)
@@ -481,7 +454,7 @@ func TestTreeRetriesTransientFailure(t *testing.T) {
 		return succeed(ctx, url, ref, dir)
 	})
 
-	if _, err := u.tree(t.Context(), testPkgbase, testRef); err != nil {
+	if _, err := u.tree(t.Context(), testkit.Pkgbase, testkit.Tag); err != nil {
 		t.Fatalf("tree after two transient failures: %v", err)
 	}
 	if calls.Load() != 1 || failed.Load() != 2 {
@@ -499,20 +472,20 @@ func TestTreeBreakerStopsRetries(t *testing.T) {
 
 	var status, requests, calls atomic.Int64
 	status.Store(http.StatusOK)
-	u := testUpstream(t, statusServer(t, &status, &requests).URL, transientClone(&calls))
+	u := testUpstream(t, statusServer(t, &status, &requests).URL, testkit.TransientClone(&calls))
 	u.maxRetries = 100
 
-	if _, err := u.tree(t.Context(), testPkgbase, testRef); !errors.Is(err, ErrUpstreamUnavailable) {
+	if _, err := u.tree(t.Context(), testkit.Pkgbase, testkit.Tag); !errors.Is(err, ErrUpstreamUnavailable) {
 		t.Errorf("tree = %v, want ErrUpstreamUnavailable", err)
 	}
 	if n := calls.Load(); n != maxUpstreamFailures {
 		t.Errorf("cloned %d times, want %d", n, maxUpstreamFailures)
 	}
 
-	if _, err := u.tree(t.Context(), "other", testRef); !errors.Is(err, ErrUpstreamUnavailable) {
+	if _, err := u.tree(t.Context(), "other", testkit.Tag); !errors.Is(err, ErrUpstreamUnavailable) {
 		t.Errorf("tree of another package = %v, want ErrUpstreamUnavailable", err)
 	}
-	if _, err := u.fetchSrcinfo(t.Context(), "other", testRef); !errors.Is(err, ErrUpstreamUnavailable) {
+	if _, err := u.fetchSrcinfo(t.Context(), "other", testkit.Tag); !errors.Is(err, ErrUpstreamUnavailable) {
 		t.Errorf("fetchSrcinfo = %v, want ErrUpstreamUnavailable", err)
 	}
 	if calls.Load() != maxUpstreamFailures || requests.Load() != 0 {
@@ -534,10 +507,10 @@ func TestTreeErrorContract(t *testing.T) {
 		notWant error
 	}{
 		// these two must give up before the breaker would, so it cannot mask them
-		{"retries exhausted", testPkgbase, func(u *upstream) {
+		{"retries exhausted", testkit.Pkgbase, func(u *upstream) {
 			u.maxRetries = 1
 		}, []error{errSourceUnavailable}, ErrUpstreamUnavailable},
-		{"max duration", testPkgbase, func(u *upstream) {
+		{"max duration", testkit.Pkgbase, func(u *upstream) {
 			u.maxRetries = 100
 			u.maxDuration = time.Millisecond
 			transient := u.clone
@@ -546,7 +519,7 @@ func TestTreeErrorContract(t *testing.T) {
 				return transient(ctx, url, ref, dir)
 			}
 		}, []error{errSourceUnavailable}, ErrUpstreamUnavailable},
-		{"attempt timeout", testPkgbase, func(u *upstream) {
+		{"attempt timeout", testkit.Pkgbase, func(u *upstream) {
 			u.maxRetries = 0
 			u.attemptTimeout = 10 * time.Millisecond
 			u.clone = func(ctx context.Context, _, _, _ string) error {
@@ -554,21 +527,21 @@ func TestTreeErrorContract(t *testing.T) {
 				return ctx.Err()
 			}
 		}, []error{errSourceUnavailable, context.DeadlineExceeded}, nil},
-		{"breaker open", testPkgbase, func(u *upstream) {
+		{"breaker open", testkit.Pkgbase, func(u *upstream) {
 			u.open.Store(true)
 		}, []error{errSourceUnavailable, ErrUpstreamUnavailable}, nil},
-		{"answered", testPkgbase, func(u *upstream) {
-			u.clone = failClone(new(atomic.Int64), "fatal: Remote branch 1-1 not found in upstream origin")
+		{"answered", testkit.Pkgbase, func(u *upstream) {
+			u.clone = testkit.FailClone(new(atomic.Int64), "fatal: Remote branch 1-1 not found in upstream origin")
 		}, []error{errSourceUnavailable}, nil},
 		{"invalid meta", "a/b", func(*upstream) {}, []error{ErrInvalidMeta}, errSourceUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			u := testUpstream(t, "https://example.invalid", transientClone(new(atomic.Int64)))
+			u := testUpstream(t, "https://example.invalid", testkit.TransientClone(new(atomic.Int64)))
 			tc.setup(u)
 
-			_, err := u.tree(t.Context(), tc.pkgbase, testRef)
+			_, err := u.tree(t.Context(), tc.pkgbase, testkit.Tag)
 			for _, want := range tc.want {
 				if !errors.Is(err, want) {
 					t.Errorf("tree = %v, want it to wrap %v", err, want)
@@ -602,10 +575,10 @@ func TestRefusalOpensBreaker(t *testing.T) {
 			t.Cleanup(srv.Close)
 			u := testUpstream(t, srv.URL, nil)
 
-			if _, err := u.fetchSrcinfo(t.Context(), testPkgbase, testRef); !errors.Is(err, errSourceUnavailable) {
+			if _, err := u.fetchSrcinfo(t.Context(), testkit.Pkgbase, testkit.Tag); !errors.Is(err, errSourceUnavailable) {
 				t.Errorf("fetchSrcinfo = %v, want errSourceUnavailable", err)
 			}
-			if _, err := u.fetchSrcinfo(t.Context(), testPkgbase, "next"); !errors.Is(err, ErrUpstreamUnavailable) {
+			if _, err := u.fetchSrcinfo(t.Context(), testkit.Pkgbase, "next"); !errors.Is(err, ErrUpstreamUnavailable) {
 				t.Errorf("fetchSrcinfo after a refusal = %v, want ErrUpstreamUnavailable", err)
 			}
 			if n := requests.Load(); n != 1 {
@@ -616,12 +589,12 @@ func TestRefusalOpensBreaker(t *testing.T) {
 			t.Parallel()
 
 			var calls atomic.Int64
-			u := testUpstream(t, "https://example.invalid", failClone(&calls, refusedMessages[i]))
+			u := testUpstream(t, "https://example.invalid", testkit.FailClone(&calls, refusedMessages[i]))
 
-			if _, err := u.tree(t.Context(), testPkgbase, testRef); !errors.Is(err, errSourceUnavailable) {
+			if _, err := u.tree(t.Context(), testkit.Pkgbase, testkit.Tag); !errors.Is(err, errSourceUnavailable) {
 				t.Errorf("tree = %v, want errSourceUnavailable", err)
 			}
-			if _, err := u.tree(t.Context(), "other", testRef); !errors.Is(err, ErrUpstreamUnavailable) {
+			if _, err := u.tree(t.Context(), "other", testkit.Tag); !errors.Is(err, ErrUpstreamUnavailable) {
 				t.Errorf("tree after a refusal = %v, want ErrUpstreamUnavailable", err)
 			}
 			if n := calls.Load(); n != 1 {
@@ -670,7 +643,7 @@ func TestFetchSrcinfoWaitsOutRateLimit(t *testing.T) {
 	srv, seen := rateLimitServer(t, 1, "1")
 	u := testUpstream(t, srv.URL, nil)
 
-	if _, err := u.fetchSrcinfo(t.Context(), testPkgbase, testRef); err != nil {
+	if _, err := u.fetchSrcinfo(t.Context(), testkit.Pkgbase, testkit.Tag); err != nil {
 		t.Fatalf("fetchSrcinfo = %v, want the retry after the wait to succeed", err)
 	}
 	if u.open.Load() {
@@ -693,10 +666,10 @@ func TestFetchSrcinfoRateLimitedTooOften(t *testing.T) {
 	srv, seen := rateLimitServer(t, maxRateLimited+1, "0")
 	u := testUpstream(t, srv.URL, nil)
 
-	if _, err := u.fetchSrcinfo(t.Context(), testPkgbase, testRef); !errors.Is(err, errSourceUnavailable) {
+	if _, err := u.fetchSrcinfo(t.Context(), testkit.Pkgbase, testkit.Tag); !errors.Is(err, errSourceUnavailable) {
 		t.Errorf("fetchSrcinfo = %v, want errSourceUnavailable", err)
 	}
-	if _, err := u.fetchSrcinfo(t.Context(), testPkgbase, "next"); !errors.Is(err, ErrUpstreamUnavailable) {
+	if _, err := u.fetchSrcinfo(t.Context(), testkit.Pkgbase, "next"); !errors.Is(err, ErrUpstreamUnavailable) {
 		t.Errorf("fetchSrcinfo after %d 429s = %v, want ErrUpstreamUnavailable", maxRateLimited, err)
 	}
 	if n := len(seen()); n != maxRateLimited {
@@ -786,7 +759,7 @@ func TestFetchSrcinfoDoesNotFollowRedirect(t *testing.T) {
 	u := testUpstream(t, srv.URL, nil)
 	u.failures.Store(maxUpstreamFailures - 1)
 
-	if _, err := u.fetchSrcinfo(t.Context(), testPkgbase, testRef); !errors.Is(err, errSourceUnavailable) {
+	if _, err := u.fetchSrcinfo(t.Context(), testkit.Pkgbase, testkit.Tag); !errors.Is(err, errSourceUnavailable) {
 		t.Errorf("fetchSrcinfo = %v, want errSourceUnavailable", err)
 	}
 	if n := followed.Load(); n != 0 {
@@ -804,7 +777,7 @@ func TestCloneSlotsCapConcurrency(t *testing.T) {
 
 	const slots = 2
 	var inFlight, peak, calls atomic.Int64
-	write := fakeClone(&calls)
+	write := testkit.FakeClone(&calls)
 	u := testUpstream(t, "https://example.invalid", func(ctx context.Context, url, ref, dir string) error {
 		n := inFlight.Add(1)
 		defer inFlight.Add(-1)
@@ -822,7 +795,7 @@ func TestCloneSlotsCapConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 10 {
 		wg.Go(func() {
-			if _, err := u.tree(t.Context(), testPkgbase, strconv.Itoa(i)); err != nil {
+			if _, err := u.tree(t.Context(), testkit.Pkgbase, strconv.Itoa(i)); err != nil {
 				t.Errorf("tree: %v", err)
 			}
 		})
@@ -840,13 +813,13 @@ func TestCloneSlotRechecksBreaker(t *testing.T) {
 	t.Parallel()
 
 	var calls atomic.Int64
-	u := testUpstream(t, "https://example.invalid", fakeClone(&calls))
+	u := testUpstream(t, "https://example.invalid", testkit.FakeClone(&calls))
 	u.cloneSlots = make(chan struct{}, 1)
 	u.cloneSlots <- struct{}{}
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := u.tree(t.Context(), testPkgbase, testRef)
+		_, err := u.tree(t.Context(), testkit.Pkgbase, testkit.Tag)
 		done <- err
 	}()
 	// long enough for tree to pass its first breaker check and park on the slot
@@ -873,8 +846,8 @@ func TestSetupBuildDirHostFault(t *testing.T) { //nolint:paralleltest
 		t.Fatal(err)
 	}
 
-	u := clonedBy(t, fakeClone(new(atomic.Int64)))
-	p := &ProtoPackage{Pkgbase: testPkgbase, Version: testRef, March: testMarchV3, State: &StateInfo{TagVer: testRef}}
+	u := clonedBy(t, testkit.FakeClone(new(atomic.Int64)))
+	p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Version: testkit.Tag, March: testkit.MarchV3, State: &StateInfo{TagVer: testkit.Tag}}
 	_, err := p.setupBuildDir(t.Context(), u)
 
 	if !errors.Is(err, ErrorNotEligible) || errors.Is(err, errSourceUnavailable) {
@@ -890,37 +863,24 @@ func TestSetupBuildDirLeavesNothingOnFetchFailure(t *testing.T) { //nolint:paral
 	withConf(t)
 	conf.Basedir.Work = t.TempDir()
 
-	u := clonedBy(t, transientClone(new(atomic.Int64)))
+	u := clonedBy(t, testkit.TransientClone(new(atomic.Int64)))
 
-	p := &ProtoPackage{Pkgbase: testPkgbase, Version: testRef, March: testMarchV3, State: &StateInfo{TagVer: testRef}}
+	p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Version: testkit.Tag, March: testkit.MarchV3, State: &StateInfo{TagVer: testkit.Tag}}
 	_, err := p.setupBuildDir(t.Context(), u)
 	if got := classifySetupErr(t.Context(), err); got != setupSourceDelayed {
 		t.Errorf("classifySetupErr(%v) = %d, want setupSourceDelayed", err, got)
 	}
-	if _, err := os.Stat(filepath.Join(conf.Basedir.Work, buildDir, testMarchV3)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(conf.Basedir.Work, buildDir, testkit.MarchV3)); !os.IsNotExist(err) {
 		t.Errorf("a failed fetch left a build dir behind: %v", err)
 	}
 }
 
-// isolateGit keeps the host's git config and proxy settings out of tests that
-// run the real git.
-func isolateGit(t *testing.T) {
-	t.Helper()
-
-	for key, value := range map[string]string{
-		"GIT_CONFIG_GLOBAL": os.DevNull, "GIT_CONFIG_NOSYSTEM": "1",
-		"http_proxy": "", "https_proxy": "", "all_proxy": "", "ALL_PROXY": "",
-	} {
-		t.Setenv(key, value)
-	}
-}
-
-// not parallel: isolateGit sets the environment
+// not parallel: testkit.IsolateGit sets the environment
 func TestTreeClonesTagWithGit(t *testing.T) { //nolint:paralleltest
-	isolateGit(t)
+	testkit.IsolateGit(t)
 
 	base := t.TempDir()
-	repo := filepath.Join(base, gitlabProject(testPkgbase)+".git")
+	repo := filepath.Join(base, gitlabProject(testkit.Pkgbase)+".git")
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -941,22 +901,22 @@ func TestTreeClonesTagWithGit(t *testing.T) { //nolint:paralleltest
 	write("pkgver=1\n")
 	git("add", "PKGBUILD")
 	git("commit", "-q", "-m", "1")
-	git("tag", testRef)
+	git("tag", testkit.Tag)
 	write("pkgver=2\n")
 	git("commit", "-q", "-am", "2")
 
 	u := testUpstream(t, "file://"+base, gitClone)
 
-	dir, err := u.tree(t.Context(), testPkgbase, testRef)
+	dir, err := u.tree(t.Context(), testkit.Pkgbase, testkit.Tag)
 	if err != nil {
 		t.Fatalf("tree: %v", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, "PKGBUILD")); err != nil || string(got) != "pkgver=1\n" {
-		t.Errorf("PKGBUILD at %s = %q, %v; want the tagged one", testRef, got, err)
+		t.Errorf("PKGBUILD at %s = %q, %v; want the tagged one", testkit.Tag, got, err)
 	}
 
 	// git's own wording for a missing tag, which reGitlabAnswered has to match
-	if _, err := u.tree(t.Context(), testPkgbase, "9-9"); !errors.Is(err, errSourceUnavailable) {
+	if _, err := u.tree(t.Context(), testkit.Pkgbase, "9-9"); !errors.Is(err, errSourceUnavailable) {
 		t.Errorf("tree at a missing tag = %v, want errSourceUnavailable", err)
 	}
 	if n := u.failures.Load(); n != 0 {
@@ -967,9 +927,9 @@ func TestTreeClonesTagWithGit(t *testing.T) { //nolint:paralleltest
 // TestTreeHungServerTimesOut runs git against a server that accepts and never
 // answers, which is what a dropped route or a silent ban looks like. The attempt
 // deadline has to end it, git-remote-http included (see gitCommand).
-// not parallel: isolateGit sets the environment
+// not parallel: testkit.IsolateGit sets the environment
 func TestTreeHungServerTimesOut(t *testing.T) { //nolint:paralleltest
-	isolateGit(t)
+	testkit.IsolateGit(t)
 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -1005,7 +965,7 @@ func TestTreeHungServerTimesOut(t *testing.T) { //nolint:paralleltest
 	u.attemptTimeout = 200 * time.Millisecond
 
 	start := time.Now()
-	_, err = u.tree(t.Context(), testPkgbase, testRef)
+	_, err = u.tree(t.Context(), testkit.Pkgbase, testkit.Tag)
 	elapsed := time.Since(start)
 
 	if !errors.Is(err, errSourceUnavailable) || !errors.Is(err, context.DeadlineExceeded) {

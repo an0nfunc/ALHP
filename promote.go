@@ -3,15 +3,18 @@ package main
 import (
 	"context"
 	"fmt"
-	"github.com/Jguer/go-alpm/v2"
-	log "github.com/sirupsen/logrus"
 	"os"
 	"path/filepath"
 	"slices"
-	"somegit.dev/ALHP/ALHP.GO/ent"
-	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"strings"
 	"time"
+
+	"github.com/Jguer/go-alpm/v2"
+	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/soname"
 )
 
 // A held build is a pre-build kept unpublished until Arch releases its tag.
@@ -46,7 +49,7 @@ type heldJudgement struct {
 	// <dep>==<version> of a dependency whose stable state is ahead of the mirror
 	depBehind string
 	// sonames the stable repos no longer provide although the mirror is in step
-	stale []SonameMismatch
+	stale []soname.Mismatch
 }
 
 // outcome returns what to do, with the drop reason or the stable row's wait
@@ -98,7 +101,7 @@ func heldComplete(own, sigs, names []string) bool {
 		return false
 	}
 	for _, name := range names {
-		if !slices.ContainsFunc(own, func(file string) bool { return Package(file).Name() == name }) {
+		if !slices.ContainsFunc(own, func(file string) bool { return pkgfile.Package(file).Name() == name }) {
 			return false
 		}
 	}
@@ -118,7 +121,7 @@ func heldComplete(own, sigs, names []string) bool {
 func heldDepends(files []string) ([]string, error) {
 	var deps []string
 	for _, file := range files {
-		pkg := Package(file)
+		pkg := pkgfile.Package(file)
 		isDebug, err := pkg.IsDebug()
 		if err != nil {
 			return nil, err
@@ -126,7 +129,7 @@ func heldDepends(files []string) ([]string, error) {
 		if isDebug {
 			continue
 		}
-		values, err := pkg.pkginfoValues("depend", "makedepend")
+		values, err := pkg.PkginfoValues("depend", "makedepend")
 		if err != nil {
 			return nil, err
 		}
@@ -251,7 +254,7 @@ func (b *BuildManager) dropHeld(ctx context.Context, held heldRow, own []string,
 // build waiting for the mirror is not decompressed every cycle.
 func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudgement, sonames []string, sonamesFiles bool) {
 	runtime := slices.DeleteFunc(slices.Clone(own), func(file string) bool {
-		isDebug, err := Package(file).IsDebug()
+		isDebug, err := pkgfile.Package(file).IsDebug()
 		return err == nil && isDebug
 	})
 	deps, err := heldDepends(runtime)
@@ -278,20 +281,20 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 		}
 	}
 
-	scan, err := scanPackagesSonames(runtime)
+	scan, err := soname.ScanPackages(runtime)
 	if err != nil {
 		j.filesOK = false
 		return j, nil, false
 	}
 	buildManager.alpmMutex.Lock()
 	index := buildManager.sonameIndex
-	j.stale, err = staleAgainstDeps(scan, deps, alpmHandle, index)
+	j.stale, err = soname.StaleAgainstDeps(scan, deps, alpmHandle, index)
 	buildManager.alpmMutex.Unlock()
 	if err != nil {
 		j.syncErr = err
 		return j, nil, false
 	}
-	sonames, sonamesFiles = index.baseline(scan)
+	sonames, sonamesFiles = index.Baseline(scan)
 	return j, sonames, sonamesFiles
 }
 
@@ -335,7 +338,7 @@ func (b *BuildManager) takeHeld(ctx context.Context, pkg *ProtoPackage) bool {
 	case heldDrop:
 		detail := reason
 		if len(j.stale) > 0 {
-			detail += ": " + mismatchStrings(j.stale)
+			detail += ": " + soname.MismatchStrings(j.stale)
 		}
 		log.Infof("[PB] %s->%s dropping %s build (%s)", pkg.FullRepo, pkg.Pkgbase, held.level, detail)
 		b.dropHeld(ctx, held, own, reason)

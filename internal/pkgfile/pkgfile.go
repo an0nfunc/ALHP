@@ -1,23 +1,33 @@
-package main
+// Package pkgfile reads built package files.
+package pkgfile
 
 import (
 	"archive/tar"
 	"bufio"
 	"context"
-	"entgo.io/ent/dialect/sql"
-	"entgo.io/ent/dialect/sql/sqljson"
 	"errors"
 	"fmt"
-	"github.com/klauspost/compress/zstd"
-	log "github.com/sirupsen/logrus"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strings"
+
+	"entgo.io/ent/dialect/sql"
+	"entgo.io/ent/dialect/sql/sqljson"
+	"github.com/klauspost/compress/zstd"
+	log "github.com/sirupsen/logrus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
-	"strings"
 )
+
+// DebugSuffix marks the pkgname of a package carrying debug symbols.
+const DebugSuffix = "-debug"
+
+// FileName matches the name of a package file or its signature and captures the
+// pkgname.
+var FileName = regexp.MustCompile(`^(.+)(?:-.+){2}-(?:x86_64|any)\.pkg\.tar\.zst(?:\.sig)*$`)
 
 type Package string
 
@@ -43,11 +53,11 @@ func (pkg Package) Name() string {
 // records the type in .PKGINFO, so only suffixed names pay for reading it. An
 // archive without that record predates it, and the suffix is all there is.
 func (pkg Package) IsDebug() (bool, error) {
-	if !strings.HasSuffix(pkg.Name(), debugSuffix) {
+	if !strings.HasSuffix(pkg.Name(), DebugSuffix) {
 		return false, nil
 	}
 
-	values, err := pkg.pkginfoValues("xdata")
+	values, err := pkg.PkginfoValues("xdata")
 	if err != nil {
 		return false, err
 	}
@@ -120,8 +130,8 @@ func (pkg Package) HasValidSignature() (bool, error) {
 	return false, nil
 }
 
-// pkginfoName is the pacman metadata member carrying pkgbase.
-const pkginfoName = ".PKGINFO"
+// PkginfoName is the pacman metadata member carrying pkgbase.
+const PkginfoName = ".PKGINFO"
 
 // maxPkginfoMembers caps how far into an archive we look for .PKGINFO. makepkg
 // writes it third, after .BUILDINFO and .MTREE, so anything beyond the first
@@ -132,13 +142,13 @@ const maxPkginfoMembers = 8
 // errNoPkgbase reports an archive that carries no usable pkgbase. makepkg emits
 // pkgbase unconditionally and defaults it to the first pkgname, so this means a
 // corrupt or foreign archive rather than a package we could guess a base for.
-var errNoPkgbase = errors.New("no pkgbase in " + pkginfoName)
+var errNoPkgbase = errors.New("no pkgbase in " + PkginfoName)
 
 // errNoPkginfo reports an archive with no .PKGINFO among its leading members,
 // which means a corrupt or foreign archive rather than a package of ours.
-var errNoPkginfo = errors.New("no " + pkginfoName + " in archive")
+var errNoPkginfo = errors.New("no " + PkginfoName + " in archive")
 
-// pkginfoValues reads the values of the named .PKGINFO keys, each in file order.
+// PkginfoValues reads the values of the named .PKGINFO keys, each in file order.
 // A key with no entries is absent from the result, which callers distinguish from
 // an unreadable archive by the error. Several keys per call because the archive is
 // decompressed to read them and doing that once per key is the whole cost.
@@ -146,7 +156,7 @@ var errNoPkginfo = errors.New("no " + pkginfoName + " in archive")
 // The bounded walk is the point: an archive whose .PKGINFO is not in the first
 // few members is not one of ours, and scanning on would decompress a whole
 // package to learn that.
-func (pkg Package) pkginfoValues(keys ...string) (map[string][]string, error) {
+func (pkg Package) PkginfoValues(keys ...string) (map[string][]string, error) {
 	path := string(pkg)
 	f, err := os.Open(path)
 	if err != nil {
@@ -171,7 +181,7 @@ func (pkg Package) pkginfoValues(keys ...string) (map[string][]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("error reading %s: %w", path, err)
 		}
-		if hdr.Name != pkginfoName {
+		if hdr.Name != PkginfoName {
 			continue
 		}
 
@@ -192,7 +202,7 @@ func (pkg Package) pkginfoValues(keys ...string) (map[string][]string, error) {
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			return nil, fmt.Errorf("error reading %s from %s: %w", pkginfoName, path, err)
+			return nil, fmt.Errorf("error reading %s from %s: %w", PkginfoName, path, err)
 		}
 		return values, nil
 	}
@@ -205,7 +215,7 @@ func (pkg Package) pkginfoValues(keys ...string) (map[string][]string, error) {
 // claimed by more than one db row be attributed to the row that actually owns
 // it after an upstream pkgname move.
 func (pkg Package) Pkgbase() (string, error) {
-	values, err := pkg.pkginfoValues("pkgbase")
+	values, err := pkg.PkginfoValues("pkgbase")
 	if err != nil {
 		return "", err
 	}
@@ -223,7 +233,7 @@ func (pkg Package) DBPackage(ctx context.Context, db *ent.Client) (*ent.DBPackag
 }
 
 // claimsPkgname matches rows whose packages array claims pkgname within one
-// march and repository. Shared by DBPackageIsolated and resolveOwner so the two
+// march and repository. Shared by DBPackageIsolated and ResolveOwner so the two
 // can never disagree about which rows are candidates.
 func claimsPkgname(pkgname, march string, repo dbpackage.Repository) func(*sql.Selector) {
 	return func(s *sql.Selector) {
@@ -238,7 +248,7 @@ func claimsPkgname(pkgname, march string, repo dbpackage.Repository) func(*sql.S
 
 // DBPackageIsolated returns ent.DBPackage like DBPackage, but not relying on the path for march and repo.
 // More than one row can claim a pkgname while a stale row lags an upstream pkgname move, in which case
-// this returns *ent.NotSingularError; callers that must not lose the package use resolveOwner instead.
+// this returns *ent.NotSingularError; callers that must not lose the package use ResolveOwner instead.
 func (pkg Package) DBPackageIsolated(ctx context.Context, march string, repo dbpackage.Repository, db *ent.Client) (*ent.DBPackage, error) {
 	dbPkg, err := db.DBPackage.Query().Where(claimsPkgname(pkg.Name(), march, repo)).Only(ctx)
 	if ent.IsNotFound(err) {
@@ -275,11 +285,11 @@ func resolveByPkgbase(candidates []*ent.DBPackage, pkgbase string) (*ent.DBPacka
 	return match, nil
 }
 
-// resolveOwner re-resolves an artifact whose pkgname is claimed by more than one row,
+// ResolveOwner re-resolves an artifact whose pkgname is claimed by more than one row,
 // using the pkgbase recorded in its own .PKGINFO. It queries with All rather than Only
 // so that no *ent.NotFoundError can escape: callers treat that as "orphan, safe to
 // delete", and a failure to attribute a good build must never mean that.
-func resolveOwner(ctx context.Context, pkg Package, march string, repo dbpackage.Repository, db *ent.Client) (*ent.DBPackage, error) {
+func ResolveOwner(ctx context.Context, pkg Package, march string, repo dbpackage.Repository, db *ent.Client) (*ent.DBPackage, error) {
 	pkgbase, err := pkg.Pkgbase()
 	if err != nil {
 		return nil, err
