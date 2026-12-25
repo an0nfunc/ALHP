@@ -12,7 +12,7 @@ import (
 
 // not parallel: withConf mutates the package-level conf
 func TestLogFilesSeparateLevels(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Basedir.Repo = t.TempDir()
 	conf.March = []string{testMarchV3}
 	logs := filepath.Join(conf.Basedir.Repo, "logs")
@@ -119,7 +119,7 @@ func TestStaleLevelRow(t *testing.T) {
 
 // not parallel: withConf mutates the package-level conf
 func TestStateVersion(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Basedir.Work = t.TempDir()
 	dir := filepath.Join(conf.Basedir.Work, "state", "core-testing-x86_64")
 	if err := os.MkdirAll(dir, 0o755); err != nil {

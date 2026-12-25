@@ -57,15 +57,21 @@ kill -KILL 0`
 // testBuildID stands in for the uuid build() mints per build.
 const testBuildID = "0f9e8d7c-6b5a-4938-8271-605f4e3d2c1b"
 
+func testSpec(isolated bool) *buildSpec {
+	return &buildSpec{
+		id: testBuildID, pkgbuild: "/tmp/pkg/PKGBUILD", chroot: "/tmp/chroot",
+		confDir: "/tmp/makepkg", confFile: "makepkg.conf", isolated: isolated,
+	}
+}
+
 // withConf installs a throwaway config for tests. conf is a package-level *Conf
 // that only main() populates, so it is nil under go test; callers must not run in
 // parallel with each other.
-func withConf(t *testing.T, isolation *bool) {
+func withConf(t *testing.T) {
 	t.Helper()
 
 	prev := conf
 	conf = &Conf{}
-	conf.Build.NetworkIsolation = isolation
 	t.Cleanup(func() { conf = prev })
 }
 
@@ -74,13 +80,10 @@ func withConf(t *testing.T, isolation *bool) {
 // end, and a Cancel landing afterwards must still report success. A non-nil error
 // there is wrapped as "exec: canceling Cmd: file already closed" and masks
 // ctx.Err().
-// not parallel: withConf mutates the package-level conf
-func TestBuildCommandCancelIsIdempotent(t *testing.T) { //nolint:paralleltest
-	enabled := true
-	withConf(t, &enabled)
+func TestBuildCommandCancelIsIdempotent(t *testing.T) {
+	t.Parallel()
 
-	pkg := &ProtoPackage{March: testMarchV3, Pkgbuild: "/tmp/pkg/PKGBUILD"}
-	cmd, release, err := buildCommand(t.Context(), pkg, testBuildID, "makepkg-%s.conf")
+	cmd, release, err := buildCommand(t.Context(), testSpec(true))
 	if err != nil {
 		t.Fatalf("buildCommand: %v", err)
 	}
@@ -98,13 +101,10 @@ func TestBuildCommandCancelIsIdempotent(t *testing.T) { //nolint:paralleltest
 // TestBuildCommandWrapsInHelper pins the argv contract the helper validates: it
 // refuses anything whose first post-`--` argument is not the absolute
 // makechrootpkg path, so a change here silently breaks every build.
-// not parallel: withConf mutates the package-level conf
-func TestBuildCommandWrapsInHelper(t *testing.T) { //nolint:paralleltest
-	enabled := true
-	withConf(t, &enabled)
+func TestBuildCommandWrapsInHelper(t *testing.T) {
+	t.Parallel()
 
-	pkg := &ProtoPackage{March: testMarchV3, Pkgbuild: "/tmp/pkg/PKGBUILD"}
-	cmd, release, err := buildCommand(t.Context(), pkg, testBuildID, "makepkg-%s.conf")
+	cmd, release, err := buildCommand(t.Context(), testSpec(true))
 	if err != nil {
 		t.Fatalf("buildCommand: %v", err)
 	}
@@ -127,13 +127,10 @@ func TestBuildCommandWrapsInHelper(t *testing.T) { //nolint:paralleltest
 // TestBuildCommandWithoutIsolation keeps the fallback honest: no helper, no pipe,
 // and stdin left nil so os/exec still opens /dev/null. Handing that tree a pipe
 // with no writer would turn an instant EOF into a block until stall_timeout.
-// not parallel: withConf mutates the package-level conf
-func TestBuildCommandWithoutIsolation(t *testing.T) { //nolint:paralleltest
-	disabled := false
-	withConf(t, &disabled)
+func TestBuildCommandWithoutIsolation(t *testing.T) {
+	t.Parallel()
 
-	pkg := &ProtoPackage{March: testMarchV3, Pkgbuild: "/tmp/pkg/PKGBUILD"}
-	cmd, release, err := buildCommand(t.Context(), pkg, testBuildID, "makepkg-%s.conf")
+	cmd, release, err := buildCommand(t.Context(), testSpec(false))
 	if err != nil {
 		t.Fatalf("buildCommand: %v", err)
 	}
@@ -149,7 +146,7 @@ func TestBuildCommandWithoutIsolation(t *testing.T) { //nolint:paralleltest
 
 // not parallel: withConf mutates the package-level conf
 func TestNetworkIsolationDefaultsOn(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	if !networkIsolationEnabled() {
 		t.Error("absent config must mean enabled")
 	}

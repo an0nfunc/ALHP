@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,9 +31,8 @@ type stateRepo struct {
 }
 
 // newStateRepo creates the repository with a root commit thirty days back and
-// one inside the margin before the default lookback window, which a shallow
-// fetch makes the clone's boundary. Callers must have isolated git.
-func newStateRepo(t *testing.T) *stateRepo {
+// one at boundary. Callers must call isolateGit first.
+func newStateRepo(t *testing.T, boundary time.Time) *stateRepo {
 	t.Helper()
 
 	r := &stateRepo{t: t, dir: t.TempDir()}
@@ -41,7 +41,7 @@ func newStateRepo(t *testing.T) *stateRepo {
 		"README.md":              "state\n",
 		"core-x86_64/filesystem": stateLine("filesystem", "2025.10-1"),
 	})
-	r.commit(authorAlice, time.Now().Add(-defaultReleaseLookback-watchMargin/2), map[string]string{"README.md": "state.git\n"})
+	r.commit(authorAlice, boundary, map[string]string{"README.md": "state.git\n"})
 	return r
 }
 
@@ -84,15 +84,6 @@ func (r *stateRepo) commit(author string, when time.Time, files map[string]strin
 	}, "commit", "-q", "--allow-empty", "-m", "update")
 }
 
-// watched points the ref stableChanges reads at the current commit, as a fetch
-// into the watcher's clone does.
-func (r *stateRepo) watched() string {
-	r.t.Helper()
-
-	r.git(nil, "update-ref", watchRef, "HEAD")
-	return filepath.Join(r.dir, ".git")
-}
-
 func stateLine(pkgbase, pkgver string) string {
 	return pkgbase + " " + pkgver + " " + pkgver + " 0123abcd\n"
 }
@@ -101,7 +92,7 @@ func stateLine(pkgbase, pkgver string) string {
 func TestStableChanges(t *testing.T) { //nolint:paralleltest
 	isolateGit(t)
 
-	r := newStateRepo(t)
+	r := newStateRepo(t, time.Now().Add(-20*24*time.Hour))
 	base := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
 	at := base.Add
 
@@ -131,7 +122,7 @@ func TestStableChanges(t *testing.T) { //nolint:paralleltest
 	r.commit(authorBob, at(3*time.Minute), map[string]string{watchFooFile: stateLine(watchFoo, pngV2)})
 	r.commit(authorBob, at(3*time.Minute), map[string]string{watchFooFile: stateLine(watchFoo, pngV3)})
 
-	got, err := stableChanges(t.Context(), r.watched(), base.Add(-time.Hour))
+	got, err := stableChanges(t.Context(), filepath.Join(r.dir, ".git"), "HEAD", base.Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,11 +149,11 @@ func TestStableChangesIgnoresDiffPrefixConfig(t *testing.T) {
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
 
-	r := newStateRepo(t)
+	r := newStateRepo(t, time.Now().Add(-20*24*time.Hour))
 	when := time.Now().Add(-time.Hour).Truncate(time.Second)
 	r.commit(authorAlice, when, map[string]string{watchFooFile: stateLine(watchFoo, pngV1)})
 
-	got, err := stableChanges(t.Context(), r.watched(), when.Add(-time.Hour))
+	got, err := stableChanges(t.Context(), filepath.Join(r.dir, ".git"), "HEAD", when.Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,12 +162,18 @@ func TestStableChangesIgnoresDiffPrefixConfig(t *testing.T) {
 	}
 }
 
+// shallowBoundary lies inside the margin before the default lookback window, so
+// a shallow fetch makes a commit there the clone's boundary.
+func shallowBoundary() time.Time {
+	return time.Now().Add(-defaultReleaseLookback - watchMargin/2)
+}
+
 // withWatchConf installs a config whose state repo is src and whose work dir is
 // temporary. Callers must not run in parallel with each other.
 func withWatchConf(t *testing.T, src string) {
 	t.Helper()
 
-	withConf(t, nil)
+	withConf(t)
 	conf.StateRepo = src
 	conf.Basedir.Work = t.TempDir()
 }
@@ -189,26 +186,43 @@ func pkgbases(changes []stableChange) []string {
 	return out
 }
 
+// pythonIndex knows python and one package depending on it.
+func pythonIndex() *depIndex {
+	idx := newDepIndex()
+	idx.add(setPython, setPython, nil, []string{"glibc"})
+	idx.add(setPythonFoo, setPythonFoo, nil, []string{"python>=3.14"})
+	return idx
+}
+
 // not parallel: isolateGit sets the environment, withWatchConf the config
 func TestReleaseWatcherFetch(t *testing.T) { //nolint:paralleltest
 	isolateGit(t)
 
-	r := newStateRepo(t)
+	r := newStateRepo(t, shallowBoundary())
 	now := time.Now()
-	r.commit(authorAlice, now.Add(-2*time.Hour), map[string]string{watchFooFile: stateLine(watchFoo, pngV1)})
+	r.commit(authorAlice, now.Add(-2*time.Hour), map[string]string{
+		watchFooFile: stateLine(watchFoo, pngV1),
+	})
 	withWatchConf(t, "file://"+r.dir)
 
 	w := newReleaseWatcher(filepath.Join(conf.Basedir.Work, watchDir))
 	// reaches the shallow boundary, which lists every state file as added
 	since := now.Add(-20 * 24 * time.Hour)
+	fetched := func() (bases []string, err error) {
+		changes, err := stableChanges(t.Context(), w.dir, watchRef, since)
+		for _, c := range changes {
+			bases = append(bases, c.Pkgbase)
+		}
+		return bases, err
+	}
 	if err := w.fetch(t.Context()); err != nil {
 		t.Fatalf("first fetch: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(w.dir, "shallow")); err != nil {
 		t.Errorf("the clone is not shallow: %v", err)
 	}
-	if got, err := stableChanges(t.Context(), w.dir, since); err != nil || !slices.Equal(pkgbases(got), []string{watchFoo}) {
-		t.Fatalf("after the first fetch: %v, %v", pkgbases(got), err)
+	if got, err := fetched(); err != nil || !slices.Equal(got, []string{watchFoo}) {
+		t.Fatalf("after the first fetch: %v, %v", got, err)
 	}
 
 	// what a fetch killed at its timeout leaves behind
@@ -217,20 +231,22 @@ func TestReleaseWatcherFetch(t *testing.T) { //nolint:paralleltest
 			t.Fatal(err)
 		}
 	}
-	r.commit(authorBob, now.Add(-time.Hour), map[string]string{"extra-x86_64/" + watchBar: stateLine(watchBar, "2-1")})
+	r.commit(authorBob, now.Add(-time.Hour), map[string]string{
+		"extra-x86_64/" + watchBar: stateLine(watchBar, "2-1"),
+	})
 	if err := w.fetch(t.Context()); err != nil {
 		t.Fatalf("second fetch: %v", err)
 	}
-	if got, err := stableChanges(t.Context(), w.dir, since); err != nil || !slices.Equal(pkgbases(got), []string{watchFoo, watchBar}) {
-		t.Fatalf("after the second fetch: %v, %v", pkgbases(got), err)
+	if got, err := fetched(); err != nil || !slices.Equal(got, []string{watchFoo, watchBar}) {
+		t.Fatalf("after the second fetch: %v, %v", got, err)
 	}
 
 	conf.StateRepo = filepath.Join(t.TempDir(), "missing")
 	if err := w.fetch(t.Context()); err == nil {
 		t.Error("fetch from a missing repository succeeded")
 	}
-	if got, err := stableChanges(t.Context(), w.dir, since); err != nil || !slices.Equal(pkgbases(got), []string{watchFoo, watchBar}) {
-		t.Errorf("after a failed fetch: %v, %v", pkgbases(got), err)
+	if got, err := fetched(); err != nil || !slices.Equal(got, []string{watchFoo, watchBar}) {
+		t.Errorf("after a failed fetch: %v, %v", got, err)
 	}
 }
 
@@ -238,7 +254,7 @@ func TestReleaseWatcherFetch(t *testing.T) { //nolint:paralleltest
 func TestReleaseWatcherDerive(t *testing.T) { //nolint:paralleltest
 	isolateGit(t)
 
-	r := newStateRepo(t)
+	r := newStateRepo(t, shallowBoundary())
 	now := time.Now()
 	released := now.Add(-time.Hour)
 	r.commit(authorAlice, released, map[string]string{"extra-x86_64/python": stateLine(setPython, "3.14.2-1")})
@@ -252,7 +268,7 @@ func TestReleaseWatcherDerive(t *testing.T) { //nolint:paralleltest
 		t.Fatal(err)
 	}
 
-	idx := testDepIndex()
+	idx := pythonIndex()
 	if err := w.derive(t.Context(), idx, now); err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +296,7 @@ func TestReleaseWatcherDerive(t *testing.T) { //nolint:paralleltest
 	}
 	check("derive without an index")
 
-	if err := w.derive(t.Context(), testDepIndex(), now); err != nil {
+	if err := w.derive(t.Context(), pythonIndex(), now); err != nil {
 		t.Fatal(err)
 	}
 	if w.historyReads == reads {
@@ -333,8 +349,8 @@ func TestReleaseSetsConfig(t *testing.T) { //nolint:paralleltest
 	}
 }
 
-// memRepos backs a passIO with listings in memory. withdraw removes what it is
-// asked to, except for the pkgbases in refuse.
+// memRepos backs a passIO with listings in memory. Withdrawing removes what is
+// asked for, except for the pkgbases in refuse.
 type memRepos struct {
 	listings map[string]marchListing
 	refuse   []string
@@ -388,7 +404,7 @@ func TestPassKeepsResultWhenCanceled(t *testing.T) { //nolint:paralleltest
 	withWatchConf(t, "")
 
 	w := newReleaseWatcher(filepath.Join(conf.Basedir.Work, watchDir))
-	w.sets = []releaseSet{setOf("A", "B")}
+	w.sets = []releaseSet{{Members: map[string]string{"A": relTarget, "B": relTarget}}}
 	last := &passResult{Sets: w.sets}
 	w.result = last
 
@@ -586,9 +602,12 @@ func stagedPackage(t *testing.T, dir, file, pkgbase string) string {
 	t.Helper()
 
 	path := filepath.Join(dir, file)
+	// name-version-release-arch
+	parts := strings.Split(file, "-")
+	pkgname := strings.Join(parts[:len(parts)-3], "-")
 	members := []tarMember{{Name: "usr/share/doc/README", Content: []byte("doc\n")}}
 	if pkgbase != "" {
-		members = []tarMember{{Name: pkginfoName, Content: pkginfo(Package(file).Name(), pkgbase)}}
+		members = []tarMember{{Name: ".PKGINFO", Content: pkginfo(pkgname, pkgbase)}}
 	}
 	writeTestPackage(t, path, members)
 	return path
@@ -663,14 +682,14 @@ func TestSupersededStaged(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
-			var files []string
+			files := make([]string, 0, len(tc.files))
 			for file, base := range tc.files {
 				files = append(files, stagedPackage(t, dir, file, base))
 			}
 			slices.Sort(files)
 
 			drop, bases := supersededStaged(files, tc.sets)
-			var got []string
+			got := make([]string, 0, len(drop))
 			for _, f := range drop {
 				got = append(got, filepath.Base(f))
 			}
@@ -709,7 +728,7 @@ func TestHoldDoesNotBlockReaders(t *testing.T) { //nolint:paralleltest
 	withWatchConf(t, "")
 
 	w := newReleaseWatcher(filepath.Join(conf.Basedir.Work, watchDir))
-	w.sets = []releaseSet{setOf("A", "B")}
+	w.sets = []releaseSet{{Members: map[string]string{"A": relTarget, "B": relTarget}}}
 
 	done := make(chan struct{})
 	go func() {
@@ -776,10 +795,12 @@ func TestKeepsSonameUsesPassSets(t *testing.T) {
 
 	w := newReleaseWatcher(t.TempDir())
 	w.result = &passResult{
-		Sets:        []releaseSet{setOf(consumer, provider)},
+		Sets: []releaseSet{{
+			Members: map[string]string{consumer: relTarget, provider: relTarget},
+		}},
 		EntirelyOld: map[string]map[int]struct{}{testMarchV3: {0: {}}},
 	}
-	w.sets = []releaseSet{setOf("zlib", "minizip")}
+	w.sets = []releaseSet{{Members: map[string]string{"zlib": relTarget, "minizip": relTarget}}}
 
 	if !w.keepsSoname(testMarchV3, consumer, []string{provider}, idx) {
 		t.Error("the set the pass found entirely old was not used")
@@ -798,7 +819,7 @@ func TestKeepsSonameUsesPassSets(t *testing.T) {
 func TestConfigDistReleaseSets(t *testing.T) {
 	t.Parallel()
 
-	raw, err := os.ReadFile("config_dist.yaml")
+	raw, err := os.ReadFile(repoFile(t, "config_dist.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}

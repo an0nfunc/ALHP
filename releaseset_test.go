@@ -21,10 +21,11 @@ const (
 	authorAlice  = "alice@archlinux.org"
 	authorBob    = "bob@archlinux.org"
 
-	// a target and the ALHP versions just below and at it
+	// relTarget is the version a release set asks for.
 	relTarget = "1.0-2"
-	relOld    = "1.0-1.1"
-	relNew    = "1.0-2.1"
+	// relOld and relNew are ALHP versions just below it and at it.
+	relOld = "1.0-1.1"
+	relNew = "1.0-2.1"
 )
 
 var burstStart = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
@@ -81,9 +82,10 @@ func TestGroupBursts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			var got [][]string
-			for _, burst := range groupBursts(tc.changes, gap) {
-				var bases []string
+			bursts := groupBursts(tc.changes, gap)
+			got := make([][]string, 0, len(bursts))
+			for _, burst := range bursts {
+				bases := make([]string, 0, len(burst))
 				for _, c := range burst {
 					bases = append(bases, c.Pkgbase)
 				}

@@ -31,7 +31,7 @@ func estimatePkg(pkgbase, march string, peak datasize.ByteSize, took time.Durati
 }
 
 func TestQueueEstimateEnd(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Build.MemoryLimit = 50 * datasize.GB
 	conf.Build.SoloMemoryLimit = 80 * datasize.GB
 
@@ -84,7 +84,7 @@ func TestQueueEstimateEnd(t *testing.T) { //nolint:paralleltest
 }
 
 func TestQueueEstimateFollowsBuilds(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Build.MemoryLimit = 50 * datasize.GB
 
 	now := time.Unix(1_792_320_000, 0)
@@ -126,7 +126,7 @@ func TestQueueEstimateFollowsBuilds(t *testing.T) { //nolint:paralleltest
 }
 
 func TestRecordedBuildTime(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Prebuild.MaxBuildTime = "1h"
 	long := &ent.DBPackage{BuildDuration: new(int64(5 * 3600))}
 	timed := &ent.DBPackage{BuildDuration: new(int64(600)), UTime: new(int64(9000)), STime: new(int64(1000))}
@@ -153,7 +153,7 @@ func TestRecordedBuildTime(t *testing.T) { //nolint:paralleltest
 }
 
 func TestCycleReportsQueueEstimate(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Build.MemoryLimit = 50 * datasize.GB
 
 	tracker, _ := newTestCycleTracker()
@@ -196,7 +196,7 @@ func TestCycleReportsQueueEstimate(t *testing.T) { //nolint:paralleltest
 }
 
 func TestBuildQueueKeepsEstimate(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Build.MemoryLimit = 50 * datasize.GB
 
 	tracker, _ := newTestCycleTracker()
@@ -206,7 +206,7 @@ func TestBuildQueueKeepsEstimate(t *testing.T) { //nolint:paralleltest
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var during cycleSnapshot
-	up := testUpstream(t, "", func(context.Context, string, string, string) error {
+	up := clonedBy(t, func(context.Context, string, string, string) error {
 		during = tracker.snapshot()
 		cancel()
 		return errors.New("interrupted")

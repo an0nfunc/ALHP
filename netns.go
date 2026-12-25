@@ -16,15 +16,17 @@ import (
 )
 
 const (
-	// absolute: sudo is the trust anchor of the whole chain, and systemd's default
-	// PATH puts /usr/local/bin (where alhp-netns is installed) ahead of /usr/bin
+	// sudoBin is absolute: sudo is the trust anchor of the whole chain, and
+	// systemd's default PATH puts /usr/local/bin (where alhp-netns is installed)
+	// ahead of /usr/bin
 	sudoBin          = "/usr/bin/sudo"
 	makechrootpkgBin = "/usr/bin/makechrootpkg"
 
-	// chrootName and netnsName are two renderings of one build id, never parsed
-	// out of each other: recovering the id by trimming the chroot prefix couples
-	// the two through a string literal, and a drift there would be caught only by
-	// the helper's name validation, per build, in production.
+	// chrootPrefix and netnsPrefix make chrootName and netnsName two renderings of
+	// one build id, never parsed out of each other: recovering the id by trimming
+	// the chroot prefix couples the two through a string literal, and a drift there
+	// would be caught only by the helper's name validation, per build, in
+	// production.
 	chrootPrefix = "build_"
 	netnsPrefix  = "alhp-"
 )
@@ -33,7 +35,7 @@ const (
 var alhpNetnsBin = "/usr/local/bin/alhp-netns"
 
 // exitIsolationSetup is the helper's exit code for "setup failed, no build ran".
-// It must stay in sync with EXIT_SETUP in alhp-netns.
+// It must stay in sync with EXIT_SETUP in deploy/alhp-netns.
 const exitIsolationSetup = 121
 
 // lastLine returns the final non-empty line of s, which for a failed helper run is
@@ -92,9 +94,6 @@ func setupNetworkIsolation(ctx context.Context) error {
 // and a startup-only sweep would leak it plus its pasta process, which holds a
 // host socket, for the lifetime of the process.
 func sweepNetns(ctx context.Context) {
-	if !networkIsolationEnabled() {
-		return
-	}
 	if err := runNetnsHelper(ctx, "sweep"); err != nil {
 		log.Warningf("netns sweep failed: %v", err)
 	}
@@ -127,6 +126,20 @@ func runNetnsHelper(ctx context.Context, verb string) error {
 	}
 }
 
+// buildSpec says what makechrootpkg is to build, and where.
+type buildSpec struct {
+	// id names the chroot copy and the network namespace
+	id string
+	// pkgbuild is built in its own directory
+	pkgbuild string
+	// chroot is the directory holding the chroot to copy
+	chroot string
+	// confDir holds confFile and is visible inside the chroot
+	confDir, confFile string
+	// isolated runs the build in its own network namespace
+	isolated bool
+}
+
 // buildCommand assembles the makechrootpkg invocation for a build.
 //
 // With isolation enabled it is wrapped in the alhp-netns helper, which owns both
@@ -135,26 +148,25 @@ func runNetnsHelper(ctx context.Context, verb string) error {
 // on the helper's stdin, and closing it is what triggers the kill.
 //
 // The returned cleanup must run after Wait.
-func buildCommand(ctx context.Context, p *ProtoPackage, buildID, makepkgFile string) (*exec.Cmd, func(), error) {
+func buildCommand(ctx context.Context, spec *buildSpec) (*exec.Cmd, func(), error) {
 	args := []string{
 		makechrootpkgBin, "-c",
-		"-D", filepath.Join(conf.Basedir.Work, makepkgDir),
-		"-l", chrootName(buildID),
-		"-r", filepath.Join(conf.Basedir.Work, p.level.chrootBase()),
+		"-D", spec.confDir,
+		"-l", chrootName(spec.id),
+		"-r", spec.chroot,
 		"--", "-m", "--noprogressbar",
-		"--config", filepath.Join(conf.Basedir.Work, makepkgDir, fmt.Sprintf(makepkgFile, p.March)),
+		"--config", filepath.Join(spec.confDir, spec.confFile),
 	}
-	isolated := networkIsolationEnabled()
-	if isolated {
+	if spec.isolated {
 		// sudo -n: with a pipe on stdin, a sudoers rule that failed to match would
 		// leave sudo waiting on the very descriptor the cancel path needs.
-		args = append([]string{sudoBin, "-n", alhpNetnsBin, "run", netnsName(buildID), "--"}, args...)
+		args = append([]string{sudoBin, "-n", alhpNetnsBin, "run", netnsName(spec.id), "--"}, args...)
 	}
 
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...) //nolint:gosec
-	prepareBuildCmd(cmd, p)
+	prepareBuildCmd(cmd, spec.pkgbuild)
 
-	if !isolated {
+	if !spec.isolated {
 		cmd.Cancel = killProcessGroup(cmd)
 
 		return cmd, func() {}, nil
@@ -203,9 +215,9 @@ func attachCancelPipe(cmd *exec.Cmd) (func(), error) {
 }
 
 // prepareBuildCmd applies the settings shared by both branches.
-func prepareBuildCmd(cmd *exec.Cmd, p *ProtoPackage) {
+func prepareBuildCmd(cmd *exec.Cmd, pkgbuild string) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Dir = filepath.Dir(p.Pkgbuild)
+	cmd.Dir = filepath.Dir(pkgbuild)
 	// the output pipe stays open as long as any process in the group holds it, so
 	// bound how long Wait may block on a leaked child after the kill
 	cmd.WaitDelay = buildKillGrace

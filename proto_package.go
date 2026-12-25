@@ -8,7 +8,7 @@ import (
 	"github.com/Morganamilo/go-srcinfo"
 	"github.com/c2h5oh/datasize"
 	"github.com/google/uuid"
-	"github.com/otiai10/copy"
+	treecopy "github.com/otiai10/copy"
 	log "github.com/sirupsen/logrus"
 	"io"
 	"os"
@@ -397,7 +397,14 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		defer stopTimeout()
 	}
 
-	cmd, releaseCmd, err := buildCommand(buildCtx, p, buildID, makepkgFile)
+	cmd, releaseCmd, err := buildCommand(buildCtx, &buildSpec{
+		id:       buildID,
+		pkgbuild: p.Pkgbuild,
+		chroot:   filepath.Join(conf.Basedir.Work, p.level.chrootBase()),
+		confDir:  filepath.Join(conf.Basedir.Work, makepkgDir),
+		confFile: fmt.Sprintf(makepkgFile, p.March),
+		isolated: networkIsolationEnabled(),
+	})
 	if err != nil {
 		return time.Since(start), err
 	}
@@ -414,7 +421,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	finishLog := buildManager.logs.follow(
 		buildLogKey{level: p.level.String(), repo: p.FullRepo, pkgbase: p.Pkgbase}, out, progress)
 
-	limits := buildStallLimits()
+	limits := newStallLimits(conf.Build.StallTimeout, conf.Build.SilenceTimeout)
 	monitor := startBuildMonitor(cmd.Process.Pid, progress, limits, func(cause error) {
 		log.Warningf("[P] %s->%s->%s: %s, killing build", p.FullRepo, p.Pkgbase, p.Version, limits.reason(cause))
 		cancelBuild(cause)
@@ -454,7 +461,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		// walk the whole repo and delete it, with no requeue until upstream moves.
 		if networkIsolationEnabled() && cmd.ProcessState.ExitCode() == exitIsolationSetup {
 			p.DBPackage.Update().SetStatus(dbpackage.StatusQueued).ExecX(ctx)
-			// ErrorNotEligible, so buildmanager.go's error branch does not purge: the
+			// ErrorNotEligible, so buildQueue's error branch does not purge: the
 			// published package is still good, and 121 is a host-wide fault that would
 			// otherwise delete one package per build until someone noticed.
 			log.Errorf("[P] %s->%s network isolation setup failed: %s", p.FullRepo, p.Pkgbase,
@@ -767,7 +774,7 @@ func stageArtifacts(files []string, holdingDir string) (pkgFiles []string, err e
 	for _, file := range files {
 		dest := filepath.Join(holdingDir, filepath.Base(file))
 		created = append(created, dest)
-		if err = copy.Copy(file, dest); err != nil {
+		if err = treecopy.Copy(file, dest); err != nil {
 			return nil, fmt.Errorf("error while copying file to %s: %w", dest, err)
 		}
 		if filepath.Ext(file) != ".sig" {
@@ -840,7 +847,7 @@ func (p *ProtoPackage) setupBuildDir(ctx context.Context, up *upstream) (string,
 	if err := os.MkdirAll(treeDir, 0o755); err != nil {
 		return "", fmt.Errorf("%w: %w", ErrorNotEligible, err)
 	}
-	if err := copy.Copy(src, treeDir); err != nil {
+	if err := treecopy.Copy(src, treeDir); err != nil {
 		return "", fmt.Errorf("%w: copying %s: %w", ErrorNotEligible, src, err)
 	}
 	p.Pkgbuild = filepath.Join(treeDir, "PKGBUILD")

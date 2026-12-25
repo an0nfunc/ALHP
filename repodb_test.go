@@ -181,7 +181,7 @@ func TestParseRepoDBListing(t *testing.T) {
 func withRepoConf(t *testing.T, repos ...string) {
 	t.Helper()
 
-	withConf(t, nil)
+	withConf(t)
 	conf.Arch, conf.Repos = "x86_64", repos
 	conf.Basedir.Repo = t.TempDir()
 }

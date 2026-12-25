@@ -20,7 +20,7 @@ import (
 // dies on file conflicts, and the user is left to work out that a `-Rdd` of the
 // merged-away package is what unblocks their upgrade.
 //
-// versionbound_rewrite.go fixes this at the source for the packages it can prove
+// prepareBoundRewrite fixes this at the source for the packages it can prove
 // the edit correct for, so what is left to report here is what no rewrite can
 // reach: a replacing package that is arch=any never passes through ALHP to be
 // rewritten at all, and a package we published before the rewrite existed keeps
@@ -52,7 +52,7 @@ func (v versionBound) String() string {
 type boundIndex map[string][]versionBound
 
 // collectVersionBounds builds the index from all registered sync DBs.
-// Callers must hold buildManager.alpmMutex.
+// Callers must hold the lock that guards h.
 func collectVersionBounds(h *alpm.Handle) (boundIndex, error) {
 	dbs, err := h.SyncDBs()
 	if err != nil {

@@ -434,8 +434,8 @@ func TestBuildMonitorKillsSilentTree(t *testing.T) {
 }
 
 // startGrandchildTree starts cmd and returns the pid of the grandchild it prints
-// on its first line. Shared with the cancel-pipe test in netns_test.go, which
-// guards the same property through the other cancellation mechanism.
+// on its first line. Both ways to cancel a build are tested with it: killing the
+// process group and closing the cancel pipe.
 func startGrandchildTree(t *testing.T, cmd *exec.Cmd) int {
 	t.Helper()
 
@@ -465,12 +465,13 @@ func startGrandchildTree(t *testing.T, cmd *exec.Cmd) int {
 func requireGone(t *testing.T, pid int) {
 	t.Helper()
 
+	const poll = 50 * time.Millisecond
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat("/proc/" + strconv.Itoa(pid)); os.IsNotExist(err) {
 			return
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(poll)
 	}
 
 	t.Fatalf("grandchild %d survived", pid)

@@ -9,7 +9,7 @@ import (
 
 // not parallel: withConf mutates the package-level conf
 func TestLevelNames(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Arch = "x86_64"
 	conf.Basedir.Repo, conf.Basedir.Work = t.TempDir(), t.TempDir()
 	repo, work := conf.Basedir.Repo, conf.Basedir.Work
@@ -124,7 +124,7 @@ func TestPrebuildConfig(t *testing.T) { //nolint:paralleltest
 		}
 	}
 
-	withConf(t, nil)
+	withConf(t)
 	durations := []struct {
 		name string
 		set  func(string)

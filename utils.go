@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"strconv"
@@ -27,7 +28,9 @@ import (
 )
 
 const (
-	pacmanConf     = "/usr/share/devtools/pacman.conf.d/multilib.conf"
+	pacmanConf = "/usr/share/devtools/pacman.conf.d/multilib.conf"
+	// makepkgConf and the drop-ins in makepkgConfExt are the devtools defaults ours
+	// start from.
 	makepkgConf    = "/usr/share/devtools/makepkg.conf.d/x86_64.conf"
 	makepkgConfExt = "/usr/share/devtools/makepkg.conf.d/x86_64.conf.d"
 	logDir         = "logs"
@@ -38,21 +41,27 @@ const (
 	repoLock       = "repo.lck"
 	stateDir       = "state"
 	chrootDir      = "chroot"
-	makepkgDir     = "makepkg"
 	waitingDir     = "to_be_moved"
-	makepkgLTO     = "makepkg-%s-non-lto.conf"
-	makepkg        = "makepkg-%s.conf"
-	flagConfig     = "flags.yaml"
 	rmChrootBin    = "/usr/local/bin/rm_chroot.py"
+	// makepkgDir holds the generated files, below the work dir.
+	makepkgDir = "makepkg"
+	// makepkg is the file name for builds with LTO, to be formatted with the march.
+	makepkg = "makepkg-%s.conf"
+	// makepkgLTO is the same for builds without LTO.
+	makepkgLTO = "makepkg-%s-non-lto.conf"
+	// flagConfig says what to change in devtools' defaults.
+	flagConfig = "flags.yaml"
 )
 
 var (
 	// upstream metadata that ends up in filesystem paths and root-run command
 	// arguments; see checkMetaName
-	reValidMeta            = regexp.MustCompile(`^[A-Za-z0-9._+:~@-]+$`)
-	reVar                  = regexp.MustCompile(`(?mU)^#?[^\S\r\n]*(\w+)[^\S\r\n]*=[^\S\r\n]*([("])([^)"]*)([)"])[^\S\r\n]*$`)
-	reEnvClean             = regexp.MustCompile(`(?m) ([\s\\]+) `)
-	rePkgRel               = regexp.MustCompile(`(?m)^pkgrel\s*=\s*(.+)$`)
+	reValidMeta = regexp.MustCompile(`^[A-Za-z0-9._+:~@-]+$`)
+	reVar       = regexp.MustCompile(`(?mU)^#?[^\S\r\n]*(\w+)[^\S\r\n]*=[^\S\r\n]*([("])([^)"]*)([)"])[^\S\r\n]*$`)
+	reEnvClean  = regexp.MustCompile(`(?m) ([\s\\]+) `)
+	rePkgRel    = regexp.MustCompile(`(?m)^pkgrel\s*=\s*(.+)$`)
+	// rePkgFile matches the name of a package file or its signature and captures the
+	// pkgname.
 	rePkgFile              = regexp.MustCompile(`^(.+)(?:-.+){2}-(?:x86_64|any)\.pkg\.tar\.zst(?:\.sig)*$`)
 	reLdError              = regexp.MustCompile(`(?mi).*collect2: error: ld returned (\d+) exit status.*`)
 	reDownloadError        = regexp.MustCompile(`(?m)^error: could not rename .+$`)
@@ -68,6 +77,7 @@ var (
 	reReplaceTree          = regexp.MustCompile(`(?m)^tree$`)
 )
 
+// Conf mirrors config.yaml.
 type Conf struct {
 	Arch         string
 	Repos, March []string
@@ -132,6 +142,7 @@ type Conf struct {
 	}
 }
 
+// Globs are shell patterns, where ** matches any number of directories.
 type Globs []string
 
 type MultipleStateFilesError struct {
@@ -141,6 +152,7 @@ type UnableToSatisfyError struct {
 	error
 }
 
+// StateInfo is a state file: what Arch's state repository says about a pkgbase.
 type StateInfo struct {
 	Pkgbase string
 	PkgVer  string
@@ -363,6 +375,8 @@ func fitsMemory(load datasize.ByteSize, building int, peak datasize.ByteSize) bo
 	return building == 0 || load+peak <= conf.Build.MemoryLimit
 }
 
+// stateFileMeta reads repo, sub-repo and arch from the directory a state file is
+// in, like extra-testing-x86_64.
 func stateFileMeta(stateFile string) (repo string, subRepo *string, arch string, err error) {
 	nameSplit := strings.Split(filepath.Base(filepath.Dir(stateFile)), "-")
 	if len(nameSplit) < 2 {
@@ -671,6 +685,7 @@ func packages2slice(pkgs any) []string {
 	}
 }
 
+// constructVersion joins the parts of a version the way pacman writes it.
 func constructVersion(pkgver, pkgrel, epoch string) string {
 	if epoch == "" {
 		return pkgver + "-" + pkgrel
@@ -888,7 +903,7 @@ func syncMarchs(ctx context.Context) error {
 
 	var startWorkers []string
 	for _, march := range conf.March {
-		err := setupMakepkg(march, flagCfg)
+		err := setupMakepkg(conf.Basedir.Work, march, conf.Build.Makej, flagCfg)
 		if err != nil {
 			log.Fatalf("error generating makepkg for %s: %v", march, err)
 		}
@@ -912,7 +927,7 @@ func syncMarchs(ctx context.Context) error {
 				}
 			}
 
-			if i := Find(eRepos, fRepo); i != -1 {
+			if i := slices.Index(eRepos, fRepo); i != -1 {
 				eRepos = append(eRepos[:i], eRepos[i+1:]...)
 			}
 		}
@@ -952,7 +967,7 @@ func parseFlagSubSection(list any, res []string, replaceMap map[string]string) (
 		case map[any]any:
 			for k, v := range ce {
 				flag := k.(string)
-				i := Find(res, flag)
+				i := slices.Index(res, flag)
 				if i == -1 {
 					return nil, fmt.Errorf("flag %q not found in %v", flag, res)
 				}
@@ -974,8 +989,10 @@ func parseFlagSubSection(list any, res []string, replaceMap map[string]string) (
 	return res, nil
 }
 
-func parseFlagSection(section any, makepkgConf, march string) (string, error) {
-	replaceMap := map[string]string{"$level$": march[len(march)-2:], "$march$": march, "$buildproc$": strconv.Itoa(conf.Build.Makej)}
+// parseFlagSection applies one section of the flag config to the text of a
+// makepkg.conf.
+func parseFlagSection(section any, makepkgConf, march string, makej int) (string, error) {
+	replaceMap := map[string]string{"$level$": march[len(march)-2:], "$march$": march, "$buildproc$": strconv.Itoa(makej)}
 
 	if ct, ok := section.(map[any]any); ok {
 		for subSec, subMap := range ct {
@@ -1042,12 +1059,15 @@ func parseFlagSection(section any, makepkgConf, march string) (string, error) {
 	return makepkgConf, nil
 }
 
+// setupMakepkg writes the makepkg.conf files march is built with, one with LTO
+// and one without, to makepkgDir in workDir.
+//
 //goland:noinspection SpellCheckingInspection
-func setupMakepkg(march string, flags map[string]any) error {
-	lMakepkg := filepath.Join(conf.Basedir.Work, makepkgDir, fmt.Sprintf(makepkg, march))
-	lMakepkgLTO := filepath.Join(conf.Basedir.Work, makepkgDir, fmt.Sprintf(makepkgLTO, march))
+func setupMakepkg(workDir, march string, makej int, flags map[string]any) error {
+	lMakepkg := filepath.Join(workDir, makepkgDir, fmt.Sprintf(makepkg, march))
+	lMakepkgLTO := filepath.Join(workDir, makepkgDir, fmt.Sprintf(makepkgLTO, march))
 
-	err := os.MkdirAll(filepath.Join(conf.Basedir.Work, makepkgDir), 0o755)
+	err := os.MkdirAll(filepath.Join(workDir, makepkgDir), 0o755)
 	if err != nil {
 		return err
 	}
@@ -1081,7 +1101,7 @@ func setupMakepkg(march string, flags map[string]any) error {
 
 	makepkgStr := makepkgStrBuilder.String()
 
-	makepkgStr, err = parseFlagSection(flags["common"], makepkgStr, march)
+	makepkgStr, err = parseFlagSection(flags["common"], makepkgStr, march, makej)
 	if err != nil {
 		return err
 	}
@@ -1090,7 +1110,7 @@ func setupMakepkg(march string, flags map[string]any) error {
 	// the non-lto conf. Carries flags that are only valid from a given feature
 	// level up, which is why they cannot live in common. A march with no section
 	// of its own is a no-op.
-	makepkgStr, err = parseFlagSection(flags[march], makepkgStr, march)
+	makepkgStr, err = parseFlagSection(flags[march], makepkgStr, march, makej)
 	if err != nil {
 		return err
 	}
@@ -1101,7 +1121,7 @@ func setupMakepkg(march string, flags map[string]any) error {
 		return err
 	}
 
-	makepkgStr, err = parseFlagSection(flags["lto"], makepkgStr, march)
+	makepkgStr, err = parseFlagSection(flags["lto"], makepkgStr, march, makej)
 	if err != nil {
 		return err
 	}
@@ -1140,6 +1160,7 @@ func checkMetaName(kind, value string) error {
 	return nil
 }
 
+// parseState reads the content of a state file.
 func parseState(state string) (*StateInfo, error) {
 	ss := strings.Split(state, " ")
 	if len(ss) != 4 {
@@ -1177,7 +1198,7 @@ func ContainsPkg(pkgs []*ProtoPackage, pkg *ProtoPackage, repoSensitive bool) bo
 func Contains(s any, str string) bool {
 	switch v := s.(type) {
 	case []string:
-		if i := Find(v, str); i != -1 {
+		if i := slices.Index(v, str); i != -1 {
 			return true
 		}
 	case []srcinfo.ArchString:
@@ -1186,7 +1207,7 @@ func Contains(s any, str string) bool {
 			n = append(n, as.Value)
 		}
 
-		if i := Find(n, str); i != -1 {
+		if i := slices.Index(n, str); i != -1 {
 			return true
 		}
 	default:
@@ -1194,16 +1215,6 @@ func Contains(s any, str string) bool {
 	}
 
 	return false
-}
-
-func Find[T comparable](arr []T, match T) int {
-	for i, v := range arr {
-		if v == match {
-			return i
-		}
-	}
-
-	return -1
 }
 
 func Replace[T comparable](arr []T, replace, with T) []T {
@@ -1216,6 +1227,7 @@ func Replace[T comparable](arr []T, replace, with T) []T {
 	return arr
 }
 
+// Glob is filepath.Glob with ** for any number of directories.
 func Glob(pattern string) ([]string, error) {
 	if !strings.Contains(pattern, "**") {
 		return filepath.Glob(pattern)
@@ -1259,6 +1271,7 @@ func (globs Globs) Expand() ([]string, error) {
 	return matches, nil
 }
 
+// MatchGlobList reports whether target matches one of the patterns.
 func MatchGlobList(target string, globs []string) bool {
 	for _, lGlob := range globs {
 		tGlob, err := glob.Compile(lGlob)

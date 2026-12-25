@@ -126,7 +126,7 @@ type sonameIndex struct {
 // collectSonameIndex builds the index for h's sync DBs. Their files sit in
 // syncDir, passed in because go-alpm's DBPath frees the handle's own string.
 // Without matching file lists the index stays provides-only and incomplete
-// rather than failing. Callers must hold buildManager.alpmMutex.
+// rather than failing. Callers must hold the lock that guards h.
 func collectSonameIndex(h *alpm.Handle, syncDir, label string) (sonameIndex, error) {
 	dbs, err := h.SyncDBs()
 	if err != nil {

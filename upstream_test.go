@@ -32,8 +32,8 @@ const testSrcinfo = `pkgbase = libsigc++
 pkgname = libsigc++
 `
 
-// testUpstream is newUpstream without the global conf, so tests can run in
-// parallel.
+// testUpstream fetches from baseURL and checks out with clone. Its delays are
+// short enough for tests.
 func testUpstream(t *testing.T, baseURL string, clone func(ctx context.Context, url, ref, dir string) error) *upstream {
 	t.Helper()
 
@@ -239,11 +239,11 @@ func TestTreeRefusesInvalidMeta(t *testing.T) {
 // copies from must not see it.
 // not parallel: withConf mutates the package-level conf
 func TestSetupBuildDirCopiesCachedTree(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Basedir.Work = t.TempDir()
 
 	var calls atomic.Int64
-	u := testUpstream(t, "https://example.invalid", fakeClone(&calls))
+	u := clonedBy(t, fakeClone(&calls))
 
 	setup := func(march string) string {
 		t.Helper()
@@ -267,7 +267,11 @@ func TestSetupBuildDirCopiesCachedTree(t *testing.T) { //nolint:paralleltest
 		t.Fatal(err)
 	}
 
-	cached, err := os.ReadFile(filepath.Join(u.cacheDir, testPkgbase, testRef, "PKGBUILD"))
+	cache, err := u.tree(t.Context(), testPkgbase, testRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached, err := os.ReadFile(filepath.Join(cache, "PKGBUILD"))
 	if err != nil || len(cached) == 0 {
 		t.Fatalf("editing a march's PKGBUILD reached the cached checkout (%q, %v)", cached, err)
 	}
@@ -281,17 +285,16 @@ func TestSetupBuildDirCopiesCachedTree(t *testing.T) { //nolint:paralleltest
 	}
 }
 
-// not parallel: withConf mutates the package-level conf
-func TestNewUpstreamStartsEmpty(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+func TestNewUpstreamStartsEmpty(t *testing.T) {
+	t.Parallel()
 
-	dir := filepath.Join(t.TempDir(), sourceCacheDir)
+	dir := filepath.Join(t.TempDir(), "srccache")
 	stale := filepath.Join(dir, testPkgbase, testRef)
 	if err := os.MkdirAll(stale, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	u, err := newUpstream(dir)
+	u, err := newUpstream(dir, 0)
 	if err != nil {
 		t.Fatalf("newUpstream: %v", err)
 	}
@@ -864,13 +867,13 @@ func TestCloneSlotRechecksBreaker(t *testing.T) {
 // purge nor read as an outage.
 // not parallel: withConf mutates the package-level conf
 func TestSetupBuildDirHostFault(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Basedir.Work = t.TempDir()
 	if err := os.WriteFile(filepath.Join(conf.Basedir.Work, buildDir), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	u := testUpstream(t, "https://example.invalid", fakeClone(new(atomic.Int64)))
+	u := clonedBy(t, fakeClone(new(atomic.Int64)))
 	p := &ProtoPackage{Pkgbase: testPkgbase, Version: testRef, March: testMarchV3, State: &StateInfo{TagVer: testRef}}
 	_, err := p.setupBuildDir(t.Context(), u)
 
@@ -884,11 +887,10 @@ func TestSetupBuildDirHostFault(t *testing.T) { //nolint:paralleltest
 
 // not parallel: withConf mutates the package-level conf
 func TestSetupBuildDirLeavesNothingOnFetchFailure(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Basedir.Work = t.TempDir()
 
-	u := testUpstream(t, "https://example.invalid", transientClone(new(atomic.Int64)))
-	u.maxRetries = 0
+	u := clonedBy(t, transientClone(new(atomic.Int64)))
 
 	p := &ProtoPackage{Pkgbase: testPkgbase, Version: testRef, March: testMarchV3, State: &StateInfo{TagVer: testRef}}
 	_, err := p.setupBuildDir(t.Context(), u)

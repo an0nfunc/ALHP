@@ -720,7 +720,7 @@ func TestClassifySetupErr(t *testing.T) {
 
 // not parallel: withConf mutates the package-level conf
 func TestIsBuilt(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Basedir.Work = t.TempDir()
 
 	fullRepo := testRepoExt + "-" + testMarchV3

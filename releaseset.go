@@ -29,7 +29,7 @@ import (
 // What is classified is what the repo databases list, not the DBPackage rows,
 // because the databases are what users get and the rows can disagree with them
 // (a repo-add that did not apply, a purge still queued). Apart from building
-// the dependency index from the sync DBs, nothing here does IO.
+// the dependency index from the sync DBs, nothing in this file does IO.
 
 // stableChange is one change to a state file in a stable repo of state.git.
 type stableChange struct {
@@ -100,7 +100,7 @@ func (d *depIndex) add(pkgbase, pkgname string, provides, depends []string) {
 }
 
 // collectDepIndex builds the index from all registered sync DBs.
-// Callers must hold buildManager.alpmMutex.
+// Callers must hold the lock that guards h.
 func collectDepIndex(h *alpm.Handle) (*depIndex, error) {
 	dbs, err := h.SyncDBs()
 	if err != nil {

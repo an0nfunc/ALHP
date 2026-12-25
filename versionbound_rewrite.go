@@ -165,8 +165,8 @@ type boundTarget struct {
 
 // boundTargets reads the rewritable bounds out of a parsed srcinfo, keyed by the
 // literal to replace. Derived from the srcinfo rather than the file text so the
-// target set is a pure function of what makepkg resolved, which is what the
-// assertions below can actually bind to.
+// target set is a pure function of what makepkg resolved, which is what
+// prepareBoundRewrite's assertions can actually bind to.
 func boundTargets(si *srcinfo.Srcinfo) map[string]*boundTarget {
 	targets := make(map[string]*boundTarget)
 
@@ -198,10 +198,10 @@ func boundTargets(si *srcinfo.Srcinfo) map[string]*boundTarget {
 // boundSpans returns the byte ranges of every conflicts/replaces array value in
 // the PKGBUILD, so a substitution can be confined to them.
 //
-// Scoping is what keeps the edit honest. The assertions below prove the METADATA
-// came out right, and they cannot see a literal edited somewhere that produces no
-// metadata at all: a heredoc the package installs, a sed pattern, a comment. One
-// literal in a global helper array referenced by several split packages yields
+// Scoping is what keeps the edit honest. prepareBoundRewrite's assertions prove
+// the METADATA came out right, and they cannot see a literal edited somewhere that
+// produces no metadata at all: a heredoc the package installs, a sed pattern, a
+// comment. One literal in a global helper array referenced by several split packages yields
 // several srcinfo entries, which leaves the count assertion enough slack to admit
 // a second edit elsewhere in the file. Confining the edit to these spans removes
 // the places such an edit could hide, and costs no coverage: every bound upstream

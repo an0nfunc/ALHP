@@ -97,14 +97,14 @@ func releaseSetsLookback() time.Duration {
 // stableChanges reads the added and modified state files of the stable repos
 // since the given time from the clone in dir, oldest first. One git log reads
 // the whole window, because it holds thousands of changes.
-func stableChanges(ctx context.Context, dir string, since time.Time) ([]stableChange, error) {
+func stableChanges(ctx context.Context, dir, ref string, since time.Time) ([]stableChange, error) {
 	// the prefixes are spelled out because parseStableLog reads b/, which
 	// diff.noprefix and diff.mnemonicPrefix would change
 	out, err := gitCommand(ctx, "", "--git-dir="+dir, "log", "--reverse", "--no-renames",
 		"--diff-filter=AM", "--no-color", "--no-ext-diff", "--unified=0", "-p",
 		"--src-prefix=a/", "--dst-prefix=b/",
 		"--format="+logHeader+"%at"+logSep+"%ae"+logSep+"%P",
-		"--since="+since.Format(time.RFC3339), watchRef, "--").Output()
+		"--since="+since.Format(time.RFC3339), ref, "--").Output()
 	if err != nil {
 		return nil, fmt.Errorf("error reading the history in %s: %w", dir, err)
 	}
@@ -239,7 +239,7 @@ func (w *releaseWatcher) derive(ctx context.Context, idx *depIndex, now time.Tim
 	}
 
 	w.historyReads++
-	changes, err := stableChanges(ctx, w.dir, now.Add(-releaseSetsLookback()))
+	changes, err := stableChanges(ctx, w.dir, watchRef, now.Add(-releaseSetsLookback()))
 	if err != nil {
 		return err
 	}
@@ -613,8 +613,8 @@ func (w *releaseWatcher) keepsSoname(march, pkgbase string, providers []string, 
 	return true
 }
 
-// soNameKept is keepsSoname's decision. old holds the indexes into sets of the
-// sets that are entirely old.
+// soNameKept reports whether pkgbase and one of providerBases are in the same
+// entirely old set. old holds the indexes into sets of the sets that are.
 func soNameKept(pkgbase string, providerBases []string, sets []releaseSet, old map[int]struct{}) bool {
 	for i := range old {
 		if i >= len(sets) {

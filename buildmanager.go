@@ -1253,7 +1253,9 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 			log.Warningf("version-bound housekeeping failed: %v", err)
 		}
 		debugHK()
-		sweepNetns(ctx)
+		if networkIsolationEnabled() {
+			sweepNetns(ctx)
+		}
 		// before the queue, so promotion in this cycle sees its result
 		if err := heldHK(ctx); err != nil {
 			log.Warningf("[PB] held-build housekeeping failed: %v", err)
@@ -1305,7 +1307,7 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 
 		b.metrics.queueSize.Reset()
 		log.Debugf("build-cycle finished")
-		interval := time.Duration(*checkInterval) * time.Minute
+		interval := time.Duration(checkInterval) * time.Minute
 		if len(levels) > 0 {
 			published := time.Now()
 			b.runSlice(ctx)
@@ -1409,7 +1411,7 @@ func (b *BuildManager) runQueue(ctx context.Context) error {
 }
 
 func cycleUpstream() *upstream {
-	up, err := newUpstream(filepath.Join(conf.Basedir.Work, sourceCacheDir))
+	up, err := newUpstream(filepath.Join(conf.Basedir.Work, sourceCacheDir), conf.MaxCloneRetries)
 	if err != nil {
 		// fatal like the work dir in syncWorker: main discards syncWorker's error, so
 		// returning it would stop building without a trace

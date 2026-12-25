@@ -86,7 +86,7 @@ var (
 // upstream is one build cycle's view of gitlab.archlinux.org. genQueue asks for a
 // .SRCINFO and buildQueue for a checkout once per march, and every march of a
 // pkgbase wants the same (pkgbase, ref), so each is fetched once and shared. A
-// new upstream per cycle is what keeps a cached main from going stale.
+// new one per cycle is what keeps a cached main from going stale.
 type upstream struct {
 	baseURL  string
 	client   *http.Client
@@ -145,7 +145,7 @@ func upstreamKey(pkgbase, ref string) string {
 
 // newUpstream starts with an empty dir, which also clears whatever a crashed
 // cycle left behind.
-func newUpstream(dir string) (*upstream, error) {
+func newUpstream(dir string, maxRetries uint64) (*upstream, error) {
 	if err := os.RemoveAll(dir); err != nil {
 		return nil, fmt.Errorf("clearing source cache %s: %w", dir, err)
 	}
@@ -158,7 +158,7 @@ func newUpstream(dir string) (*upstream, error) {
 		client:         newSrcinfoClient(),
 		clone:          gitClone,
 		cacheDir:       dir,
-		maxRetries:     conf.MaxCloneRetries,
+		maxRetries:     maxRetries,
 		attemptTimeout: cloneAttemptTimeout,
 		maxDuration:    cloneMaxDuration,
 		maxDelay:       cloneMaxDelay,

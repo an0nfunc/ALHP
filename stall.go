@@ -64,11 +64,11 @@ type stallLimits struct {
 	silence time.Duration
 }
 
-// buildStallLimits returns the configured windows. Zero disables that window.
-func buildStallLimits() stallLimits {
+// newStallLimits reads the configured windows. Zero disables that window.
+func newStallLimits(stall, silence string) stallLimits {
 	return stallLimits{
-		stall:   confDuration(conf.Build.StallTimeout, defaultStallTimeout, "build.stall_timeout"),
-		silence: confDuration(conf.Build.SilenceTimeout, defaultSilenceTimeout, "build.silence_timeout"),
+		stall:   confDuration(stall, defaultStallTimeout, "build.stall_timeout"),
+		silence: confDuration(silence, defaultSilenceTimeout, "build.silence_timeout"),
 	}
 }
 
@@ -95,6 +95,8 @@ func buildTimeout() time.Duration {
 	return confDuration(conf.Build.Timeout, 0, "build.timeout")
 }
 
+// confDuration parses raw, the value of the setting called name. An empty,
+// invalid or negative one gives def.
 func confDuration(raw string, def time.Duration, name string) time.Duration {
 	if raw == "" {
 		return def

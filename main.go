@@ -6,7 +6,7 @@ import (
 	"entgo.io/ent/dialect/sql"
 	"flag"
 	"github.com/Jguer/go-alpm/v2"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "github.com/jackc/pgx/v5/stdlib" // registers the pgx driver
 	log "github.com/sirupsen/logrus"
 	"github.com/wercker/journalhook"
 	"gopkg.in/yaml.v2"
@@ -26,21 +26,39 @@ var (
 	alpmHandle    *alpm.Handle
 	buildManager  *BuildManager
 	db            *ent.Client
-	journalLog    = flag.Bool("journal", false, "Log to systemd journal instead of stdout")
-	checkInterval = flag.Int("interval", 5, "How often svn2git should be checked in minutes (default: 5)")
-	configFile    = flag.String("config", "config.yaml", "set config file name/path")
+	checkInterval int
 )
 
+// Options are the settings ALHP takes on its command line.
+type Options struct {
+	ConfigFile string
+	// Interval is the time between two cycles, in minutes
+	Interval int
+	// Journal logs to the systemd journal instead of stdout
+	Journal bool
+}
+
 func main() {
+	var o Options
+	flag.BoolVar(&o.Journal, "journal", false, "Log to systemd journal instead of stdout")
+	flag.IntVar(&o.Interval, "interval", 5, "How often svn2git should be checked in minutes (default: 5)")
+	flag.StringVar(&o.ConfigFile, "config", "config.yaml", "set config file name/path")
+	flag.Parse()
+
+	run(o)
+}
+
+// run builds and publishes packages until it is told to stop by a signal.
+func run(o Options) {
+	checkInterval = o.Interval
+
 	killSignals := make(chan os.Signal, 1)
 	signal.Notify(killSignals, syscall.SIGINT, syscall.SIGTERM)
 
 	reloadSignals := make(chan os.Signal, 1)
 	signal.Notify(reloadSignals, syscall.SIGUSR1)
 
-	flag.Parse()
-
-	confStr, err := os.ReadFile(*configFile)
+	confStr, err := os.ReadFile(o.ConfigFile)
 	if err != nil {
 		log.Fatalf("error reading config file: %v", err)
 	}
@@ -55,7 +73,7 @@ func main() {
 		log.Fatalf("error parsing log level from config: %v", err)
 	}
 	log.SetLevel(lvl)
-	if *journalLog {
+	if o.Journal {
 		journalhook.Enable()
 	}
 
@@ -176,7 +194,7 @@ killLoop:
 		case <-killSignals:
 			break killLoop
 		case <-reloadSignals:
-			confStr, err := os.ReadFile(*configFile)
+			confStr, err := os.ReadFile(o.ConfigFile)
 			if err != nil {
 				log.Panicf("unable to open config: %v", err)
 			}

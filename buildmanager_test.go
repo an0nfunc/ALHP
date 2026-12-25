@@ -26,6 +26,27 @@ const (
 	testMarchV3 = "x86-64-v3"
 )
 
+// inRepo is a package as a repository database lists it.
+func inRepo(name, base, version, fullRepo string) listedPkg {
+	return listedPkg{
+		Name: name, Base: base, Version: version, FullRepo: fullRepo,
+		Filename: name + "-" + version + "-x86_64.pkg.tar.zst",
+	}
+}
+
+// clonedBy returns an upstream client that gets its checkouts from clone and
+// tries only once.
+func clonedBy(t *testing.T, clone func(ctx context.Context, url, ref, dir string) error) *upstream {
+	t.Helper()
+
+	u, err := newUpstream(filepath.Join(t.TempDir(), sourceCacheDir), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.clone = clone
+	return u
+}
+
 // pkg builds a queue candidate. maxRSS mirrors DBPackage.MaxRss, as buildQueue does
 // when it admits a package.
 func pkg(pkgbase, march, repo string, maxRSS *int64) *ProtoPackage {
@@ -178,7 +199,7 @@ func TestSchedulerReadsDoNotTouchDBPackage(t *testing.T) {
 
 // A package over memory_limit builds, but nothing runs next to it.
 func TestSoloMemory(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Build.MemoryLimit = 50 * datasize.GB
 	conf.Build.SoloMemoryLimit = 80 * datasize.GB
 
@@ -228,7 +249,7 @@ func TestSoloMemory(t *testing.T) { //nolint:paralleltest
 }
 
 func TestMaxBuildMemory(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Build.MemoryLimit = 50 * datasize.GB
 
 	for solo, want := range map[datasize.ByteSize]datasize.ByteSize{
@@ -395,43 +416,43 @@ func TestSettleAdded(t *testing.T) {
 	}{
 		{
 			name:    "listed",
-			listing: []listedPkg{listed(testPkgLinux, testPkgLinux, relNew, repo)},
+			listing: []listedPkg{inRepo(testPkgLinux, testPkgLinux, relNew, repo)},
 			file:    newBuild,
 			want:    addListed,
 		},
 		{
 			name:    "nothing of the pkgname listed",
-			listing: []listedPkg{listed("other", "other", relNew, repo)},
+			listing: []listedPkg{inRepo("other", "other", relNew, repo)},
 			file:    newBuild,
 			want:    addMissing,
 		},
 		{
 			name:    "listed at an older version",
-			listing: []listedPkg{listed(testPkgLinux, testPkgLinux, relOld, repo)},
+			listing: []listedPkg{inRepo(testPkgLinux, testPkgLinux, relOld, repo)},
 			file:    newBuild,
 			want:    addMissing,
 		},
 		{
 			name:    "listed at a newer version",
-			listing: []listedPkg{listed(testPkgLinux, testPkgLinux, relNew, repo)},
+			listing: []listedPkg{inRepo(testPkgLinux, testPkgLinux, relNew, repo)},
 			file:    "linux-1.0-1.1-x86_64.pkg.tar.zst",
 			want:    addSuperseded,
 		},
 		{
 			name:    "an epoch on the listed side",
-			listing: []listedPkg{listed(compiler, compiler, "1:1.0-1.1", repo)},
+			listing: []listedPkg{inRepo(compiler, compiler, "1:1.0-1.1", repo)},
 			file:    "ldc-2.0-1.1-x86_64.pkg.tar.zst",
 			want:    addSuperseded,
 		},
 		{
 			name:    "an epoch on the file side",
-			listing: []listedPkg{listed(compiler, compiler, "2.0-1.1", repo)},
+			listing: []listedPkg{inRepo(compiler, compiler, "2.0-1.1", repo)},
 			file:    "ldc-1:1.0-1.1-x86_64.pkg.tar.zst",
 			want:    addMissing,
 		},
 		{
 			name:    "an epoch on both sides",
-			listing: []listedPkg{listed(compiler, compiler, "2:1.0-1.1", repo)},
+			listing: []listedPkg{inRepo(compiler, compiler, "2:1.0-1.1", repo)},
 			file:    "ldc-1:9.0-1.1-x86_64.pkg.tar.zst",
 			want:    addSuperseded,
 		},
@@ -455,13 +476,13 @@ func TestSettleAdded(t *testing.T) {
 		},
 		{
 			name:    "a newer pkgname sharing the prefix",
-			listing: []listedPkg{listed(kernelLTS, kernelLTS, relNew, repo)},
+			listing: []listedPkg{inRepo(kernelLTS, kernelLTS, relNew, repo)},
 			file:    "linux-1.0-1.1-x86_64.pkg.tar.zst",
 			want:    addMissing,
 		},
 		{
 			name:    "a newer prefix of the pkgname",
-			listing: []listedPkg{listed(testPkgLinux, testPkgLinux, relNew, repo)},
+			listing: []listedPkg{inRepo(testPkgLinux, testPkgLinux, relNew, repo)},
 			file:    "linux-lts-1.0-1.1-x86_64.pkg.tar.zst",
 			want:    addMissing,
 		},
@@ -491,7 +512,9 @@ func TestRowsListed(t *testing.T) {
 	entry := func(id int, name string) *ProtoPackage {
 		return &ProtoPackage{DBPackage: &ent.DBPackage{ID: id}, PkgFiles: []string{file(name)}}
 	}
-	both := []listedPkg{listed(qt, qt, relNew, repo), listed(qtXcb, qt, relNew, repo), listed(nettle, nettle, relNew, repo)}
+	both := []listedPkg{
+		inRepo(qt, qt, relNew, repo), inRepo(qtXcb, qt, relNew, repo), inRepo(nettle, nettle, relNew, repo),
+	}
 
 	for _, tc := range []struct {
 		name    string
@@ -564,10 +587,10 @@ func TestPurgeEntries(t *testing.T) {
 		loose = "x"
 	)
 	listing := []listedPkg{
-		listed(baseA, baseA, relOld, repo),
-		listed(aLibs, baseA, relOld, repo),
-		listed(taken, "b", relOld, repo),
-		listed(loose, loose, relNew, repo),
+		inRepo(baseA, baseA, relOld, repo),
+		inRepo(aLibs, baseA, relOld, repo),
+		inRepo(taken, "b", relOld, repo),
+		inRepo(loose, loose, relNew, repo),
 	}
 	names := func(pkgs []listedPkg) []string {
 		out := make([]string, 0, len(pkgs))
@@ -612,7 +635,7 @@ func TestPurgeNames(t *testing.T) {
 		Srcinfo:   &srcinfo.Srcinfo{Packages: []srcinfo.Package{{Pkgname: gcc}, {Pkgname: gccAda}}},
 		PkgFiles:  []string{filepath.Join("/srv/repo", repo, "os/x86_64", gccGo+"-"+relOld+"-x86_64.pkg.tar.zst")},
 	}
-	owned := []listedPkg{listed(gccAda, gcc, relOld, repo), listed(gccObjc, gcc, relOld, repo)}
+	owned := []listedPkg{inRepo(gccAda, gcc, relOld, repo), inRepo(gccObjc, gcc, relOld, repo)}
 
 	want := []string{gcc, gccAda, gccGo, gccLibs, gccObjc}
 	if got := purgeNames(pkg, owned); !slices.Equal(got, want) {
@@ -681,8 +704,8 @@ func TestForeignFiles(t *testing.T) {
 		vim   = "vim"
 		other = "gvim"
 	)
-	ownEntry := listed(vim, vim, relOld, repo)
-	otherEntry := listed(other, "vim-other", relOld, repo)
+	ownEntry := inRepo(vim, vim, relOld, repo)
+	otherEntry := inRepo(other, "vim-other", relOld, repo)
 
 	for _, tc := range []struct {
 		name    string
@@ -943,13 +966,13 @@ func testQueueManager(tracker *cycleTracker) *BuildManager {
 
 // Without a queueSignal every signal is lost.
 func TestBuildQueueSurvivesLostSignal(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+	withConf(t)
 	conf.Build.MemoryLimit = 50 * datasize.GB
 
 	tracker, _ := newTestCycleTracker()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	up := testUpstream(t, "", func(context.Context, string, string, string) error {
+	up := clonedBy(t, func(context.Context, string, string, string) error {
 		// long enough for buildQueue to wait for the build
 		time.Sleep(100 * time.Millisecond)
 		cancel()
@@ -980,7 +1003,7 @@ func TestResetStateRepoAfterKilledGit(t *testing.T) { //nolint:paralleltest
 		t.Run(lock, func(t *testing.T) {
 			isolateGit(t)
 
-			src := newStateRepo(t)
+			src := newStateRepo(t, shallowBoundary())
 			dir := filepath.Join(t.TempDir(), stateDir)
 			if res, err := gitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.dir, dir).CombinedOutput(); err != nil {
 				t.Fatalf("clone: %v: %s", err, res)
@@ -1017,7 +1040,7 @@ func TestResetStateRepoAfterKilledGit(t *testing.T) { //nolint:paralleltest
 func TestResetStateRepoDropsUntracked(t *testing.T) { //nolint:paralleltest
 	isolateGit(t)
 
-	src := newStateRepo(t)
+	src := newStateRepo(t, shallowBoundary())
 	dir := filepath.Join(t.TempDir(), stateDir)
 	if res, err := gitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.dir, dir).CombinedOutput(); err != nil {
 		t.Fatalf("clone: %v: %s", err, res)

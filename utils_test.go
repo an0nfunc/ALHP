@@ -234,10 +234,10 @@ func TestSplitPkgRel(t *testing.T) {
 // https://somegit.dev/ALHP/ALHP.GO/issues/302
 // https://somegit.dev/ALHP/ALHP.GO/issues/288
 // https://somegit.dev/ALHP/ALHP.GO/issues/307
-func TestPclmulOnlyFromV3Up(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+func TestPclmulOnlyFromV3Up(t *testing.T) {
+	t.Parallel()
 
-	raw, err := os.ReadFile(flagConfig)
+	raw, err := os.ReadFile(repoFile(t, flagConfig))
 	if err != nil {
 		t.Fatalf("read %s: %v", flagConfig, err)
 	}
@@ -268,7 +268,7 @@ func TestPclmulOnlyFromV3Up(t *testing.T) { //nolint:paralleltest
 	// -Ctarget-cpu=x86-64-v3 leaves PCLMULQDQ off just like -march does
 	pclmul := map[string]string{"cflags": "-mpclmul", "fflags": "-mpclmul", "rustflags": "-Ctarget-feature=+pclmulqdq"}
 
-	for _, tc := range []struct { //nolint:paralleltest
+	for _, tc := range []struct {
 		march string
 		want  bool
 	}{
@@ -278,11 +278,13 @@ func TestPclmulOnlyFromV3Up(t *testing.T) { //nolint:paralleltest
 	} {
 		for key, stub := range stubs {
 			t.Run(tc.march+"/"+key, func(t *testing.T) {
-				got, err := parseFlagSection(subsectionOf(flagCfg["common"], key), stub, tc.march)
+				t.Parallel()
+
+				got, err := parseFlagSection(subsectionOf(flagCfg["common"], key), stub, tc.march, 0)
 				if err != nil {
 					t.Fatalf("common section: %v", err)
 				}
-				got, err = parseFlagSection(subsectionOf(flagCfg[tc.march], key), got, tc.march)
+				got, err = parseFlagSection(subsectionOf(flagCfg[tc.march], key), got, tc.march, 0)
 				if err != nil {
 					t.Fatalf("%s section: %v", tc.march, err)
 				}
@@ -311,10 +313,10 @@ func TestPclmulOnlyFromV3Up(t *testing.T) { //nolint:paralleltest
 // TestFlagSectionMissingTarget covers devtools rewording a default the flag config
 // rewrites. Removing a flag that is not there used to panic, and replacing one
 // that is not there silently dropped the replacement, -march included.
-func TestFlagSectionMissingTarget(t *testing.T) { //nolint:paralleltest
-	withConf(t, nil)
+func TestFlagSectionMissingTarget(t *testing.T) {
+	t.Parallel()
 
-	for _, tc := range []struct { //nolint:paralleltest
+	for _, tc := range []struct {
 		name  string
 		entry map[any]any
 	}{
@@ -322,8 +324,10 @@ func TestFlagSectionMissingTarget(t *testing.T) { //nolint:paralleltest
 		{"replace", map[any]any{"-march=x86-64": "-march=$march$"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			section := map[any]any{"cflags": []any{tc.entry}}
-			if _, err := parseFlagSection(section, `CFLAGS="-march=x86-64-v2 -O2"`, "x86-64-v3"); err == nil {
+			if _, err := parseFlagSection(section, `CFLAGS="-march=x86-64-v2 -O2"`, "x86-64-v3", 0); err == nil {
 				t.Errorf("want an error for a flag missing from the conf")
 			}
 		})
@@ -335,14 +339,15 @@ func TestFlagSectionMissingTarget(t *testing.T) { //nolint:paralleltest
 // package's own build system. PKGDEST must stay unset because artifacts are
 // collected from the PKGBUILD's directory.
 // https://somegit.dev/ALHP/ALHP.GO/issues/305
-func TestMakepkgConfBuildDir(t *testing.T) { //nolint:paralleltest
+func TestMakepkgConfBuildDir(t *testing.T) {
+	t.Parallel()
+
 	if _, err := os.Stat(makepkgConf); err != nil {
 		t.Skipf("devtools not installed: %v", err)
 	}
-	withConf(t, nil)
-	conf.Basedir.Work = t.TempDir()
+	workDir := t.TempDir()
 
-	raw, err := os.ReadFile(flagConfig)
+	raw, err := os.ReadFile(repoFile(t, flagConfig))
 	if err != nil {
 		t.Fatalf("read %s: %v", flagConfig, err)
 	}
@@ -350,12 +355,12 @@ func TestMakepkgConfBuildDir(t *testing.T) { //nolint:paralleltest
 	if err := yaml.Unmarshal(raw, &flagCfg); err != nil {
 		t.Fatalf("parse %s: %v", flagConfig, err)
 	}
-	if err := setupMakepkg(testMarchV3, flagCfg); err != nil {
+	if err := setupMakepkg(workDir, testMarchV3, 0, flagCfg); err != nil {
 		t.Fatalf("setupMakepkg: %v", err)
 	}
 
 	for _, name := range []string{makepkg, makepkgLTO} {
-		path := filepath.Join(conf.Basedir.Work, makepkgDir, fmt.Sprintf(name, testMarchV3))
+		path := filepath.Join(workDir, makepkgDir, fmt.Sprintf(name, testMarchV3))
 		cmd := exec.CommandContext(t.Context(), "bash", "--norc", "--noprofile", "-c",
 			`source "$1" && declare -p BUILDDIR && echo "PKGDEST=${PKGDEST-unset}"`, "bash", path)
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
@@ -366,5 +371,25 @@ func TestMakepkgConfBuildDir(t *testing.T) { //nolint:paralleltest
 		if got, want := string(out), "declare -- BUILDDIR=\"/build\"\nPKGDEST=unset\n"; got != want {
 			t.Errorf("%s: got %q, want %q", name, got, want)
 		}
+	}
+}
+
+// repoFile returns the path of a file in the repository root, wherever below it
+// the test runs.
+func repoFile(t *testing.T, name string) string {
+	t.Helper()
+
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return filepath.Join(dir, name)
+		}
+		if dir == filepath.Dir(dir) {
+			t.Fatal("not inside the repository")
+		}
+		dir = filepath.Dir(dir)
 	}
 }

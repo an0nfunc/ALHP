@@ -11,8 +11,9 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// tarMember is one archive entry. A slice rather than a map because Pkgbase only
-// looks at the first few members, so where a member lands is part of the fixture.
+// tarMember is one archive entry. A slice rather than a map because the pkgbase is
+// only looked for in the first few members, so where a member lands is part of the
+// fixture.
 type tarMember struct {
 	Name    string
 	Content []byte
