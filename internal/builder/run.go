@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
+	"time"
 
 	"entgo.io/ent/dialect"
 	"entgo.io/ent/dialect/sql"
@@ -326,4 +327,16 @@ func raiseBuildNo(base string, buildNo int, versions ...string) (maxVersionBase 
 	}
 
 	return maxVersionBase, maxBuildNo
+}
+
+// networkIsolationEnabled reports whether builds run in their own network
+// namespace. Absent config means enabled; see Conf.Build.NetworkIsolation for why
+// the field is a pointer.
+func networkIsolationEnabled() bool {
+	return conf.Build.NetworkIsolation == nil || *conf.Build.NetworkIsolation
+}
+
+// buildTimeout returns the absolute wall-clock cap per build. Zero (the default) disables it.
+func buildTimeout() time.Duration {
+	return config.Duration(conf.Build.Timeout, 0, "build.timeout")
 }

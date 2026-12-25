@@ -1,0 +1,211 @@
+package builder
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/Jguer/go-alpm/v2"
+	"github.com/Morganamilo/go-srcinfo"
+	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/internal/glob"
+	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
+)
+
+func (p *ProtoPackage) isAvailable(ctx context.Context, h *alpm.Handle) bool {
+	dbs, err := h.SyncDBs()
+	if err != nil {
+		return false
+	}
+
+	buildManager.alpmMutex.Lock()
+	defer buildManager.alpmMutex.Unlock()
+
+	var pkg alpm.IPackage
+	switch {
+	case p.Srcinfo != nil:
+		pkg, err = dbs.FindSatisfier(p.Srcinfo.Packages[0].Pkgname)
+	case p.DBPackage != nil && len(p.DBPackage.Packages) > 0:
+		pkg, err = dbs.FindSatisfier(p.DBPackage.Packages[0])
+	default:
+		cmd := exec.CommandContext(ctx, "unbuffer", "pacsift", "--exact", "--base="+p.Pkgbase, //nolint:gosec
+			"--repo="+p.level.syncDBName(p.Repo.String()),
+			"--sysroot="+filepath.Join(conf.Basedir.Work, p.level.chrootBase(), pristineChroot))
+		var res []byte
+		res, err = cmd.Output()
+		if err != nil {
+			// pacsift exiting non-zero is a routine answer about one package, but
+			// failing to run at all is a host problem that blocks every package
+			// from ever being queued, and callers act on false destructively
+			var exitErr *exec.ExitError
+			switch {
+			case ctx.Err() != nil:
+				log.Debugf("pacsift canceled for %s: %v", p.Pkgbase, err)
+			case errors.As(err, &exitErr):
+				log.Debugf("pacsift found nothing for %s: %v", p.Pkgbase, err)
+			default:
+				log.Warningf("unable to run pacsift for %s: %v", p.Pkgbase, err)
+			}
+			return false
+		}
+
+		var splitPkgs []string
+		for line := range strings.SplitSeq(strings.TrimSpace(string(res)), "\n") {
+			// pacsift prints "<repo>/<pkgname>"; anything else is not a package
+			// and must not reach SetPackages, which would poison the row
+			_, name, ok := strings.Cut(line, "/")
+			if !ok || name == "" {
+				continue
+			}
+			splitPkgs = append(splitPkgs, name)
+		}
+		if len(splitPkgs) == 0 {
+			log.Debugf("pacsift found nothing for %s", p.Pkgbase)
+			return false
+		}
+
+		if p.DBPackage != nil {
+			p.DBPackage, err = p.DBPackage.Update().SetPackages(splitPkgs).Save(ctx)
+			if err != nil {
+				return false
+			}
+		}
+		pkg, err = dbs.FindSatisfier(splitPkgs[0])
+	}
+	if err != nil {
+		log.Debugf("error resolving %s: %v", p.Pkgbase, err)
+		return false
+	}
+
+	if want := p.level.syncDBName(p.Repo.String()); pkg.DB().Name() != want || pkg.Base() != p.Pkgbase {
+		log.Debugf("%s: repo (%s!=%s) or pkgbase (%s!=%s) does not match", p.Pkgbase, pkg.DB().Name(), want, pkg.Base(), p.Pkgbase)
+		return false
+	}
+
+	if p.Srcinfo != nil && (!Contains(p.Srcinfo.Arch, pkg.Architecture()) || p.Srcinfo.Pkgbase != pkg.Base()) {
+		log.Debugf("%s: arch (%s!=%s) or pkgbase (%s!=%s) does not match", p.Pkgbase, p.Srcinfo.Arch[0],
+			pkg.Architecture(), pkg.Base(), p.Pkgbase)
+		return false
+	}
+
+	p.SyncPkg = pkg
+	return true
+}
+
+func (p *ProtoPackage) GitVersion(h *alpm.Handle) (string, error) {
+	if p.Pkgbase == "" {
+		return "", errors.New("invalid arguments")
+	}
+
+	stateFiles, _ := glob.Glob(filepath.Join(conf.Basedir.Work, stateDir, "**/"+p.Pkgbase))
+
+	fStateFiles := depStateFiles(stateFiles, p.level)
+
+	if len(fStateFiles) > 1 {
+		log.Infof("%s: multiple statefiles found, try resolving from mirror", p.Pkgbase)
+		dbs, err := h.SyncDBs()
+		if err != nil {
+			return "", err
+		}
+
+		buildManager.alpmMutex.Lock()
+		iPackage, err := dbs.FindSatisfier(p.Pkgbase)
+		buildManager.alpmMutex.Unlock()
+		if err != nil {
+			return "", err
+		}
+
+		for _, stateFile := range fStateFiles {
+			repo, subRepo, _, err := upstream.StateFileMeta(stateFile)
+			if err != nil {
+				continue
+			}
+
+			fileLevel := &level{}
+			if subRepo != nil {
+				fileLevel.name = *subRepo
+			}
+			if iPackage.DB().Name() == fileLevel.syncDBName(repo) {
+				fStateFiles = []string{stateFile}
+				break
+			}
+		}
+
+		if len(fStateFiles) > 1 {
+			return "", MultipleStateFilesError{fmt.Errorf("%s: multiple statefiles found: %s", p.Pkgbase, fStateFiles)}
+		}
+		log.Infof("%s: resolving successful: MirrorRepo=%s; statefile chosen: %s", p.Pkgbase, iPackage.DB().Name(), fStateFiles[0])
+	} else if len(fStateFiles) == 0 {
+		return "", fmt.Errorf("%s: no matching statefile found (searched: %s, canidates: %s)", p.Pkgbase,
+			filepath.Join(conf.Basedir.Work, stateDir, "**/"+p.Pkgbase), stateFiles)
+	}
+
+	rawState, err := os.ReadFile(fStateFiles[0])
+	if err != nil {
+		return "", fmt.Errorf("error reading statefile %s: %w", fStateFiles[0], err)
+	}
+	state, err := upstream.ParseState(string(rawState))
+	if err != nil {
+		return "", fmt.Errorf("error parsing statefile: %w", err)
+	}
+
+	return state.PkgVer, nil
+}
+
+func (p *ProtoPackage) isMirrorLatest(h *alpm.Handle) (latest bool, foundPkg *alpm.Package, version string, err error) {
+	allDepends := p.Srcinfo.Depends
+	allDepends = append(allDepends, p.Srcinfo.MakeDepends...)
+	// add gcc to dependents, since we can't know for sure if its in use
+	// prevents issues like #111
+	allDepends = append(allDepends, srcinfo.ArchString{
+		Arch:  "x86_64",
+		Value: "gcc",
+	})
+
+	return mirrorLatest(h, packages2slice(allDepends), p.March, p.level)
+}
+
+// mirrorLatest reports whether every dependency in deps is in h's sync DBs at
+// the version the state files of level l expect, and if not, the first one that
+// is behind with the version it waits for.
+func mirrorLatest(h *alpm.Handle, deps []string, march string, l *level) (latest bool, foundPkg *alpm.Package, version string, err error) {
+	dbs, err := h.SyncDBs()
+	if err != nil {
+		return false, nil, "", err
+	}
+
+	for _, dep := range deps {
+		buildManager.alpmMutex.Lock()
+		pkg, err := dbs.FindSatisfier(dep)
+		buildManager.alpmMutex.Unlock()
+		if err != nil {
+			return false, nil, "", UnableToSatisfyError{err}
+		}
+
+		svn2gitVer, err := (&ProtoPackage{ //nolint:exhaustruct
+			Pkgbase: pkg.Base(),
+			March:   march,
+			level:   l,
+		}).GitVersion(h)
+		if err != nil {
+			return false, nil, "", err
+		} else if svn2gitVer == "" {
+			return false, nil, "", errors.New("no svn2git version")
+		}
+
+		if alpm.VerCmp(svn2gitVer, pkg.Version()) > 0 {
+			switch v := pkg.(type) {
+			case *alpm.Package:
+				return false, v, svn2gitVer, nil
+			default:
+				return false, nil, "", fmt.Errorf("invalid package type: %T", pkg)
+			}
+		}
+	}
+
+	return true, nil, "", nil
+}

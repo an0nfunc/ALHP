@@ -1,13 +1,41 @@
 package builder
 
 import (
+	"errors"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
+
+func TestBuildCap(t *testing.T) {
+	t.Parallel()
+
+	testingLevel := &level{name: levelTesting}
+	tests := []struct {
+		name           string
+		level          *level
+		timeout, limit time.Duration
+		want           time.Duration
+		wantCause      error
+	}{
+		{"stable without timeout", nil, 0, time.Hour, 0, sandbox.ErrBuildTimeout},
+		{"stable with timeout", &level{}, 3 * time.Hour, time.Hour, 3 * time.Hour, sandbox.ErrBuildTimeout},
+		{"pre-build without timeout", testingLevel, 0, time.Hour, time.Hour, errPrebuildLimit},
+		{"pre-build, timeout above the limit", testingLevel, 3 * time.Hour, time.Hour, time.Hour, errPrebuildLimit},
+		{"pre-build, timeout below the limit", testingLevel, 30 * time.Minute, time.Hour, 30 * time.Minute, sandbox.ErrBuildTimeout},
+		{"pre-build without a limit", testingLevel, 3 * time.Hour, 0, 3 * time.Hour, sandbox.ErrBuildTimeout},
+	}
+	for _, tt := range tests {
+		got, cause := buildCap(tt.level, tt.timeout, tt.limit)
+		if got != tt.want || !errors.Is(cause, tt.wantCause) {
+			t.Errorf("%s: got %s %v, want %s %v", tt.name, got, cause, tt.want, tt.wantCause)
+		}
+	}
+}
 
 // not parallel: withConf mutates the package-level conf
 func TestLevelNames(t *testing.T) { //nolint:paralleltest
