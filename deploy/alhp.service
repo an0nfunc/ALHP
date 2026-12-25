@@ -6,7 +6,7 @@ After=network.target
 User=alhp
 Group=alhp
 WorkingDirectory=/home/alhp/ALHP.GO
-ExecStart=/home/alhp/ALHP.GO/ALHP.go
+ExecStart=/home/alhp/ALHP.GO/ALHP.GO
 # deliberately NOT KillMode=mixed: the default control-group signals the whole
 # cgroup at the start of the stop job, which reaches the systemd-nspawn
 # supervisor, and nspawn then kills the container. Under mixed the supervisor

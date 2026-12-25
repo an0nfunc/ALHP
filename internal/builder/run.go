@@ -94,7 +94,7 @@ func Run(o Options) {
 	if conf.DB.Driver == "pgx" {
 		pdb, err := sql.Open("pgx", conf.DB.ConnectTo)
 		if err != nil {
-			log.Fatalf("failed to open database %s: %v", conf.DB.ConnectTo, err)
+			log.Fatalf("failed to open the %s database: %v", conf.DB.Driver, err)
 		}
 
 		drv := sql.OpenDB(dialect.Postgres, pdb.DB())
@@ -102,7 +102,7 @@ func Run(o Options) {
 	} else {
 		db, err = ent.Open(conf.DB.Driver, conf.DB.ConnectTo)
 		if err != nil {
-			log.Panicf("failed to open database %s: %v", conf.DB.ConnectTo, err)
+			log.Panicf("failed to open the %s database: %v", conf.DB.Driver, err)
 		}
 		defer func(Client *ent.Client) {
 			_ = Client.Close()
