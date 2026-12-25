@@ -40,7 +40,7 @@ build:
   # check() from reaching host loopback services. also the only working kill path
   # for stall_timeout/silence_timeout/timeout when ALHP runs unprivileged, since
   # the build tree is root-owned. requires the passt package and alhp-netns
-  # installed to /usr/local/bin; see the header of alhp-netns for the sudoers entry.
+  # installed to /usr/local/bin; see the header of deploy/alhp-netns for the sudoers entry.
   # builds also get an in-namespace nftables ruleset dropping RFC1918, link-local
   # and ULA destinations, so a package cannot reach the LAN or host services bound
   # to a bridge/second-NIC address. DNS to the host's own resolvers is allowed.

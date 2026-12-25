@@ -17,7 +17,7 @@ Verbs:
 
 Requires the passt and nftables packages. Install and grant sudo:
 
-    install -m 755 alhp-netns /usr/local/bin/alhp-netns
+    install -m 755 deploy/alhp-netns /usr/local/bin/alhp-netns
 
     # /etc/sudoers.d/alhp
     Cmnd_Alias ALHPNETNS = /usr/local/bin/alhp-netns
