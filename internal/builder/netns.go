@@ -1,4 +1,4 @@
-package main
+package builder
 
 // networkIsolationEnabled reports whether builds run in their own network
 // namespace. Absent config means enabled; see Conf.Build.NetworkIsolation for why
