@@ -1,4 +1,6 @@
-package main
+// Package upstream fetches .SRCINFO files and package sources from Arch's GitLab
+// and parses state files.
+package upstream
 
 import (
 	"context"
@@ -22,6 +24,14 @@ import (
 	log "github.com/sirupsen/logrus"
 	"somegit.dev/ALHP/ALHP.GO/internal/glob"
 	"somegit.dev/ALHP/ALHP.GO/internal/proc"
+)
+
+var (
+	reReplaceSinglePlus    = regexp.MustCompile(`(?m)([a-zA-Z0-9]+)\+([a-zA-Z]+)`)
+	reReplaceRemainingPlus = regexp.MustCompile(`(?m)\+`)
+	reReplaceSpecialChars  = regexp.MustCompile(`(?m)[^a-zA-Z0-9_\-.]`)
+	reReplaceUnderscore    = regexp.MustCompile(`(?m)[_\-]{2,}`)
+	reReplaceTree          = regexp.MustCompile(`(?m)^tree$`)
 )
 
 // upstreamUserAgent names ALHP on every request to gitlab.archlinux.org, HTTP and
@@ -65,10 +75,10 @@ const (
 )
 
 var (
-	// errSourceUnavailable marks a fetch or clone that failed for want of an
+	// ErrSourceUnavailable marks a fetch or clone that failed for want of an
 	// answer from gitlab. It says nothing about the package, so build() maps it
 	// to a delay rather than to the purge a plain error gets.
-	errSourceUnavailable = errors.New("source unavailable")
+	ErrSourceUnavailable = errors.New("source unavailable")
 	// ErrUpstreamUnavailable is what every request gets once the breaker is open.
 	ErrUpstreamUnavailable = errors.New("gitlab stopped answering, not asking again this cycle")
 	errRateLimited         = errors.New("rate limited")
@@ -86,14 +96,14 @@ var (
 	reGitlabRefused = regexp.MustCompile(`The requested URL returned error: (403|429)\b`)
 )
 
-// upstream is one build cycle's view of gitlab.archlinux.org. genQueue asks for a
+// Client is one build cycle's view of gitlab.archlinux.org. genQueue asks for a
 // .SRCINFO and buildQueue for a checkout once per march, and every march of a
 // pkgbase wants the same (pkgbase, ref), so each is fetched once and shared. A
 // new one per cycle is what keeps a cached main from going stale.
-type upstream struct {
+type Client struct {
 	baseURL  string
 	client   *http.Client
-	clone    func(ctx context.Context, url, ref, dir string) error
+	Clone    func(ctx context.Context, url, ref, dir string) error
 	cacheDir string
 
 	maxRetries     uint64
@@ -128,7 +138,7 @@ type onceResult struct {
 // cached runs fn once per key and hands every caller its result, failures
 // included, so a package that cannot be fetched costs one attempt per cycle
 // rather than one per march.
-func (u *upstream) cached(results map[string]*onceResult, key string, fn func() (string, error)) (string, error) {
+func (u *Client) cached(results map[string]*onceResult, key string, fn func() (string, error)) (string, error) {
 	u.mu.Lock()
 	r, ok := results[key]
 	if !ok {
@@ -146,9 +156,9 @@ func upstreamKey(pkgbase, ref string) string {
 	return pkgbase + "\x00" + ref
 }
 
-// newUpstream starts with an empty dir, which also clears whatever a crashed
+// New starts with an empty dir, which also clears whatever a crashed
 // cycle left behind.
-func newUpstream(dir string, maxRetries uint64) (*upstream, error) {
+func New(dir string, maxRetries uint64) (*Client, error) {
 	if err := os.RemoveAll(dir); err != nil {
 		return nil, fmt.Errorf("clearing source cache %s: %w", dir, err)
 	}
@@ -156,10 +166,10 @@ func newUpstream(dir string, maxRetries uint64) (*upstream, error) {
 		return nil, fmt.Errorf("creating source cache %s: %w", dir, err)
 	}
 
-	return &upstream{
+	return &Client{
 		baseURL:        upstreamBaseURL,
 		client:         newSrcinfoClient(),
-		clone:          gitClone,
+		Clone:          gitClone,
 		cacheDir:       dir,
 		maxRetries:     maxRetries,
 		attemptTimeout: cloneAttemptTimeout,
@@ -214,7 +224,7 @@ func (p *pacer) holdUntil(t time.Time) {
 
 // record feeds one gitlab request into the breaker. answered is any response
 // that is gitlab's own word on the package, a 404 included.
-func (u *upstream) record(answered bool) {
+func (u *Client) record(answered bool) {
 	if answered {
 		u.failures.Store(0)
 		return
@@ -225,7 +235,7 @@ func (u *upstream) record(answered bool) {
 }
 
 // trip opens the breaker for the rest of the cycle, logging why once.
-func (u *upstream) trip(why string) {
+func (u *Client) trip(why string) {
 	if u.open.CompareAndSwap(false, true) {
 		log.Errorf("%s, not contacting gitlab again this cycle", why)
 	}
@@ -243,7 +253,7 @@ func newSrcinfoClient() *http.Client {
 	}
 }
 
-func (u *upstream) close() {
+func (u *Client) Close() {
 	if err := os.RemoveAll(u.cacheDir); err != nil {
 		log.Warningf("error removing source cache %s: %v", u.cacheDir, err)
 	}
@@ -260,18 +270,18 @@ func gitlabProject(pkgbase string) string {
 	return reReplaceTree.ReplaceAllString(project, "unix-tree")
 }
 
-// checkPkgRef vets what fetchSrcinfo and tree build URLs and cache paths from.
+// checkPkgRef vets what FetchSrcinfo and Tree build URLs and cache paths from.
 func checkPkgRef(pkgbase, ref string) error {
-	if err := checkMetaName("pkgbase", pkgbase); err != nil {
+	if err := CheckMetaName("pkgbase", pkgbase); err != nil {
 		return err
 	}
 
-	return checkMetaName("ref", ref)
+	return CheckMetaName("ref", ref)
 }
 
-// fetchSrcinfo returns the .SRCINFO of pkgbase at ref, parsed afresh for every
+// FetchSrcinfo returns the .SRCINFO of pkgbase at ref, parsed afresh for every
 // caller.
-func (u *upstream) fetchSrcinfo(ctx context.Context, pkgbase, ref string) (*srcinfo.Srcinfo, error) {
+func (u *Client) FetchSrcinfo(ctx context.Context, pkgbase, ref string) (*srcinfo.Srcinfo, error) {
 	if err := checkPkgRef(pkgbase, ref); err != nil {
 		return nil, err
 	}
@@ -280,13 +290,13 @@ func (u *upstream) fetchSrcinfo(ctx context.Context, pkgbase, ref string) (*srci
 		return u.getSrcinfo(ctx, pkgbase, ref)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errSourceUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", ErrSourceUnavailable, err)
 	}
 
 	return srcinfo.Parse(body)
 }
 
-func (u *upstream) getSrcinfo(ctx context.Context, pkgbase, ref string) (string, error) {
+func (u *Client) getSrcinfo(ctx context.Context, pkgbase, ref string) (string, error) {
 	url := fmt.Sprintf("%s/%s/-/raw/%s/.SRCINFO", u.baseURL, gitlabProject(pkgbase), ref)
 	for attempt := 1; ; attempt++ {
 		body, wait, err := u.requestSrcinfo(ctx, url)
@@ -305,7 +315,7 @@ func (u *upstream) getSrcinfo(ctx context.Context, pkgbase, ref string) (string,
 // requestSrcinfo makes one paced request for url. A 429 that says when the
 // budget resets is errRateLimited with that wait; any other refusal opens the
 // breaker.
-func (u *upstream) requestSrcinfo(ctx context.Context, url string) (string, time.Duration, error) {
+func (u *Client) requestSrcinfo(ctx context.Context, url string) (string, time.Duration, error) {
 	if u.open.Load() {
 		return "", 0, ErrUpstreamUnavailable
 	}
@@ -390,9 +400,9 @@ func withMaxDuration(limit time.Duration, next retry.Backoff) retry.Backoff {
 	}
 }
 
-// tree returns a checkout of pkgbase at ref under the cache dir. Callers copy it
+// Tree returns a checkout of pkgbase at ref under the cache dir. Callers copy it
 // before building, since builds edit the PKGBUILD in place.
-func (u *upstream) tree(ctx context.Context, pkgbase, ref string) (string, error) {
+func (u *Client) Tree(ctx context.Context, pkgbase, ref string) (string, error) {
 	if err := checkPkgRef(pkgbase, ref); err != nil {
 		return "", err
 	}
@@ -427,7 +437,7 @@ func (u *upstream) tree(ctx context.Context, pkgbase, ref string) (string, error
 
 			attemptCtx, cancel := context.WithTimeout(ctx, u.attemptTimeout)
 			defer cancel()
-			err := u.clone(attemptCtx, url, ref, dir)
+			err := u.Clone(attemptCtx, url, ref, dir)
 			if err != nil && reGitlabRefused.MatchString(err.Error()) {
 				u.trip("gitlab refused a clone: " + err.Error())
 				return err
@@ -441,7 +451,7 @@ func (u *upstream) tree(ctx context.Context, pkgbase, ref string) (string, error
 			return retry.RetryableError(err)
 		})
 		if err != nil {
-			return "", fmt.Errorf("%w: cloning %s at %s: %w", errSourceUnavailable, pkgbase, ref, err)
+			return "", fmt.Errorf("%w: cloning %s at %s: %w", ErrSourceUnavailable, pkgbase, ref, err)
 		}
 
 		return dir, nil
@@ -450,7 +460,7 @@ func (u *upstream) tree(ctx context.Context, pkgbase, ref string) (string, error
 
 // gitClone is upstream's clone outside of tests.
 func gitClone(ctx context.Context, url, ref, dir string) error {
-	res, err := gitCommand(ctx, "", "clone", "--depth", "1", "--branch", ref, url, dir).CombinedOutput()
+	res, err := GitCommand(ctx, "", "clone", "--depth", "1", "--branch", ref, url, dir).CombinedOutput()
 	log.Debug(string(res))
 	if err != nil {
 		// a killed git reports only "signal: killed"
@@ -464,12 +474,12 @@ func gitClone(ctx context.Context, url, ref, dir string) error {
 	return nil
 }
 
-// gitCommand runs git with ALHP's User-Agent and no prompt of any kind, in the C
+// GitCommand runs git with ALHP's User-Agent and no prompt of any kind, in the C
 // locale the reGitlab* markers are written against, and in its own process group.
 // git hands HTTP to a git-remote-https child that holds the output pipe, so a
 // deadline has to kill the group, and WaitDelay stops CombinedOutput waiting on
 // the pipe after that.
-func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
+func GitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	// GIT_ASKPASS set but empty stops git falling back to core.askPass or
@@ -483,10 +493,10 @@ func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// removeGitLocks deletes the lock files a killed git left directly in gitDir and
+// RemoveGitLocks deletes the lock files a killed git left directly in gitDir and
 // under its refs. Git never clears them itself, so every later command that needs
 // one fails. ALHP must have no other git command running there.
-func removeGitLocks(gitDir string) {
+func RemoveGitLocks(gitDir string) {
 	locks, _ := filepath.Glob(filepath.Join(gitDir, "*.lock"))
 	refLocks, _ := glob.Glob(filepath.Join(gitDir, "refs", "**", "*.lock"))
 	for _, lock := range append(locks, refLocks...) {

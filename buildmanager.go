@@ -22,11 +22,16 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/ent/predicate"
+	"somegit.dev/ALHP/ALHP.GO/internal/buildlog"
 	"somegit.dev/ALHP/ALHP.GO/internal/glob"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
+	"somegit.dev/ALHP/ALHP.GO/internal/releaseset"
 	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
+	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
 	"somegit.dev/ALHP/ALHP.GO/internal/soname"
+	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
+	"somegit.dev/ALHP/ALHP.GO/internal/versionbound"
 )
 
 const MaxUnknownBuilder = 2
@@ -165,7 +170,7 @@ type repoAddRequest struct {
 
 // withdrawRequest asks a repo worker to withdraw old packages of release sets.
 type withdrawRequest struct {
-	entries []withdrawal
+	entries []releaseset.Withdrawal
 	// done is closed once the worker is through with the request, whatever the
 	// outcome, so a pass can read the database afterwards.
 	done chan struct{}
@@ -192,13 +197,13 @@ type BuildManager struct {
 	// versionBounds holds the upper-bounded conflicts/replaces entries the sync
 	// DBs declare. Rebuilt with sonameIndex and for the same reason: it
 	// describes one snapshot. Guarded by alpmMutex.
-	versionBounds boundIndex
+	versionBounds versionbound.Index
 	// depIndex resolves the dependencies release sets are linked by. Not
 	// guarded by alpmMutex, which syncWorker holds for the whole chroot
 	// refresh, because the release watcher must never wait on it. A failed
 	// rebuild keeps the previous index: a stale one still links what it knows,
 	// where none would stop the watcher deriving sets at all.
-	depIndex     atomic.Pointer[depIndex]
+	depIndex     atomic.Pointer[releaseset.DepIndex]
 	building     []*ProtoPackage
 	buildingLock *sync.RWMutex
 	// stopped closes admission once shutdown starts. Guarded by buildingLock,
@@ -219,7 +224,7 @@ type BuildManager struct {
 	isolationFailures atomic.Int64
 	sourceRetries     retryCounter
 	cycle             *cycleTracker
-	logs              buildLogs
+	logs              buildlog.Logs
 	metrics           struct {
 		queueSize             *prometheus.GaugeVec
 		buildsKilled          *prometheus.CounterVec
@@ -318,7 +323,7 @@ func sliceDeadlines(start time.Time, slice time.Duration) (generate, build time.
 
 // buildQueue builds queue. Past a non-zero deadline it starts nothing more and
 // returns once the builds it started have finished.
-func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, upstr *upstream, deadline time.Time) error {
+func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, upstr *upstream.Client, deadline time.Time) error {
 	var (
 		doneQ         []*ProtoPackage
 		doneQLock     = new(sync.RWMutex)
@@ -568,14 +573,14 @@ func (b *BuildManager) refreshSyncIndexes() {
 	b.sonameIndex = index
 	b.setSonameFileIndex("stable", index)
 
-	bounds, err := collectVersionBounds(alpmHandle)
+	bounds, err := versionbound.Collect(alpmHandle)
 	if err != nil {
 		log.Warningf("error collecting version bounds: %v", err)
 		bounds = nil
 	}
 	b.versionBounds = bounds
 
-	deps, err := collectDepIndex(alpmHandle)
+	deps, err := releaseset.CollectDepIndex(alpmHandle)
 	if err != nil {
 		log.Warningf("error collecting dependency index, keeping the previous one: %v", err)
 		return
@@ -632,7 +637,7 @@ func (b *BuildManager) provided() soname.Index {
 }
 
 // bounds returns the version-bound index for the sync DB snapshot in use.
-func (b *BuildManager) bounds() boundIndex {
+func (b *BuildManager) bounds() versionbound.Index {
 	b.alpmMutex.RLock()
 	defer b.alpmMutex.RUnlock()
 	return b.versionBounds
@@ -1051,22 +1056,6 @@ func rowsListed(listing []repodb.Entry, pkgs []*ProtoPackage) map[int]struct{} {
 	return rows
 }
 
-// stillListed returns the packages of e that listing still carries at the
-// version they were classified old at. A newer build of the same pkgname is not
-// what was classified, so it stays.
-func stillListed(listing []repodb.Entry, e withdrawal) []repodb.Entry {
-	var out []repodb.Entry
-	for _, p := range listing {
-		if p.Base != e.Pkgbase || p.FullRepo != e.FullRepo {
-			continue
-		}
-		if slices.ContainsFunc(e.Pkgs, func(o repodb.Entry) bool { return o.Name == p.Name && o.Version == p.Version }) {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
 // withdrawnFiles names the package files and signatures of pkgs in repoDir by the
 // %FILENAME% the database lists, which a name rebuilt from the version would
 // miss for an epoch or an any-arch split package.
@@ -1099,7 +1088,7 @@ func waitAll(ctx context.Context, chans ...<-chan struct{}) bool {
 // still lists at the classified version, and steps the rows of every pkgbase
 // that is then no longer listed aside. It reads the database itself because a
 // publish or another withdrawal may have changed it since the pass read it.
-func withdrawListed(ctx context.Context, fullRepo string, entries []withdrawal) {
+func withdrawListed(ctx context.Context, fullRepo string, entries []releaseset.Withdrawal) {
 	listing, err := readRepoListing(ctx, fullRepo)
 	if err != nil {
 		log.Warningf("[RS/%s] not withdrawing, database unreadable: %v", fullRepo, err)
@@ -1108,7 +1097,7 @@ func withdrawListed(ctx context.Context, fullRepo string, entries []withdrawal) 
 
 	var remove []repodb.Entry
 	for _, e := range entries {
-		remove = append(remove, stillListed(listing, e)...)
+		remove = append(remove, releaseset.StillListed(listing, e)...)
 	}
 	if len(remove) > 0 {
 		names := make([]string, 0, len(remove))
@@ -1177,15 +1166,15 @@ func stepAside(ctx context.Context, repo dbpackage.Repository, march, pkgbase st
 // removes the locks and new files an interrupted update left. Pull refuses to
 // overwrite such a file, so one left there would block every update after it.
 func resetStateRepo(ctx context.Context, dir string) error {
-	removeGitLocks(filepath.Join(dir, ".git"))
+	upstream.RemoveGitLocks(filepath.Join(dir, ".git"))
 
-	res, err := gitCommand(ctx, dir, "reset", "--hard").CombinedOutput()
+	res, err := upstream.GitCommand(ctx, dir, "reset", "--hard").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(res)))
 	}
 	log.Debug(string(res))
 
-	if res, err := gitCommand(ctx, dir, "clean", "-fdxq").CombinedOutput(); err != nil {
+	if res, err := upstream.GitCommand(ctx, dir, "clean", "-fdxq").CombinedOutput(); err != nil {
 		log.Warningf("error cleaning state repo: %v: %s", err, strings.TrimSpace(string(res)))
 	}
 	return nil
@@ -1201,7 +1190,7 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 	for {
 		b.cycle.enter(phaseHousekeeping)
 		if _, err := os.Stat(gitPath); os.IsNotExist(err) {
-			cmd := gitCommand(ctx, "", "clone", "--depth=1", conf.StateRepo, gitPath)
+			cmd := upstream.GitCommand(ctx, "", "clone", "--depth=1", conf.StateRepo, gitPath)
 			res, err := cmd.CombinedOutput()
 			log.Debug(string(res))
 			if err != nil {
@@ -1213,7 +1202,7 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 			}
 
 			pullCtx, cancel := context.WithTimeout(ctx, stateRepoPullTimeout)
-			cmd := gitCommand(pullCtx, gitPath, "pull")
+			cmd := upstream.GitCommand(pullCtx, gitPath, "pull")
 			res, err := cmd.CombinedOutput()
 			cancel()
 			log.Debug(string(res))
@@ -1253,7 +1242,7 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 		}
 		debugHK()
 		if networkIsolationEnabled() {
-			sweepNetns(ctx)
+			sandbox.Sweep(ctx)
 		}
 		// before the queue, so promotion in this cycle sees its result
 		if err := heldHK(ctx); err != nil {
@@ -1358,16 +1347,16 @@ func (b *BuildManager) publish(ctx context.Context) {
 // dropSuperseded deletes the staged builds of fullRepo that were built for a
 // release Arch has since replaced, and requeues their rows. Without enforce it
 // only logs them.
-func dropSuperseded(ctx context.Context, fullRepo string, sets []releaseSet, enforce bool) {
+func dropSuperseded(ctx context.Context, fullRepo string, sets []releaseset.Set, enforce bool) {
 	files, err := filepath.Glob(filepath.Join(conf.Basedir.Work, waitingDir, fullRepo, "*.pkg.tar.zst"))
 	if err != nil {
 		log.Warningf("[RS/%s] unable to read %s: %v", fullRepo, waitingDir, err)
 		return
 	}
-	drop, pkgbases := supersededStaged(files, sets)
+	drop, pkgbases := releaseset.SupersededStaged(files, sets)
 	if !enforce {
 		for _, base := range pkgbases {
-			log.Infof("[RS] %s->%s staged build would be dropped, Arch released past it: %s", fullRepo, base, setsOf(base, sets))
+			log.Infof("[RS] %s->%s staged build would be dropped, Arch released past it: %s", fullRepo, base, releaseset.SetsOf(base, sets))
 		}
 		return
 	}
@@ -1377,7 +1366,7 @@ func dropSuperseded(ctx context.Context, fullRepo string, sets []releaseSet, enf
 
 	repo, march := repodb.SplitRepo(fullRepo)
 	for _, base := range pkgbases {
-		log.Infof("[RS] %s->%s dropping staged build, Arch released past it: %s", fullRepo, base, setsOf(base, sets))
+		log.Infof("[RS] %s->%s dropping staged build, Arch released past it: %s", fullRepo, base, releaseset.SetsOf(base, sets))
 		err := db.DBPackage.Update().Where(
 			dbpackage.Pkgbase(base), dbpackage.RepositoryEQ(repo), dbpackage.March(march),
 			dbpackage.StatusEQ(dbpackage.StatusBuilt),
@@ -1393,7 +1382,7 @@ func dropSuperseded(ctx context.Context, fullRepo string, sets []releaseSet, enf
 func (b *BuildManager) runQueue(ctx context.Context) error {
 	b.cycle.enter(phaseGeneratingQueue)
 	up := cycleUpstream()
-	defer up.close()
+	defer up.Close()
 
 	queue, err := b.genQueue(ctx, up)
 	if err != nil {
@@ -1409,8 +1398,8 @@ func (b *BuildManager) runQueue(ctx context.Context) error {
 	return b.buildQueue(ctx, queue, up, time.Time{})
 }
 
-func cycleUpstream() *upstream {
-	up, err := newUpstream(filepath.Join(conf.Basedir.Work, sourceCacheDir), conf.MaxCloneRetries)
+func cycleUpstream() *upstream.Client {
+	up, err := upstream.New(filepath.Join(conf.Basedir.Work, sourceCacheDir), conf.MaxCloneRetries)
 	if err != nil {
 		// fatal like the work dir in syncWorker: main discards syncWorker's error, so
 		// returning it would stop building without a trace
@@ -1426,7 +1415,7 @@ func (b *BuildManager) runSlice(ctx context.Context) {
 	b.cycle.enter(phasePrebuilding)
 	generateUntil, deadline := sliceDeadlines(time.Now(), prebuildSlice())
 	up := cycleUpstream()
-	defer up.close()
+	defer up.Close()
 
 	queue, err := b.genLevelQueue(ctx, up, generateUntil)
 	if err != nil {
@@ -1472,7 +1461,7 @@ func stateFilesIn(dir string) ([]string, error) {
 	}), nil
 }
 
-func (b *BuildManager) genQueue(ctx context.Context, up *upstream) ([]*ProtoPackage, error) {
+func (b *BuildManager) genQueue(ctx context.Context, up *upstream.Client) ([]*ProtoPackage, error) {
 	stateFiles, err := stateFilesIn(filepath.Join(conf.Basedir.Work, stateDir))
 	if err != nil {
 		return nil, fmt.Errorf("error scanning for state-files: %w", err)
@@ -1480,7 +1469,7 @@ func (b *BuildManager) genQueue(ctx context.Context, up *upstream) ([]*ProtoPack
 
 	// a member below its target would be dropped at the publish or withdrawn
 	// right after it, and without this rebuilt every cycle while the checkout lags
-	var sets []releaseSet
+	var sets []releaseset.Set
 	if releaseSetsMode() == releaseModeEnforce {
 		sets = b.releases.currentSets()
 	}
@@ -1493,7 +1482,7 @@ func (b *BuildManager) genQueue(ctx context.Context, up *upstream) ([]*ProtoPack
 	for i, stateFile := range stateFiles {
 		b.cycle.progress(i+1, len(stateFiles))
 
-		repo, subRepo, arch, err := stateFileMeta(stateFile)
+		repo, subRepo, arch, err := upstream.StateFileMeta(stateFile)
 		if err != nil {
 			log.Warningf("[QG] error generating statefile metadata %s: %v", stateFile, err)
 			continue
@@ -1509,12 +1498,12 @@ func (b *BuildManager) genQueue(ctx context.Context, up *upstream) ([]*ProtoPack
 			continue
 		}
 
-		state, err := parseState(string(rawState))
+		state, err := upstream.ParseState(string(rawState))
 		if err != nil {
 			log.Warningf("[QG] cannot parse statefile %s: %v", stateFile, err)
 			continue
 		}
-		if belowTarget(state.Pkgbase, state.PkgVer, sets) {
+		if releaseset.BelowTarget(state.Pkgbase, state.PkgVer, sets) {
 			log.Debugf("[QG] %s at %s is below a release target, skipping", state.Pkgbase, state.PkgVer)
 			continue
 		}
@@ -1539,7 +1528,7 @@ func (b *BuildManager) genQueue(ctx context.Context, up *upstream) ([]*ProtoPack
 // queueEntry runs the queue checks for one state file and march at level l, nil
 // for stable, and returns the package to queue or nil. The any-arch purge and
 // the drift build are stable's alone.
-func (b *BuildManager) queueEntry(ctx context.Context, up *upstream, l *level, repo, arch string, state *StateInfo,
+func (b *BuildManager) queueEntry(ctx context.Context, up *upstream.Client, l *level, repo, arch string, state *upstream.StateInfo,
 	march string, unresolved map[string]int,
 ) *ProtoPackage {
 	pkg := &ProtoPackage{
@@ -1671,7 +1660,7 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream, l *level, r
 		if pkg.UseLatest {
 			srcRef = upstreamDefaultGitBranch
 		}
-		srcInfo, err := up.fetchSrcinfo(ctx, pkg.DBPackage.Pkgbase, srcRef)
+		srcInfo, err := up.FetchSrcinfo(ctx, pkg.DBPackage.Pkgbase, srcRef)
 		if err == nil {
 			pkg.Srcinfo = srcInfo
 			if pkg.UseLatest {
@@ -1729,7 +1718,7 @@ func (b *BuildManager) prebuildFilter(ctx context.Context, pkg *ProtoPackage) (r
 // genLevelQueue is one pre-build queue over all levels, testing first. It reads
 // the state files of each level's own repos and nothing else, and stops at
 // until: what it did not reach waits for the next slice.
-func (b *BuildManager) genLevelQueue(ctx context.Context, up *upstream, until time.Time) ([]*ProtoPackage, error) {
+func (b *BuildManager) genLevelQueue(ctx context.Context, up *upstream.Client, until time.Time) ([]*ProtoPackage, error) {
 	var queue []*ProtoPackage
 	// stale state files are reported for stable only
 	unresolved := make(map[string]int)
@@ -1753,7 +1742,7 @@ func (b *BuildManager) genLevelQueue(ctx context.Context, up *upstream, until ti
 					log.Warningf("[PB] cannot read statefile %s: %v", stateFile, err)
 					continue
 				}
-				state, err := parseState(string(rawState))
+				state, err := upstream.ParseState(string(rawState))
 				if err != nil {
 					log.Warningf("[PB] cannot parse statefile %s: %v", stateFile, err)
 					continue

@@ -22,12 +22,17 @@ import (
 	log "github.com/sirupsen/logrus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/internal/buildlog"
 	"somegit.dev/ALHP/ALHP.GO/internal/glob"
 	"somegit.dev/ALHP/ALHP.GO/internal/kernelrelease"
+	"somegit.dev/ALHP/ALHP.GO/internal/makepkgconf"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
 	"somegit.dev/ALHP/ALHP.GO/internal/proc"
+	"somegit.dev/ALHP/ALHP.GO/internal/releaseset"
+	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
 	"somegit.dev/ALHP/ALHP.GO/internal/soname"
+	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
 // Skip reasons surfaced from the build pipeline. Hoisted so the same string
@@ -86,7 +91,7 @@ type ProtoPackage struct {
 	Version   string
 	DBPackage *ent.DBPackage
 	Pkgbuild  string
-	State     *StateInfo
+	State     *upstream.StateInfo
 	// SyncPkg is the alpm package resolved by isAvailable; cached so
 	// later checks (drift, arch-any-move) don't re-do FindSatisfier.
 	SyncPkg alpm.IPackage
@@ -109,13 +114,7 @@ type ProtoPackage struct {
 	stableRow *ent.DBPackage
 }
 
-var (
-	ErrorNotEligible = errors.New("package is not eligible")
-	// ErrInvalidMeta marks upstream metadata rejected by checkMetaName. Callers
-	// must map it to ErrorNotEligible: a malformed new version says nothing about
-	// the package already published, and any other error purges that build.
-	ErrInvalidMeta = errors.New("invalid package metadata")
-)
+var ErrorNotEligible = errors.New("package is not eligible")
 
 // isHaskell reports whether the package builds with GHC. Those are skipped, since
 // GHC ignores our flags. Without a .SRCINFO the sync package's make dependencies
@@ -128,7 +127,7 @@ func (p *ProtoPackage) isHaskell() bool {
 	if p.SyncPkg == nil {
 		return false
 	}
-	makeDepends := depNames(p.SyncPkg.MakeDepends())
+	makeDepends := releaseset.DepNames(p.SyncPkg.MakeDepends())
 	return Contains(makeDepends, "ghc") || Contains(makeDepends, "haskell-ghc")
 }
 
@@ -183,12 +182,12 @@ func (p *ProtoPackage) isEligible(ctx context.Context) bool {
 	return true
 }
 
-func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, error) {
+func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Duration, error) {
 	start := time.Now().UTC()
 	// one id per build, rendered as the chroot copy name and the network namespace
 	// name; neither is derived from the other
 	buildID := uuid.New().String()
-	chroot := chrootName(buildID)
+	chroot := sandbox.ChrootName(buildID)
 
 	buildFolder, err := p.setupBuildDir(ctx, up)
 	if err != nil {
@@ -239,7 +238,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	p.Version = pkgver.Construct(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
 	// the .SRCINFO this came from is fetched over HTTP and is not linted by makepkg;
 	// the version becomes a directory name that helpers running as root are handed
-	if err := checkMetaName("version", p.Version); err != nil {
+	if err := upstream.CheckMetaName("version", p.Version); err != nil {
 		// ErrorNotEligible so a bad new upstream version does not delete the good
 		// published build. TagRev is pinned like every other terminal skip, though
 		// note genQueue's re-pick guard is skipped for UseLatest packages, which is
@@ -382,10 +381,10 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 	p.PkgFiles = []string{}
 
 	// default to LTO
-	makepkgFile := makepkg
+	makepkgFile := makepkgconf.File
 	if p.DBPackage.Lto == dbpackage.LtoDisabled || p.DBPackage.Lto == dbpackage.LtoAutoDisabled {
 		// use non-lto makepkg.conf if LTO is blacklisted for this package
-		makepkgFile = makepkgLTO
+		makepkgFile = makepkgconf.FileNoLTO
 	}
 	// buildCtx carries the per-build deadlines; canceling it kills the build without
 	// disturbing the process-wide ctx, and the cause tells the two deadlines apart.
@@ -402,20 +401,20 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		defer stopTimeout()
 	}
 
-	cmd, releaseCmd, err := buildCommand(buildCtx, &buildSpec{
-		id:       buildID,
-		pkgbuild: p.Pkgbuild,
-		chroot:   filepath.Join(conf.Basedir.Work, p.level.chrootBase()),
-		confDir:  filepath.Join(conf.Basedir.Work, makepkgDir),
-		confFile: fmt.Sprintf(makepkgFile, p.March),
-		isolated: networkIsolationEnabled(),
+	cmd, releaseCmd, err := sandbox.Command(buildCtx, &sandbox.Spec{
+		ID:       buildID,
+		Pkgbuild: p.Pkgbuild,
+		Chroot:   filepath.Join(conf.Basedir.Work, p.level.chrootBase()),
+		ConfDir:  filepath.Join(conf.Basedir.Work, makepkgconf.Dir),
+		ConfFile: fmt.Sprintf(makepkgFile, p.March),
+		Isolated: networkIsolationEnabled(),
 	})
 	if err != nil {
 		return time.Since(start), err
 	}
 	defer releaseCmd()
-	out := new(buildOutput)
-	progress := newProgressWriter(out)
+	out := new(buildlog.Output)
+	progress := sandbox.NewProgressWriter(out)
 	cmd.Stdout = progress
 	cmd.Stderr = progress
 
@@ -423,19 +422,19 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		return time.Since(start), fmt.Errorf("error starting build: %w", err)
 	}
 
-	finishLog := buildManager.logs.follow(
-		buildLogKey{level: p.level.String(), repo: p.FullRepo, pkgbase: p.Pkgbase}, out, progress)
+	finishLog := buildManager.logs.Follow(
+		buildlog.Key{Level: p.level.String(), Repo: p.FullRepo, Pkgbase: p.Pkgbase}, out, progress)
 
-	limits := newStallLimits(conf.Build.StallTimeout, conf.Build.SilenceTimeout)
-	monitor := startBuildMonitor(cmd.Process.Pid, progress, limits, func(cause error) {
-		log.Warningf("[P] %s->%s->%s: %s, killing build", p.FullRepo, p.Pkgbase, p.Version, limits.reason(cause))
+	limits := sandbox.NewStallLimits(conf.Build.StallTimeout, conf.Build.SilenceTimeout)
+	monitor := sandbox.StartMonitor(cmd.Process.Pid, progress, limits, func(cause error) {
+		log.Warningf("[P] %s->%s->%s: %s, killing build", p.FullRepo, p.Pkgbase, p.Version, limits.Reason(cause))
 		cancelBuild(cause)
 	})
 
 	err = cmd.Wait()
-	peakMem := monitor.stop()
+	peakMem := monitor.Stop()
 	// what a failed isolation setup prints is about the host, not the build
-	finishLog(!networkIsolationEnabled() || cmd.ProcessState.ExitCode() != exitIsolationSetup)
+	finishLog(!networkIsolationEnabled() || cmd.ProcessState.ExitCode() != sandbox.ExitSetupFailed)
 
 	// a child that outlived a successful build and held the output pipe open trips
 	// WaitDelay. os/exec closes the pipes and drains its copy goroutines before
@@ -464,13 +463,13 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream) (time.Duration, 
 		// generic failure path, which records a failed build pinned to the current
 		// TagRev and purges the published package: one bad /etc/resolv.conf would
 		// walk the whole repo and delete it, with no requeue until upstream moves.
-		if networkIsolationEnabled() && cmd.ProcessState.ExitCode() == exitIsolationSetup {
+		if networkIsolationEnabled() && cmd.ProcessState.ExitCode() == sandbox.ExitSetupFailed {
 			p.DBPackage.Update().SetStatus(dbpackage.StatusQueued).ExecX(ctx)
 			// ErrorNotEligible, so buildQueue's error branch does not purge: the
 			// published package is still good, and 121 is a host-wide fault that would
 			// otherwise delete one package per build until someone noticed.
 			log.Errorf("[P] %s->%s network isolation setup failed: %s", p.FullRepo, p.Pkgbase,
-				strings.TrimSpace(lastLine(out.String())))
+				strings.TrimSpace(sandbox.LastLine(out.String())))
 			buildManager.isolationFailures.Add(1)
 
 			return time.Since(start), ErrorNotEligible
@@ -807,32 +806,32 @@ const (
 // is live, since build() records it with SaveX on that same ctx.
 func classifySetupErr(ctx context.Context, err error) setupOutcome {
 	switch {
-	case errors.Is(err, ErrInvalidMeta):
+	case errors.Is(err, upstream.ErrInvalidMeta):
 		return setupInvalidMeta
-	case errors.Is(err, errSourceUnavailable) && ctx.Err() == nil:
+	case errors.Is(err, upstream.ErrSourceUnavailable) && ctx.Err() == nil:
 		return setupSourceDelayed
-	case errors.Is(err, errSourceUnavailable), errors.Is(err, ErrorNotEligible):
+	case errors.Is(err, upstream.ErrSourceUnavailable), errors.Is(err, ErrorNotEligible):
 		return setupNotEligible
 	default:
 		return setupFailed
 	}
 }
 
-func (p *ProtoPackage) setupBuildDir(ctx context.Context, up *upstream) (string, error) {
+func (p *ProtoPackage) setupBuildDir(ctx context.Context, up *upstream.Client) (string, error) {
 	// Guarded at the sink, not only where Version is assigned: there are three
 	// assignment sites and genQueue's runs before build()'s check, so a UseLatest
 	// package reaches here with a version straight from an HTTP-fetched .SRCINFO.
 	// This is where it becomes a path that root-run helpers are handed.
-	if err := checkMetaName("pkgbase", p.Pkgbase); err != nil {
+	if err := upstream.CheckMetaName("pkgbase", p.Pkgbase); err != nil {
 		return "", err
 	}
-	if err := checkMetaName("version", p.Version); err != nil {
+	if err := upstream.CheckMetaName("version", p.Version); err != nil {
 		return "", err
 	}
 
 	// fetched before anything local is touched, so a failure leaves no empty
 	// tree behind
-	src, err := up.tree(ctx, p.Pkgbase, p.cloneBranch())
+	src, err := up.Tree(ctx, p.Pkgbase, p.cloneBranch())
 	if err != nil {
 		return "", err
 	}
@@ -955,7 +954,7 @@ func (p *ProtoPackage) increasePkgRel(ctx context.Context, buildNo int) error {
 
 	if p.Version == "" {
 		p.Version = pkgver.Construct(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
-		if err := checkMetaName("version", p.Version); err != nil {
+		if err := upstream.CheckMetaName("version", p.Version); err != nil {
 			return err
 		}
 	}
@@ -1248,7 +1247,7 @@ func (p *ProtoPackage) GitVersion(h *alpm.Handle) (string, error) {
 		}
 
 		for _, stateFile := range fStateFiles {
-			repo, subRepo, _, err := stateFileMeta(stateFile)
+			repo, subRepo, _, err := upstream.StateFileMeta(stateFile)
 			if err != nil {
 				continue
 			}
@@ -1276,7 +1275,7 @@ func (p *ProtoPackage) GitVersion(h *alpm.Handle) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("error reading statefile %s: %w", fStateFiles[0], err)
 	}
-	state, err := parseState(string(rawState))
+	state, err := upstream.ParseState(string(rawState))
 	if err != nil {
 		return "", fmt.Errorf("error parsing statefile: %w", err)
 	}

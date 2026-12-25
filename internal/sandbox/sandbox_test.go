@@ -1,0 +1,136 @@
+package sandbox
+
+import (
+	"context"
+	"os/exec"
+	"syscall"
+	"testing"
+	"time"
+
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
+)
+
+// TestCancelPipeReachesGrandchild is the sibling of proc's TestKillProcessGroup for
+// the network-isolated branch, where cancellation is a closed pipe rather than a
+// signal: ALHP is unprivileged and cannot signal the root-owned build tree, so the
+// helper does the killing and EOF on its stdin is the only trigger. The property
+// is the same one: killing a build must take its grandchildren with it.
+func TestCancelPipeReachesGrandchild(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// stands in for alhp-netns: waits for EOF on stdin, then kills its own process
+	// group, which is what the real helper does by namespace membership
+	script := `sleep 300 &
+echo $!
+cat >/dev/null
+kill -KILL 0`
+	cmd := exec.CommandContext(ctx, "sh", "-c", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 5 * time.Second
+
+	// the production wiring, not a copy of it
+	release, err := attachCancelPipe(cmd)
+	if err != nil {
+		t.Fatalf("attachCancelPipe: %v", err)
+	}
+	defer release()
+
+	grandchild := testkit.StartGrandchildTree(t, cmd)
+	cancel()
+
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+
+	select {
+	case err := <-waited:
+		if err == nil {
+			t.Fatal("Wait returned no error for a canceled process")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Wait did not return after cancel")
+	}
+
+	testkit.RequireGone(t, grandchild)
+}
+
+// testBuildID stands in for the uuid build() mints per build.
+const testBuildID = "0f9e8d7c-6b5a-4938-8271-605f4e3d2c1b"
+
+func testSpec(isolated bool) *Spec {
+	return &Spec{
+		ID: testBuildID, Pkgbuild: "/tmp/pkg/PKGBUILD", Chroot: "/tmp/chroot",
+		ConfDir: "/tmp/makepkg", ConfFile: "makepkg.conf", Isolated: isolated,
+	}
+}
+
+// TestBuildCommandCancelIsIdempotent covers the case os/exec makes easy to get
+// wrong: on a successful build Cancel never runs, so the cleanup closes the write
+// end, and a Cancel landing afterwards must still report success. A non-nil error
+// there is wrapped as "exec: canceling Cmd: file already closed" and masks
+// ctx.Err().
+func TestBuildCommandCancelIsIdempotent(t *testing.T) {
+	t.Parallel()
+
+	cmd, release, err := Command(t.Context(), testSpec(true))
+	if err != nil {
+		t.Fatalf("Command: %v", err)
+	}
+
+	release()
+	if err := cmd.Cancel(); err != nil {
+		t.Fatalf("Cancel after release returned %v, want nil", err)
+	}
+	if err := cmd.Cancel(); err != nil {
+		t.Fatalf("second Cancel returned %v, want nil", err)
+	}
+	release()
+}
+
+// TestBuildCommandWrapsInHelper pins the argv contract the helper validates: it
+// refuses anything whose first post-`--` argument is not the absolute
+// makechrootpkg path, so a change here silently breaks every build.
+func TestBuildCommandWrapsInHelper(t *testing.T) {
+	t.Parallel()
+
+	cmd, release, err := Command(t.Context(), testSpec(true))
+	if err != nil {
+		t.Fatalf("Command: %v", err)
+	}
+	defer release()
+
+	want := []string{SudoBin, "-n", alhpNetnsBin, "run", netnsPrefix + testBuildID, "--", makechrootpkgBin}
+	if len(cmd.Args) < len(want) {
+		t.Fatalf("argv too short: %v", cmd.Args)
+	}
+	for i, arg := range want {
+		if cmd.Args[i] != arg {
+			t.Errorf("argv[%d] = %q, want %q", i, cmd.Args[i], arg)
+		}
+	}
+	if cmd.Stdin == nil {
+		t.Error("isolated build has no cancel pipe on stdin")
+	}
+}
+
+// TestBuildCommandWithoutIsolation keeps the fallback honest: no helper, no pipe,
+// and stdin left nil so os/exec still opens /dev/null. Handing that tree a pipe
+// with no writer would turn an instant EOF into a block until stall_timeout.
+func TestBuildCommandWithoutIsolation(t *testing.T) {
+	t.Parallel()
+
+	cmd, release, err := Command(t.Context(), testSpec(false))
+	if err != nil {
+		t.Fatalf("Command: %v", err)
+	}
+	defer release()
+
+	if cmd.Args[0] != makechrootpkgBin {
+		t.Errorf("argv[0] = %q, want %q", cmd.Args[0], makechrootpkgBin)
+	}
+	if cmd.Stdin != nil {
+		t.Error("non-isolated build must leave stdin nil so os/exec opens /dev/null")
+	}
+}

@@ -1,4 +1,4 @@
-package main
+package releaseset
 
 import (
 	"maps"
@@ -19,8 +19,8 @@ const (
 
 var burstStart = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-func change(pkgbase, author string, after time.Duration, pkgver string) stableChange {
-	return stableChange{Pkgbase: pkgbase, Author: author, When: burstStart.Add(after), PkgVer: pkgver}
+func change(pkgbase, author string, after time.Duration, pkgver string) Change {
+	return Change{Pkgbase: pkgbase, Author: author, When: burstStart.Add(after), PkgVer: pkgver}
 }
 
 func TestGroupBursts(t *testing.T) {
@@ -29,12 +29,12 @@ func TestGroupBursts(t *testing.T) {
 	gap := 2 * time.Minute
 	for _, tc := range []struct {
 		name    string
-		changes []stableChange
+		changes []Change
 		want    [][]string
 	}{
 		{
 			name: "two authors interleaved",
-			changes: []stableChange{
+			changes: []Change{
 				change("a1", testkit.AuthorAlice, 0, testkit.VersionTarget),
 				change("b1", testkit.AuthorBob, 30*time.Second, testkit.VersionTarget),
 				change("a2", testkit.AuthorAlice, 90*time.Second, testkit.VersionTarget),
@@ -44,7 +44,7 @@ func TestGroupBursts(t *testing.T) {
 		},
 		{
 			name: "exactly gap apart",
-			changes: []stableChange{
+			changes: []Change{
 				change("a1", testkit.AuthorAlice, 0, testkit.VersionTarget),
 				change("a2", testkit.AuthorAlice, gap, testkit.VersionTarget),
 			},
@@ -52,7 +52,7 @@ func TestGroupBursts(t *testing.T) {
 		},
 		{
 			name: "one nanosecond past gap",
-			changes: []stableChange{
+			changes: []Change{
 				change("a1", testkit.AuthorAlice, 0, testkit.VersionTarget),
 				change("a2", testkit.AuthorAlice, gap+time.Nanosecond, testkit.VersionTarget),
 			},
@@ -60,7 +60,7 @@ func TestGroupBursts(t *testing.T) {
 		},
 		{
 			name: "gap measured from the last change, not the first",
-			changes: []stableChange{
+			changes: []Change{
 				change("a1", testkit.AuthorAlice, 0, testkit.VersionTarget),
 				change("a2", testkit.AuthorAlice, gap, testkit.VersionTarget),
 				change("a3", testkit.AuthorAlice, 2*gap, testkit.VersionTarget),
@@ -87,22 +87,22 @@ func TestGroupBursts(t *testing.T) {
 	}
 }
 
-func testDepIndex() *depIndex {
-	idx := newDepIndex()
-	idx.add(testkit.Python, testkit.Python, nil, []string{"glibc"})
-	idx.add(testkit.PythonFoo, testkit.PythonFoo, nil, []string{"python>=3.14"})
-	idx.add(setZlib, setZlib, nil, nil)
+func testDepIndex() *DepIndex {
+	idx := NewDepIndex()
+	idx.Add(testkit.Python, testkit.Python, nil, []string{"glibc"})
+	idx.Add(testkit.PythonFoo, testkit.PythonFoo, nil, []string{"python>=3.14"})
+	idx.Add(setZlib, setZlib, nil, nil)
 	// one soname provided by two pkgbases
-	idx.add("qux", "qux", []string{"libqux.so=1-64"}, nil)
-	idx.add("lib32-qux", "lib32-qux", []string{"libqux.so=1-32"}, nil)
-	idx.add("qux-app", "qux-app", nil, []string{"libqux.so"})
+	idx.Add("qux", "qux", []string{"libqux.so=1-64"}, nil)
+	idx.Add("lib32-qux", "lib32-qux", []string{"libqux.so=1-32"}, nil)
+	idx.Add("qux-app", "qux-app", nil, []string{"libqux.so"})
 	// a name that is both a package and provided by another pkgbase
-	idx.add("libbar", "libbar", nil, nil)
-	idx.add("libbar-git", "libbar-git", []string{"libbar=2.0"}, nil)
-	idx.add("bar-app", "bar-app", nil, []string{"libbar"})
+	idx.Add("libbar", "libbar", nil, nil)
+	idx.Add("libbar-git", "libbar-git", []string{"libbar=2.0"}, nil)
+	idx.Add("bar-app", "bar-app", nil, []string{"libbar"})
 	// an optdepends entry as pacman lists it
-	idx.add("qt6-svg", "qt6-svg", nil, nil)
-	idx.add("kde-app", "kde-app", nil, []string{"qt6-svg: SVG support"})
+	idx.Add("qt6-svg", "qt6-svg", nil, nil)
+	idx.Add("kde-app", "kde-app", nil, []string{"qt6-svg: SVG support"})
 	return idx
 }
 
@@ -112,12 +112,12 @@ func TestDeriveSets(t *testing.T) {
 	gap := 2 * time.Minute
 	for _, tc := range []struct {
 		name    string
-		changes []stableChange
+		changes []Change
 		want    []map[string]string
 	}{
 		{
 			name: "linked pair, unlinked third",
-			changes: []stableChange{
+			changes: []Change{
 				change(testkit.Python, testkit.AuthorAlice, 0, "3.14.1-1"),
 				change(testkit.PythonFoo, testkit.AuthorAlice, time.Second, "1.0-3"),
 				change(setZlib, testkit.AuthorAlice, 2*time.Second, "1.3-1"),
@@ -126,7 +126,7 @@ func TestDeriveSets(t *testing.T) {
 		},
 		{
 			name: "provided name with two providers links both",
-			changes: []stableChange{
+			changes: []Change{
 				change("qux", testkit.AuthorAlice, 0, testkit.VersionTarget),
 				change("lib32-qux", testkit.AuthorAlice, time.Second, testkit.VersionTarget),
 				change("qux-app", testkit.AuthorAlice, 2*time.Second, testkit.VersionTarget),
@@ -135,7 +135,7 @@ func TestDeriveSets(t *testing.T) {
 		},
 		{
 			name: "package name wins over a provider",
-			changes: []stableChange{
+			changes: []Change{
 				change("libbar", testkit.AuthorAlice, 0, testkit.VersionTarget),
 				change("libbar-git", testkit.AuthorAlice, time.Second, testkit.VersionTarget),
 				change("bar-app", testkit.AuthorAlice, 2*time.Second, testkit.VersionTarget),
@@ -144,7 +144,7 @@ func TestDeriveSets(t *testing.T) {
 		},
 		{
 			name: "same pkgbase twice in a burst",
-			changes: []stableChange{
+			changes: []Change{
 				change(testkit.Python, testkit.AuthorAlice, 0, "3.14.1-1"),
 				change(testkit.PythonFoo, testkit.AuthorAlice, time.Second, "1.0-3"),
 				change(testkit.Python, testkit.AuthorAlice, 2*time.Second, "3.14.1-2"),
@@ -153,7 +153,7 @@ func TestDeriveSets(t *testing.T) {
 		},
 		{
 			name: "identical times, later element wins",
-			changes: []stableChange{
+			changes: []Change{
 				change(testkit.Python, testkit.AuthorAlice, 0, "3.14.1-2"),
 				change(testkit.PythonFoo, testkit.AuthorAlice, 0, "1.0-3"),
 				change(testkit.Python, testkit.AuthorAlice, 0, "3.14.1-1"),
@@ -162,25 +162,25 @@ func TestDeriveSets(t *testing.T) {
 		},
 		{
 			name:    "single member yields no set",
-			changes: []stableChange{change(testkit.PythonFoo, testkit.AuthorAlice, 0, "1.0-3")},
+			changes: []Change{change(testkit.PythonFoo, testkit.AuthorAlice, 0, "1.0-3")},
 		},
 		{
 			name: "linked packages by different authors",
-			changes: []stableChange{
+			changes: []Change{
 				change(testkit.Python, testkit.AuthorAlice, 0, "3.14.1-1"),
 				change(testkit.PythonFoo, testkit.AuthorBob, time.Second, "1.0-3"),
 			},
 		},
 		{
 			name: "linked packages in different bursts",
-			changes: []stableChange{
+			changes: []Change{
 				change(testkit.Python, testkit.AuthorAlice, 0, "3.14.1-1"),
 				change(testkit.PythonFoo, testkit.AuthorAlice, gap+time.Second, "1.0-3"),
 			},
 		},
 		{
 			name: "optdepends with a description",
-			changes: []stableChange{
+			changes: []Change{
 				change("qt6-svg", testkit.AuthorAlice, 0, testkit.VersionTarget),
 				change("kde-app", testkit.AuthorAlice, time.Second, testkit.VersionTarget),
 			},
@@ -190,7 +190,7 @@ func TestDeriveSets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			sets := deriveSets(tc.changes, gap, testDepIndex())
+			sets := DeriveSets(tc.changes, gap, testDepIndex())
 			if len(sets) != len(tc.want) {
 				t.Fatalf("got %d sets %v, want %v", len(sets), sets, tc.want)
 			}
@@ -208,7 +208,7 @@ func TestDeriveSets(t *testing.T) {
 		})
 	}
 
-	if sets := deriveSets([]stableChange{change(testkit.Python, testkit.AuthorAlice, 0, testkit.VersionTarget)}, gap, nil); sets != nil {
+	if sets := DeriveSets([]Change{change(testkit.Python, testkit.AuthorAlice, 0, testkit.VersionTarget)}, gap, nil); sets != nil {
 		t.Errorf("nil index: got %v, want nothing", sets)
 	}
 }
@@ -216,27 +216,27 @@ func TestDeriveSets(t *testing.T) {
 func TestDepIndex(t *testing.T) {
 	t.Parallel()
 
-	idx := newDepIndex()
-	idx.add("linux", "linux", nil, nil)
-	idx.add("linux", "linux-headers", nil, []string{"linux"})
+	idx := NewDepIndex()
+	idx.Add("linux", "linux", nil, nil)
+	idx.Add("linux", "linux-headers", nil, []string{"linux"})
 
-	if base, ok := idx.pkgbaseOf("linux-headers"); !ok || base != "linux" {
-		t.Errorf("pkgbaseOf(linux-headers) = %q, %t, want linux, true", base, ok)
+	if base, ok := idx.PkgbaseOf("linux-headers"); !ok || base != "linux" {
+		t.Errorf("PkgbaseOf(linux-headers) = %q, %t, want linux, true", base, ok)
 	}
-	if base, ok := idx.pkgbaseOf("linux-zen"); ok {
-		t.Errorf("pkgbaseOf(linux-zen) = %q, true, want false", base)
+	if base, ok := idx.PkgbaseOf("linux-zen"); ok {
+		t.Errorf("PkgbaseOf(linux-zen) = %q, true, want false", base)
 	}
 }
 
 func TestReleaseSetLabel(t *testing.T) {
 	t.Parallel()
 
-	two := releaseSet{Members: map[string]string{"b": testkit.VersionTarget, "a": testkit.VersionTarget}}
-	if got := two.label(); got != "a, b" {
+	two := Set{Members: map[string]string{"b": testkit.VersionTarget, "a": testkit.VersionTarget}}
+	if got := two.Label(); got != "a, b" {
 		t.Errorf("two members: %q", got)
 	}
-	five := releaseSet{Members: map[string]string{"e": "", "c": "", "a": "", "d": "", "b": ""}}
-	if got := five.label(); got != "a, b, c (+2)" {
+	five := Set{Members: map[string]string{"e": "", "c": "", "a": "", "d": "", "b": ""}}
+	if got := five.Label(); got != "a, b, c (+2)" {
 		t.Errorf("five members: %q", got)
 	}
 }
@@ -325,8 +325,8 @@ func listingOf(march string, members marchClasses, inCore ...string) repodb.List
 	return out
 }
 
-func setOf(members ...string) releaseSet {
-	s := releaseSet{Members: make(map[string]string)}
+func setOf(members ...string) Set {
+	s := Set{Members: make(map[string]string)}
 	for _, m := range members {
 		s.Members[m] = testkit.VersionTarget
 	}
@@ -335,7 +335,7 @@ func setOf(members ...string) releaseSet {
 
 // withdrawFrom removes the packages of w from listings, as an applied withdrawal
 // does.
-func withdrawFrom(listings map[string]repodb.Listing, w withdrawal) {
+func withdrawFrom(listings map[string]repodb.Listing, w Withdrawal) {
 	for _, listing := range listings {
 		listing[w.Pkgbase] = slices.DeleteFunc(listing[w.Pkgbase], func(p repodb.Entry) bool {
 			return p.FullRepo == w.FullRepo && slices.ContainsFunc(w.Pkgs, func(o repodb.Entry) bool {
@@ -345,7 +345,7 @@ func withdrawFrom(listings map[string]repodb.Listing, w withdrawal) {
 	}
 }
 
-func withdrawalKeys(ws []withdrawal) []string {
+func withdrawalKeys(ws []Withdrawal) []string {
 	out := make([]string, 0, len(ws))
 	for _, w := range ws {
 		out = append(out, w.FullRepo+"/"+w.Pkgbase)
@@ -357,14 +357,14 @@ func TestApplyRules(t *testing.T) {
 	t.Parallel()
 
 	allMarches := []string{testkit.MarchV2, testkit.MarchV3, testkit.MarchV4}
-	ab := []releaseSet{setOf("A", "B")}
+	ab := []Set{setOf("A", "B")}
 	oldOld := marchClasses{"A": classOld, "B": classOld}
 	newAbsent := marchClasses{"A": classNew}
 	extra := func(march, base string) string { return testkit.RepoExtra + "-" + march + "/" + base }
 
 	for _, tc := range []struct {
 		name     string
-		sets     []releaseSet
+		sets     []Set
 		marches  []string
 		listings map[string]repodb.Listing
 		want     []string
@@ -380,7 +380,7 @@ func TestApplyRules(t *testing.T) {
 		},
 		{
 			name: "one absent, two old in two repos",
-			sets: []releaseSet{setOf("A", "B", "C")},
+			sets: []Set{setOf("A", "B", "C")},
 			listings: map[string]repodb.Listing{
 				testkit.MarchV2: {},
 				testkit.MarchV3: listingOf(testkit.MarchV3, oldOld, "A"),
@@ -491,7 +491,7 @@ func TestApplyRules(t *testing.T) {
 		},
 		{
 			name: "two sets sharing a member",
-			sets: []releaseSet{setOf("A", "B"), setOf("B", "C", "D")},
+			sets: []Set{setOf("A", "B"), setOf("B", "C", "D")},
 			listings: map[string]repodb.Listing{
 				testkit.MarchV2: {},
 				testkit.MarchV3: listingOf(testkit.MarchV3, marchClasses{"B": classOld, "C": classOld, "D": classNew}),
@@ -524,15 +524,15 @@ func TestApplyRulesWithdrawsOnlyOldPackages(t *testing.T) {
 	listings := map[string]repodb.Listing{testkit.MarchV3: {
 		"A": {listed("a-docs", "A", testkit.VersionOld, repo), listed("a", "A", testkit.VersionNew, repo)},
 	}}
-	got := applyRules([]releaseSet{setOf("A", "B")}, []string{testkit.MarchV3}, listings)
+	got := applyRules([]Set{setOf("A", "B")}, []string{testkit.MarchV3}, listings)
 	if len(got) != 1 || len(got[0].Pkgs) != 1 || got[0].Pkgs[0].Name != "a-docs" {
 		t.Errorf("got %+v, want only a-docs", got)
 	}
 }
 
 // soupSets holds libsoup3 in two sets with different targets.
-func soupSets() []releaseSet {
-	return []releaseSet{
+func soupSets() []Set {
+	return []Set{
 		{Members: map[string]string{setLibsoup: "2.86.1-1", "pango": "1.56-1"}},
 		{Members: map[string]string{setLibsoup: "2.86.1-2", "gtk4": "4.20-1"}},
 	}
@@ -570,8 +570,8 @@ func TestBelowTarget(t *testing.T) {
 		{setLibsoup, "2.87-1", false},
 		{"cairo", "1.18-1", false},
 	} {
-		if got := belowTarget(tc.pkgbase, tc.version, sets); got != tc.want {
-			t.Errorf("belowTarget(%s, %s) = %t, want %t", tc.pkgbase, tc.version, got, tc.want)
+		if got := BelowTarget(tc.pkgbase, tc.version, sets); got != tc.want {
+			t.Errorf("BelowTarget(%s, %s) = %t, want %t", tc.pkgbase, tc.version, got, tc.want)
 		}
 	}
 }
@@ -583,7 +583,7 @@ func TestEntirelyOld(t *testing.T) {
 		testkit.MarchV2: listingOf(testkit.MarchV2, marchClasses{"A": classOld, "B": classOld}),
 		testkit.MarchV3: listingOf(testkit.MarchV3, marchClasses{"A": classNew, "B": classOld}),
 	}
-	got := entirelyOld([]releaseSet{setOf("A", "B")}, []string{testkit.MarchV2, testkit.MarchV3}, listings)
+	got := entirelyOld([]Set{setOf("A", "B")}, []string{testkit.MarchV2, testkit.MarchV3}, listings)
 	if _, ok := got[testkit.MarchV2][0]; !ok {
 		t.Errorf("set not reported entirely old in %s: %v", testkit.MarchV2, got)
 	}
@@ -600,7 +600,7 @@ func TestRulesLeaveNoMix(t *testing.T) {
 
 	marches := []string{testkit.MarchV4, testkit.MarchV3, testkit.MarchV2}
 	members := []string{"A", "B", "C"}
-	sets := []releaseSet{setOf(members...)}
+	sets := []Set{setOf(members...)}
 	all := []memberClass{classAbsent, classOld, classNew}
 
 	cells := len(marches) * len(members)

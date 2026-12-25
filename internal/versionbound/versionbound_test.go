@@ -1,4 +1,4 @@
-package main
+package versionbound
 
 import (
 	"testing"
@@ -93,57 +93,57 @@ func TestSatisfiesBound(t *testing.T) {
 func TestBoundIndexViolatedBy(t *testing.T) {
 	t.Parallel()
 
-	replaces := versionBound{source: mergedReplacer, kind: "replaces", mod: alpm.DepModLE, version: mergedBound}
-	conflicts := versionBound{source: mergedReplacer, kind: "conflicts", mod: alpm.DepModLE, version: mergedBound}
+	replaces := Bound{source: mergedReplacer, kind: "replaces", mod: alpm.DepModLE, version: mergedBound}
+	conflicts := Bound{source: mergedReplacer, kind: "conflicts", mod: alpm.DepModLE, version: mergedBound}
 	// an entry upstream's own version already violates, left in the repos from a
 	// rename long past
-	stale := versionBound{source: "unrelated", kind: "replaces", mod: alpm.DepModLE, version: "1.0-1"}
+	stale := Bound{source: "unrelated", kind: "replaces", mod: alpm.DepModLE, version: "1.0-1"}
 
 	for _, tc := range []struct {
 		name    string
-		index   boundIndex
+		index   Index
 		pkgname string
 		version string
 		want    int
 	}{
 		{
-			"both entries of a merger", boundIndex{mergedPkg: {replaces, conflicts}},
+			"both entries of a merger", Index{mergedPkg: {replaces, conflicts}},
 			mergedPkg, mergedOurs, 2,
 		},
 		{
-			"nothing constrains this package", boundIndex{mergedPkg: {replaces}},
+			"nothing constrains this package", Index{mergedPkg: {replaces}},
 			"unrelated-pkg", mergedOurs, 0,
 		},
 		{
 			// upstream's own version is above the bound too, so the entry is not
 			// ours to report and would otherwise never stop being logged
-			"upstream already violates it", boundIndex{mergedPkg: {stale}},
+			"upstream already violates it", Index{mergedPkg: {stale}},
 			mergedPkg, mergedOurs, 0,
 		},
 		{
 			// the version we would publish if we did not bump: nothing appended,
 			// nothing we can be responsible for
-			"no build number appended", boundIndex{mergedPkg: {replaces}},
+			"no build number appended", Index{mergedPkg: {replaces}},
 			mergedPkg, mergedBound, 0,
 		},
 		{
-			"still under the bound with our build number", boundIndex{mergedPkg: {replaces}},
+			"still under the bound with our build number", Index{mergedPkg: {replaces}},
 			mergedPkg, "3.26.4-4.1", 0,
 		},
 		{
 			// upstream moved past the bound on its own, so our build of it is
 			// above the bound for a reason that is not the build number
-			"upstream moved past the bound", boundIndex{mergedPkg: {replaces}},
+			"upstream moved past the bound", Index{mergedPkg: {replaces}},
 			mergedPkg, "3.26.4-6.1", 0,
 		},
-		{"empty index", boundIndex{}, mergedPkg, mergedOurs, 0},
+		{"empty index", Index{}, mergedPkg, mergedOurs, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got := tc.index.violatedBy(tc.pkgname, tc.version)
+			got := tc.index.ViolatedBy(tc.pkgname, tc.version)
 			if len(got) != tc.want {
-				t.Errorf("violatedBy(%q, %q) returned %d entries (%v), want %d",
+				t.Errorf("ViolatedBy(%q, %q) returned %d entries (%v), want %d",
 					tc.pkgname, tc.version, len(got), got, tc.want)
 			}
 		})
@@ -153,9 +153,9 @@ func TestBoundIndexViolatedBy(t *testing.T) {
 func TestVersionBoundString(t *testing.T) {
 	t.Parallel()
 
-	bound := versionBound{source: mergedReplacer, kind: "replaces", mod: alpm.DepModLE, version: mergedBound}
+	bound := Bound{source: mergedReplacer, kind: "replaces", mod: alpm.DepModLE, version: mergedBound}
 	want := "replaces <=3.26.4-5 (geocode-glib)"
 	if got := bound.String(); got != want {
-		t.Errorf("versionBound.String() = %q, want %q", got, want)
+		t.Errorf("Bound.String() = %q, want %q", got, want)
 	}
 }

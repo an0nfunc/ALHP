@@ -18,7 +18,9 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/ent/migrate"
 	"somegit.dev/ALHP/ALHP.GO/internal/config"
+	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
 	"somegit.dev/ALHP/ALHP.GO/internal/soname"
+	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
 // Pre-release levels ALHP can build ahead from. Stable has no name.
@@ -87,7 +89,7 @@ func (l *level) provided() soname.Index {
 func depStateFiles(files []string, l *level) []string {
 	byLevel := make(map[string][]string)
 	for _, file := range files {
-		_, subRepo, _, err := stateFileMeta(file)
+		_, subRepo, _, err := upstream.StateFileMeta(file)
 		if err != nil {
 			continue
 		}
@@ -310,7 +312,7 @@ var errPrebuildLimit = errors.New("pre-build time limit")
 // pre-build limit, so a kill at the limit can be told apart from a timeout.
 func buildCap(l *level, timeout, limit time.Duration) (time.Duration, error) {
 	if l.stable() || limit == 0 || (timeout > 0 && timeout <= limit) {
-		return timeout, ErrBuildTimeout
+		return timeout, sandbox.ErrBuildTimeout
 	}
 	return limit, errPrebuildLimit
 }

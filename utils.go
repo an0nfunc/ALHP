@@ -24,16 +24,14 @@ import (
 	"gopkg.in/yaml.v2"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
-	"somegit.dev/ALHP/ALHP.GO/internal/glob"
+	"somegit.dev/ALHP/ALHP.GO/internal/makepkgconf"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
+	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
 const (
-	pacmanConf = "/usr/share/devtools/pacman.conf.d/multilib.conf"
-	// makepkgConf and the drop-ins in makepkgConfExt are the devtools defaults ours
-	// start from.
-	makepkgConf    = "/usr/share/devtools/makepkg.conf.d/x86_64.conf"
-	makepkgConfExt = "/usr/share/devtools/makepkg.conf.d/x86_64.conf.d"
+	pacmanConf     = "/usr/share/devtools/pacman.conf.d/multilib.conf"
 	logDir         = "logs"
 	pristineChroot = "root"
 	buildDir       = "build"
@@ -44,35 +42,17 @@ const (
 	chrootDir      = "chroot"
 	waitingDir     = "to_be_moved"
 	rmChrootBin    = "/usr/local/bin/rm_chroot.py"
-	// makepkgDir holds the generated files, below the work dir.
-	makepkgDir = "makepkg"
-	// makepkg is the file name for builds with LTO, to be formatted with the march.
-	makepkg = "makepkg-%s.conf"
-	// makepkgLTO is the same for builds without LTO.
-	makepkgLTO = "makepkg-%s-non-lto.conf"
-	// flagConfig says what to change in devtools' defaults.
-	flagConfig = "flags.yaml"
 )
 
 var (
-	// upstream metadata that ends up in filesystem paths and root-run command
-	// arguments; see checkMetaName
-	reValidMeta            = regexp.MustCompile(`^[A-Za-z0-9._+:~@-]+$`)
-	reVar                  = regexp.MustCompile(`(?mU)^#?[^\S\r\n]*(\w+)[^\S\r\n]*=[^\S\r\n]*([("])([^)"]*)([)"])[^\S\r\n]*$`)
-	reEnvClean             = regexp.MustCompile(`(?m) ([\s\\]+) `)
-	rePkgRel               = regexp.MustCompile(`(?m)^pkgrel\s*=\s*(.+)$`)
-	reLdError              = regexp.MustCompile(`(?mi).*collect2: error: ld returned (\d+) exit status.*`)
-	reDownloadError        = regexp.MustCompile(`(?m)^error: could not rename .+$`)
-	reDownloadError2       = regexp.MustCompile(`(?m)^error: failed retrieving file '.+' from .*: The requested URL returned error: .+$`)
-	reSourceError          = regexp.MustCompile(`(?m)^==> ERROR: Failure while downloading .+$`)
-	rePortError            = regexp.MustCompile(`(?m)^OSError: \x5bErrno 98\x5d Address already in use$`)
-	reSigError             = regexp.MustCompile(`(?m)^error: .*: signature from .* is invalid$`)
-	reRustLTOError         = regexp.MustCompile(`(?m)^error: options \x60-C (.+)\x60 and \x60-C lto\x60 are incompatible$`)
-	reReplaceSinglePlus    = regexp.MustCompile(`(?m)([a-zA-Z0-9]+)\+([a-zA-Z]+)`)
-	reReplaceRemainingPlus = regexp.MustCompile(`(?m)\+`)
-	reReplaceSpecialChars  = regexp.MustCompile(`(?m)[^a-zA-Z0-9_\-.]`)
-	reReplaceUnderscore    = regexp.MustCompile(`(?m)[_\-]{2,}`)
-	reReplaceTree          = regexp.MustCompile(`(?m)^tree$`)
+	rePkgRel         = regexp.MustCompile(`(?m)^pkgrel\s*=\s*(.+)$`)
+	reLdError        = regexp.MustCompile(`(?mi).*collect2: error: ld returned (\d+) exit status.*`)
+	reDownloadError  = regexp.MustCompile(`(?m)^error: could not rename .+$`)
+	reDownloadError2 = regexp.MustCompile(`(?m)^error: failed retrieving file '.+' from .*: The requested URL returned error: .+$`)
+	reSourceError    = regexp.MustCompile(`(?m)^==> ERROR: Failure while downloading .+$`)
+	rePortError      = regexp.MustCompile(`(?m)^OSError: \x5bErrno 98\x5d Address already in use$`)
+	reSigError       = regexp.MustCompile(`(?m)^error: .*: signature from .* is invalid$`)
+	reRustLTOError   = regexp.MustCompile(`(?m)^error: options \x60-C (.+)\x60 and \x60-C lto\x60 are incompatible$`)
 )
 
 type MultipleStateFilesError struct {
@@ -80,14 +60,6 @@ type MultipleStateFilesError struct {
 }
 type UnableToSatisfyError struct {
 	error
-}
-
-// StateInfo is a state file: what Arch's state repository says about a pkgbase.
-type StateInfo struct {
-	Pkgbase string
-	PkgVer  string
-	TagVer  string
-	TagRev  string
 }
 
 // lockRepoShared keeps the mirror push from snapshotting the repo mid-mutation.
@@ -148,7 +120,7 @@ func updateLastUpdated() error {
 func cleanBuildDir(dir, chroot string) error {
 	if dir != "" {
 		if stat, err := os.Stat(dir); err == nil && stat.IsDir() {
-			rmCmd := exec.Command(sudoBin, rmChrootBin, dir)
+			rmCmd := exec.Command(sandbox.SudoBin, rmChrootBin, dir)
 			// the helper's own output, not just "exit status 1": callers that only
 			// log this (the sweep) would otherwise report nothing actionable, and the
 			// failures worth seeing here are a busy mount or a bad sudoers rule
@@ -160,7 +132,7 @@ func cleanBuildDir(dir, chroot string) error {
 
 	if chroot != "" {
 		if stat, err := os.Stat(chroot); err == nil && stat.IsDir() {
-			rmCmd := exec.Command(sudoBin, rmChrootBin, chroot)
+			rmCmd := exec.Command(sandbox.SudoBin, rmChrootBin, chroot)
 			if out, err := rmCmd.CombinedOutput(); err != nil {
 				return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 			}
@@ -185,7 +157,7 @@ func cleanBuildDir(dir, chroot string) error {
 // in the same directory.
 func sweepTargets(entries []os.DirEntry) (copies, locks []string) {
 	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), chrootPrefix) {
+		if !strings.HasPrefix(entry.Name(), sandbox.ChrootPrefix) {
 			continue
 		}
 		if entry.IsDir() {
@@ -303,25 +275,6 @@ func canAdmit(load datasize.ByteSize, building int, unknownBuilds bool) bool {
 // builds.
 func fitsMemory(load datasize.ByteSize, building int, peak datasize.ByteSize) bool {
 	return building == 0 || load+peak <= conf.Build.MemoryLimit
-}
-
-// stateFileMeta reads repo, sub-repo and arch from the directory a state file is
-// in, like extra-testing-x86_64.
-func stateFileMeta(stateFile string) (repo string, subRepo *string, arch string, err error) {
-	nameSplit := strings.Split(filepath.Base(filepath.Dir(stateFile)), "-")
-	if len(nameSplit) < 2 {
-		err = errors.New("error getting metainfo")
-		return
-	}
-
-	repo = nameSplit[0]
-	if len(nameSplit) == 3 {
-		subRepo = &nameSplit[1]
-		arch = nameSplit[2]
-	} else {
-		arch = nameSplit[1]
-	}
-	return
 }
 
 // disposition is what to do with an artifact sitting in the waiting dir whose db
@@ -546,7 +499,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			continue
 		}
 
-		state, err := parseState(string(rawState))
+		state, err := upstream.ParseState(string(rawState))
 		if err != nil {
 			// unlike a missing state file, an unparsable one says nothing about
 			// whether the package still exists upstream, so it never deletes
@@ -673,7 +626,7 @@ func setupChroot(ctx context.Context, l *level) error {
 		if err != nil {
 			return err
 		}
-		cmd := exec.CommandContext(ctx, "mkarchroot", "-C", l.pacmanConf(), "-M", makepkgConf, //nolint:gosec
+		cmd := exec.CommandContext(ctx, "mkarchroot", "-C", l.pacmanConf(), "-M", makepkgconf.DevtoolsConf, //nolint:gosec
 			filepath.Join(base, pristineChroot), "base-devel", "multilib-devel")
 		res, err := cmd.CombinedOutput()
 		log.Debug(string(res))
@@ -682,7 +635,7 @@ func setupChroot(ctx context.Context, l *level) error {
 		}
 
 		// copy pacman.conf into pristine chroot to enable multilib
-		cmd = exec.CommandContext(ctx, sudoBin, "/usr/bin/cp", l.pacmanConf(), //nolint:gosec
+		cmd = exec.CommandContext(ctx, sandbox.SudoBin, "/usr/bin/cp", l.pacmanConf(), //nolint:gosec
 			filepath.Join(base, pristineChroot, "etc/pacman.conf"))
 		res, err = cmd.CombinedOutput()
 		log.Debug(string(res))
@@ -691,7 +644,7 @@ func setupChroot(ctx context.Context, l *level) error {
 		}
 
 		// remove makepkg conf extension, they are covered by our custom makepkg
-		cmd = exec.CommandContext(ctx, sudoBin, rmChrootBin, //nolint:gosec
+		cmd = exec.CommandContext(ctx, sandbox.SudoBin, rmChrootBin, //nolint:gosec
 			filepath.Join(base, pristineChroot, "etc/makepkg.conf.d"))
 		res, err = cmd.CombinedOutput()
 		log.Debug(string(res))
@@ -726,12 +679,12 @@ func syncMarchs(ctx context.Context) error {
 
 	var eRepos []string
 	for _, file := range files {
-		if file.Name() != "." && file.Name() != logDir && file.Name() != makepkgDir && file.IsDir() {
+		if file.Name() != "." && file.Name() != logDir && file.Name() != makepkgconf.Dir && file.IsDir() {
 			eRepos = append(eRepos, file.Name())
 		}
 	}
 
-	flagConfigRaw, err := os.ReadFile(flagConfig)
+	flagConfigRaw, err := os.ReadFile(makepkgconf.FlagsFile)
 	if err != nil {
 		return err
 	}
@@ -743,7 +696,7 @@ func syncMarchs(ctx context.Context) error {
 
 	var startWorkers []string
 	for _, march := range conf.March {
-		err := setupMakepkg(conf.Basedir.Work, march, conf.Build.Makej, flagCfg)
+		err := makepkgconf.Write(conf.Basedir.Work, march, conf.Build.Makej, flagCfg)
 		if err != nil {
 			log.Fatalf("error generating makepkg for %s: %v", march, err)
 		}
@@ -789,242 +742,6 @@ func syncMarchs(ctx context.Context) error {
 	return nil
 }
 
-func replaceStringsFromMap(str string, replace map[string]string) string {
-	for k, v := range replace {
-		str = strings.ReplaceAll(str, k, v)
-	}
-
-	return str
-}
-
-// parseFlagSubSection applies one flag list to the flags parsed from makepkg.conf.
-// A flag to remove or replace that is not there is an error rather than a no-op:
-// devtools rewording a default would otherwise drop a replacement like -march
-// without a trace, and every build after it would ship without its level.
-func parseFlagSubSection(list any, res []string, replaceMap map[string]string) ([]string, error) {
-	for _, cEntry := range list.([]any) {
-		switch ce := cEntry.(type) {
-		case map[any]any:
-			for k, v := range ce {
-				flag := k.(string)
-				i := slices.Index(res, flag)
-				if i == -1 {
-					return nil, fmt.Errorf("flag %q not found in %v", flag, res)
-				}
-				if v == nil {
-					res = append(res[:i], res[i+1:]...)
-				} else if s, ok := v.(string); ok {
-					Replace(res, flag, replaceStringsFromMap(s, replaceMap))
-				} else {
-					log.Warningf("malformated flag-config: unable to handle %v:%v", replaceStringsFromMap(flag, replaceMap), v)
-				}
-			}
-		case string:
-			res = append(res, replaceStringsFromMap(ce, replaceMap))
-		default:
-			log.Warningf("malformated flag-config: unable to handle %v (%T)", cEntry, cEntry)
-		}
-	}
-
-	return res, nil
-}
-
-// parseFlagSection applies one section of the flag config to the text of a
-// makepkg.conf.
-func parseFlagSection(section any, makepkgConf, march string, makej int) (string, error) {
-	replaceMap := map[string]string{"$level$": march[len(march)-2:], "$march$": march, "$buildproc$": strconv.Itoa(makej)}
-
-	if ct, ok := section.(map[any]any); ok {
-		for subSec, subMap := range ct {
-			varsReg := reVar.FindAllStringSubmatch(makepkgConf, -1)
-			if varsReg == nil {
-				return "", errors.New("no match in config found")
-			}
-
-			var flags []string
-			var orgMatch []string
-			for _, match := range varsReg {
-				if strings.ToLower(match[1]) == subSec.(string) {
-					if subSec.(string) == "ldflags" {
-						flags = strings.Split(reEnvClean.ReplaceAllString(match[3], ","), ",")
-					} else {
-						flags = strings.Split(reEnvClean.ReplaceAllString(match[3], " "), " ")
-					}
-					orgMatch = match
-				}
-			}
-
-			if _, ok := subMap.(string); ok && len(orgMatch) > 0 {
-				log.Debugf("replace %s with %s", orgMatch[0], fmt.Sprintf("\n%s=%s%s%s",
-					strings.ToUpper(subSec.(string)), orgMatch[2], replaceStringsFromMap(subMap.(string), replaceMap), orgMatch[4]))
-				makepkgConf = strings.ReplaceAll(makepkgConf, orgMatch[0], fmt.Sprintf("\n%s=%s%s%s",
-					strings.ToUpper(subSec.(string)), orgMatch[2], replaceStringsFromMap(subMap.(string), replaceMap), orgMatch[4]))
-				continue
-			}
-
-			if len(orgMatch) == 0 {
-				// no match found, assume env var and append it
-				log.Debugf("no match found for %s:%v, appending", subSec, subMap)
-				switch sm := subMap.(type) {
-				case string:
-					if strings.Contains(sm, " ") {
-						makepkgConf += fmt.Sprintf("\nexport %s=%q", strings.ToUpper(subSec.(string)), replaceStringsFromMap(sm, replaceMap))
-						continue
-					}
-					makepkgConf += fmt.Sprintf("\nexport %s=%s", strings.ToUpper(subSec.(string)), replaceStringsFromMap(sm, replaceMap))
-					continue
-				case []string:
-					makepkgConf += fmt.Sprintf("\nexport %s=%q", strings.ToUpper(subSec.(string)), replaceStringsFromMap(strings.Join(sm, " "), replaceMap)) //nolint:lll
-					continue
-				}
-			}
-
-			log.Debugf("original %s: %v (%d)", subSec, flags, len(flags))
-			flags, err := parseFlagSubSection(subMap, flags, replaceMap)
-			if err != nil {
-				return "", fmt.Errorf("%s: %w", subSec, err)
-			}
-			log.Debugf("new %s: %v (%d)", subSec, flags, len(flags))
-
-			if subSec.(string) == "ldflags" {
-				makepkgConf = strings.ReplaceAll(makepkgConf, orgMatch[0], fmt.Sprintf(`%s=%s%s%s`, orgMatch[1],
-					orgMatch[2], strings.Join(flags, ","), orgMatch[4]))
-			} else {
-				makepkgConf = strings.ReplaceAll(makepkgConf, orgMatch[0], fmt.Sprintf(`%s=%s%s%s`, orgMatch[1],
-					orgMatch[2], strings.Join(flags, " "), orgMatch[4]))
-			}
-		}
-	}
-
-	return makepkgConf, nil
-}
-
-// setupMakepkg writes the makepkg.conf files march is built with, one with LTO
-// and one without, to makepkgDir in workDir.
-//
-//goland:noinspection SpellCheckingInspection
-func setupMakepkg(workDir, march string, makej int, flags map[string]any) error {
-	lMakepkg := filepath.Join(workDir, makepkgDir, fmt.Sprintf(makepkg, march))
-	lMakepkgLTO := filepath.Join(workDir, makepkgDir, fmt.Sprintf(makepkgLTO, march))
-
-	err := os.MkdirAll(filepath.Join(workDir, makepkgDir), 0o755)
-	if err != nil {
-		return err
-	}
-	t, err := os.ReadFile(makepkgConf)
-	if err != nil {
-		return err
-	}
-	makepkgStrBuilder := new(strings.Builder)
-	makepkgStrBuilder.Write(t)
-
-	// read makepkg conf.d: the drop-ins devtools pairs with makepkgConf, not the
-	// host's pacman-owned /etc/makepkg.conf.d, which can differ (e.g. rust.conf)
-	makepkgConfExt, err := glob.Glob(filepath.Join(makepkgConfExt, "*.conf"))
-	if err != nil {
-		return err
-	}
-
-	for _, makepkgExt := range makepkgConfExt {
-		ext, err := os.ReadFile(makepkgExt)
-		if err != nil {
-			return err
-		}
-		makepkgStrBuilder.Write(ext)
-	}
-
-	// makechrootpkg sets BUILDDIR=/build in the chroot's /etc/makepkg.conf, which
-	// --config bypasses, and some PKGBUILDs hardcode paths under /build (#305).
-	// makechrootpkg's PKGDEST is left out: artifacts are collected from the
-	// PKGBUILD's directory.
-	makepkgStrBuilder.WriteString("\nBUILDDIR=/build\n")
-
-	makepkgStr := makepkgStrBuilder.String()
-
-	makepkgStr, err = parseFlagSection(flags["common"], makepkgStr, march, makej)
-	if err != nil {
-		return err
-	}
-
-	// per-march section, applied on top of common so it lands in both the lto and
-	// the non-lto conf. Carries flags that are only valid from a given feature
-	// level up, which is why they cannot live in common. A march with no section
-	// of its own is a no-op.
-	makepkgStr, err = parseFlagSection(flags[march], makepkgStr, march, makej)
-	if err != nil {
-		return err
-	}
-
-	// write non-lto makepkg
-	err = os.WriteFile(lMakepkgLTO, []byte(makepkgStr), 0o644) //nolint:gosec
-	if err != nil {
-		return err
-	}
-
-	makepkgStr, err = parseFlagSection(flags["lto"], makepkgStr, march, makej)
-	if err != nil {
-		return err
-	}
-
-	// write makepkg
-	err = os.WriteFile(lMakepkg, []byte(makepkgStr), 0o644) //nolint:gosec
-	if err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// checkMetaName rejects package metadata that must never reach a filesystem path
-// or a command argument. Everything here is upstream-controlled: state files come
-// from state.git and versions from a .SRCINFO fetched over HTTP, neither of which
-// ALHP can vouch for. The build directory is named after these, and that name is
-// passed to helpers that run as root, so the character set has to be constrained
-// here rather than trusted downstream.
-//
-// The allowlist is deliberately narrower than makepkg's own lint, which rejects
-// only whitespace, "/", ":", "-" and non-ASCII in pkgver.
-func checkMetaName(kind, value string) error {
-	if value == "" {
-		return fmt.Errorf("empty %s: %w", kind, ErrInvalidMeta)
-	}
-	if !reValidMeta.MatchString(value) {
-		return fmt.Errorf("refusing %s %q: contains characters outside [A-Za-z0-9._+:~@-]: %w",
-			kind, value, ErrInvalidMeta)
-	}
-	// "." and ".." would escape or alias the directory they name
-	if strings.Trim(value, ".") == "" {
-		return fmt.Errorf("refusing %s %q: %w", kind, value, ErrInvalidMeta)
-	}
-
-	return nil
-}
-
-// parseState reads the content of a state file.
-func parseState(state string) (*StateInfo, error) {
-	ss := strings.Split(state, " ")
-	if len(ss) != 4 {
-		return nil, errors.New("invalid state file")
-	}
-
-	si := &StateInfo{
-		Pkgbase: ss[0],
-		PkgVer:  ss[1],
-		TagVer:  ss[2],
-		TagRev:  strings.Trim(ss[3], "\n"),
-	}
-
-	for kind, value := range map[string]string{
-		"pkgbase": si.Pkgbase, "pkgver": si.PkgVer, "tagver": si.TagVer, "tagrev": si.TagRev,
-	} {
-		if err := checkMetaName(kind, value); err != nil {
-			return nil, err
-		}
-	}
-
-	return si, nil
-}
-
 func ContainsPkg(pkgs []*ProtoPackage, pkg *ProtoPackage, repoSensitive bool) bool {
 	for _, tPkg := range pkgs {
 		if tPkg.PkgbaseEquals(pkg, repoSensitive) {
@@ -1055,16 +772,6 @@ func Contains(s any, str string) bool {
 	}
 
 	return false
-}
-
-func Replace[T comparable](arr []T, replace, with T) []T {
-	for i, v := range arr {
-		if v == replace {
-			arr[i] = with
-		}
-	}
-
-	return arr
 }
 
 func Copy(srcPath, dstPath string) (err error) {

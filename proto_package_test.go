@@ -17,7 +17,9 @@ import (
 	"github.com/Morganamilo/go-srcinfo"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
+	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
+	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
 // mozillaPrimary is the shape validpgpkeys takes: a primary fingerprint, with
@@ -152,7 +154,7 @@ func TestCloneBranch(t *testing.T) {
 
 			p := &ProtoPackage{
 				UseLatest: tc.useLatest,
-				State:     &StateInfo{TagVer: tc.tagVer},
+				State:     &upstream.StateInfo{TagVer: tc.tagVer},
 			}
 			if got := p.cloneBranch(); got != tc.want {
 				t.Errorf("cloneBranch() = %q, want %q", got, tc.want)
@@ -693,14 +695,14 @@ func TestImportKeysTriesEveryKeyserver(t *testing.T) { //nolint:paralleltest
 func TestClassifySetupErr(t *testing.T) {
 	t.Parallel()
 
-	unavailable := fmt.Errorf("%w: cloning pkg at 1-1: %w", errSourceUnavailable, ErrUpstreamUnavailable)
+	unavailable := fmt.Errorf("%w: cloning pkg at 1-1: %w", upstream.ErrSourceUnavailable, upstream.ErrUpstreamUnavailable)
 	for _, tc := range []struct {
 		name     string
 		canceled bool
 		err      error
 		want     setupOutcome
 	}{
-		{"invalid meta", false, checkMetaName("pkgbase", "a/b"), setupInvalidMeta},
+		{"invalid meta", false, upstream.CheckMetaName("pkgbase", "a/b"), setupInvalidMeta},
 		{"source unavailable", false, unavailable, setupSourceDelayed},
 		{"host fault", false, fmt.Errorf("%w: copying: %w", ErrorNotEligible, syscall.ENOSPC), setupNotEligible},
 		{"source unavailable at shutdown", true, unavailable, setupNotEligible},
@@ -892,12 +894,12 @@ func TestBuildCap(t *testing.T) {
 		want           time.Duration
 		wantCause      error
 	}{
-		{"stable without timeout", nil, 0, time.Hour, 0, ErrBuildTimeout},
-		{"stable with timeout", &level{}, 3 * time.Hour, time.Hour, 3 * time.Hour, ErrBuildTimeout},
+		{"stable without timeout", nil, 0, time.Hour, 0, sandbox.ErrBuildTimeout},
+		{"stable with timeout", &level{}, 3 * time.Hour, time.Hour, 3 * time.Hour, sandbox.ErrBuildTimeout},
 		{"pre-build without timeout", testingLevel, 0, time.Hour, time.Hour, errPrebuildLimit},
 		{"pre-build, timeout above the limit", testingLevel, 3 * time.Hour, time.Hour, time.Hour, errPrebuildLimit},
-		{"pre-build, timeout below the limit", testingLevel, 30 * time.Minute, time.Hour, 30 * time.Minute, ErrBuildTimeout},
-		{"pre-build without a limit", testingLevel, 3 * time.Hour, 0, 3 * time.Hour, ErrBuildTimeout},
+		{"pre-build, timeout below the limit", testingLevel, 30 * time.Minute, time.Hour, 30 * time.Minute, sandbox.ErrBuildTimeout},
+		{"pre-build without a limit", testingLevel, 3 * time.Hour, 0, 3 * time.Hour, sandbox.ErrBuildTimeout},
 	}
 	for _, tt := range tests {
 		got, cause := buildCap(tt.level, tt.timeout, tt.limit)

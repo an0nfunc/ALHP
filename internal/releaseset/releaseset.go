@@ -1,4 +1,6 @@
-package main
+// Package releaseset finds the packages Arch released together and decides which
+// of ours have to step aside for them.
+package releaseset
 
 import (
 	"cmp"
@@ -33,17 +35,17 @@ import (
 // (a repo-add that did not apply, a purge still queued). Apart from building
 // the dependency index from the sync DBs, nothing in this file does IO.
 
-// stableChange is one change to a state file in a stable repo of state.git.
-type stableChange struct {
+// Change is one change to a state file in a stable repo of state.git.
+type Change struct {
 	Pkgbase string
 	Author  string
 	When    time.Time
 	PkgVer  string
 }
 
-// releaseSet maps each member's pkgbase to its target, the version the burst
+// Set maps each member's pkgbase to its target, the version the burst
 // released it at.
-type releaseSet struct {
+type Set struct {
 	Members  map[string]string
 	Author   string
 	Released time.Time
@@ -52,7 +54,7 @@ type releaseSet struct {
 // labelMembers is how many members label names before summarizing the rest.
 const labelMembers = 3
 
-func (s releaseSet) label() string {
+func (s Set) Label() string {
 	names := slices.Sorted(maps.Keys(s.Members))
 	if len(names) <= labelMembers {
 		return strings.Join(names, ", ")
@@ -60,15 +62,15 @@ func (s releaseSet) label() string {
 	return strings.Join(names[:labelMembers], ", ") + " (+" + strconv.Itoa(len(names)-labelMembers) + ")"
 }
 
-// depIndex resolves dependency names to pkgbases for one sync database snapshot.
-type depIndex struct {
+// DepIndex resolves dependency names to pkgbases for one sync database snapshot.
+type DepIndex struct {
 	bases     map[string]string
 	providers map[string]map[string]struct{}
 	deps      map[string]map[string]struct{}
 }
 
-func newDepIndex() *depIndex {
-	return &depIndex{
+func NewDepIndex() *DepIndex {
+	return &DepIndex{
 		bases:     make(map[string]string),
 		providers: make(map[string]map[string]struct{}),
 		deps:      make(map[string]map[string]struct{}),
@@ -91,7 +93,7 @@ func addTo(m map[string]map[string]struct{}, key, value string) {
 	m[key][value] = struct{}{}
 }
 
-func (d *depIndex) add(pkgbase, pkgname string, provides, depends []string) {
+func (d *DepIndex) Add(pkgbase, pkgname string, provides, depends []string) {
 	d.bases[pkgname] = pkgbase
 	for _, p := range provides {
 		addTo(d.providers, depName(p), pkgbase)
@@ -101,19 +103,19 @@ func (d *depIndex) add(pkgbase, pkgname string, provides, depends []string) {
 	}
 }
 
-// collectDepIndex builds the index from all registered sync DBs.
+// CollectDepIndex builds the index from all registered sync DBs.
 // Callers must hold the lock that guards h.
-func collectDepIndex(h *alpm.Handle) (*depIndex, error) {
+func CollectDepIndex(h *alpm.Handle) (*DepIndex, error) {
 	dbs, err := h.SyncDBs()
 	if err != nil {
 		return nil, err
 	}
 
-	idx := newDepIndex()
+	idx := NewDepIndex()
 	for _, db := range dbs.Slice() {
 		err := db.PkgCache().ForEach(func(pkg alpm.IPackage) error {
-			depends := append(depNames(pkg.Depends()), depNames(pkg.OptionalDepends())...)
-			idx.add(cmp.Or(pkg.Base(), pkg.Name()), pkg.Name(), depNames(pkg.Provides()), depends)
+			depends := append(DepNames(pkg.Depends()), DepNames(pkg.OptionalDepends())...)
+			idx.Add(cmp.Or(pkg.Base(), pkg.Name()), pkg.Name(), DepNames(pkg.Provides()), depends)
 			return nil
 		})
 		if err != nil {
@@ -123,7 +125,7 @@ func collectDepIndex(h *alpm.Handle) (*depIndex, error) {
 	return idx, nil
 }
 
-func depNames(deps alpm.IDependList) []string {
+func DepNames(deps alpm.IDependList) []string {
 	list := deps.Slice()
 	out := make([]string, 0, len(list))
 	for _, dep := range list {
@@ -132,14 +134,14 @@ func depNames(deps alpm.IDependList) []string {
 	return out
 }
 
-func (d *depIndex) pkgbaseOf(pkgname string) (string, bool) {
+func (d *DepIndex) PkgbaseOf(pkgname string) (string, bool) {
 	base, ok := d.bases[pkgname]
 	return base, ok
 }
 
 // resolve returns the pkgbases a dependency name points at. A package of that
 // name wins over providers, as it does for pacman.
-func (d *depIndex) resolve(name string) []string {
+func (d *DepIndex) resolve(name string) []string {
 	if base, ok := d.bases[name]; ok {
 		return []string{base}
 	}
@@ -153,8 +155,8 @@ func (d *depIndex) resolve(name string) []string {
 // groupBursts splits changes into bursts: a change joins its author's open burst
 // when it follows that burst's last change by at most gap, whatever other
 // authors pushed in between. changes must be sorted by When.
-func groupBursts(changes []stableChange, gap time.Duration) [][]stableChange {
-	var bursts [][]stableChange
+func groupBursts(changes []Change, gap time.Duration) [][]Change {
+	var bursts [][]Change
 	open := make(map[string]int)
 	for _, c := range changes {
 		if i, ok := open[c.Author]; ok && c.When.Sub(bursts[i][len(bursts[i])-1].When) <= gap {
@@ -162,20 +164,20 @@ func groupBursts(changes []stableChange, gap time.Duration) [][]stableChange {
 			continue
 		}
 		open[c.Author] = len(bursts)
-		bursts = append(bursts, []stableChange{c})
+		bursts = append(bursts, []Change{c})
 	}
 	return bursts
 }
 
-// deriveSets forms the sets of every burst: the connected components of two or
+// DeriveSets forms the sets of every burst: the connected components of two or
 // more pkgbases, linked when a dependency of one resolves to the other. A
 // member's target is its last change in the burst, so for changes with equal
 // times the later slice element wins.
-func deriveSets(changes []stableChange, gap time.Duration, idx *depIndex) []releaseSet {
+func DeriveSets(changes []Change, gap time.Duration, idx *DepIndex) []Set {
 	if idx == nil {
 		return nil
 	}
-	var sets []releaseSet
+	var sets []Set
 	for _, burst := range groupBursts(changes, gap) {
 		targets := make(map[string]string)
 		var members []string
@@ -226,7 +228,7 @@ func deriveSets(changes []stableChange, gap time.Duration, idx *depIndex) []rele
 			if len(components[root]) < 2 {
 				continue
 			}
-			sets = append(sets, releaseSet{
+			sets = append(sets, Set{
 				Members:  components[root],
 				Author:   burst[0].Author,
 				Released: burst[len(burst)-1].When,
@@ -279,15 +281,15 @@ func classify(listed []repodb.Entry, target string) memberClass {
 	return classNew
 }
 
-// withdrawal names the old packages of one pkgbase in one repo.
-type withdrawal struct {
+// Withdrawal names the old packages of one pkgbase in one repo.
+type Withdrawal struct {
 	FullRepo string
 	Pkgbase  string
 	Pkgs     []repodb.Entry
 }
 
-func sortWithdrawals(ws []withdrawal) {
-	slices.SortFunc(ws, func(a, b withdrawal) int {
+func sortWithdrawals(ws []Withdrawal) {
+	slices.SortFunc(ws, func(a, b Withdrawal) int {
 		return cmp.Or(cmp.Compare(a.FullRepo, b.FullRepo), cmp.Compare(a.Pkgbase, b.Pkgbase))
 	})
 }
@@ -321,7 +323,7 @@ func higher(a, b string) bool {
 }
 
 // classes classifies every member of s in every readable march.
-func classes(s releaseSet, marches []string, listings map[string]repodb.Listing) map[string]map[string]memberClass {
+func classes(s Set, marches []string, listings map[string]repodb.Listing) map[string]map[string]memberClass {
 	out := make(map[string]map[string]memberClass)
 	for _, march := range marches {
 		listing, ok := listings[march]
@@ -354,7 +356,7 @@ func countClasses(cls map[string]memberClass) (old, nw, absent int) {
 // they are. listings has no entry for a march whose databases could not be
 // read; such a march is neither acted on nor triggers rule 2. Follow-ups of
 // these withdrawals are left to the next round.
-func applyRules(sets []releaseSet, marches []string, listings map[string]repodb.Listing) []withdrawal {
+func applyRules(sets []Set, marches []string, listings map[string]repodb.Listing) []Withdrawal {
 	type key struct{ fullRepo, pkgbase string }
 	found := make(map[key]map[string]repodb.Entry)
 	withdraw := func(march, base, target string) {
@@ -401,9 +403,9 @@ func applyRules(sets []releaseSet, marches []string, listings map[string]repodb.
 		}
 	}
 
-	out := make([]withdrawal, 0, len(found))
+	out := make([]Withdrawal, 0, len(found))
 	for k, pkgs := range found {
-		w := withdrawal{FullRepo: k.fullRepo, Pkgbase: k.pkgbase}
+		w := Withdrawal{FullRepo: k.fullRepo, Pkgbase: k.pkgbase}
 		for _, p := range pkgs {
 			w.Pkgs = append(w.Pkgs, p)
 		}
@@ -416,7 +418,7 @@ func applyRules(sets []releaseSet, marches []string, listings map[string]repodb.
 
 // superseded reports whether an ALHP build of pkgbase is older than one of its
 // targets, which means Arch has released past what it was built from.
-func superseded(pkgbase, alhpVersion string, sets []releaseSet) bool {
+func superseded(pkgbase, alhpVersion string, sets []Set) bool {
 	for _, s := range sets {
 		if target, ok := s.Members[pkgbase]; ok && !atLeast(alhpVersion, target) {
 			return true
@@ -425,9 +427,9 @@ func superseded(pkgbase, alhpVersion string, sets []releaseSet) bool {
 	return false
 }
 
-// belowTarget reports whether an upstream version of pkgbase (a state file's
+// BelowTarget reports whether an upstream version of pkgbase (a state file's
 // PkgVer) is below one of its targets.
-func belowTarget(pkgbase, upstreamVer string, sets []releaseSet) bool {
+func BelowTarget(pkgbase, upstreamVer string, sets []Set) bool {
 	for _, s := range sets {
 		if target, ok := s.Members[pkgbase]; ok && alpm.VerCmp(upstreamVer, target) < 0 {
 			return true
@@ -438,7 +440,7 @@ func belowTarget(pkgbase, upstreamVer string, sets []releaseSet) bool {
 
 // entirelyOld returns per readable march the indexes into sets of the sets whose
 // members are all old there.
-func entirelyOld(sets []releaseSet, marches []string, listings map[string]repodb.Listing) map[string]map[int]struct{} {
+func entirelyOld(sets []Set, marches []string, listings map[string]repodb.Listing) map[string]map[int]struct{} {
 	out := make(map[string]map[int]struct{})
 	for i, s := range sets {
 		for march, members := range classes(s, marches, listings) {

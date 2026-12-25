@@ -1,4 +1,4 @@
-package main
+package buildlog
 
 import (
 	"encoding/json"
@@ -11,22 +11,23 @@ import (
 	"testing/synctest"
 	"time"
 
+	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
-var testLogKey = buildLogKey{repo: testkit.RepoExtra + "-" + testkit.MarchV3, pkgbase: "libstdc++5"}
+var testLogKey = Key{Repo: testkit.RepoExtra + "-" + testkit.MarchV3, Pkgbase: "libstdc++5"}
 
 // startTestLog follows a build that has written text so far.
-func startTestLog(logs *buildLogs, text string) (progress *progressWriter, finish func(keep bool)) {
-	out := new(buildOutput)
-	progress = newProgressWriter(out)
+func startTestLog(logs *Logs, text string) (progress *sandbox.ProgressWriter, finish func(keep bool)) {
+	out := new(Output)
+	progress = sandbox.NewProgressWriter(out)
 	_, _ = progress.Write([]byte(text))
-	return progress, logs.follow(testLogKey, out, progress)
+	return progress, logs.Follow(testLogKey, out, progress)
 }
 
-func readTestLog(t *testing.T, logs *buildLogs, key buildLogKey) (int, buildLogSnapshot) {
+func readTestLog(t *testing.T, logs *Logs, key Key) (int, buildLogSnapshot) {
 	t.Helper()
-	q := url.Values{"repo": {key.repo}, "pkgbase": {key.pkgbase}, "level": {key.level}}
+	q := url.Values{"repo": {key.Repo}, "pkgbase": {key.Pkgbase}, "level": {key.Level}}
 	rec := httptest.NewRecorder()
 	logs.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/log?"+q.Encode(), http.NoBody))
 	var s buildLogSnapshot
@@ -40,7 +41,7 @@ func readTestLog(t *testing.T, logs *buildLogs, key buildLogKey) (int, buildLogS
 
 func TestBuildOutputTail(t *testing.T) {
 	t.Parallel()
-	out := new(buildOutput)
+	out := new(Output)
 	_, _ = out.Write([]byte("first\n"))
 	_, _ = out.Write([]byte("second\n"))
 
@@ -64,7 +65,7 @@ func TestBuildOutputTail(t *testing.T) {
 func TestBuildLogsServesRunningBuild(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		logs := new(buildLogs)
+		logs := new(Logs)
 		if code, _ := readTestLog(t, logs, testLogKey); code != http.StatusNotFound {
 			t.Fatalf("a package that is not building returned %d", code)
 		}
@@ -84,10 +85,10 @@ func TestBuildLogsServesRunningBuild(t *testing.T) {
 			t.Fatalf("done %v, started %d, last output %d, want the build of %d", s.Done, s.Started, s.LastOutput, started.Unix())
 		}
 
-		for _, other := range []buildLogKey{
-			{repo: "extra-x86-64-v4", pkgbase: testLogKey.pkgbase},
-			{repo: testLogKey.repo, pkgbase: "libstdc"},
-			{repo: testLogKey.repo, pkgbase: testLogKey.pkgbase, level: "testing"},
+		for _, other := range []Key{
+			{Repo: "extra-x86-64-v4", Pkgbase: testLogKey.Pkgbase},
+			{Repo: testLogKey.Repo, Pkgbase: "libstdc"},
+			{Repo: testLogKey.Repo, Pkgbase: testLogKey.Pkgbase, Level: "testing"},
 		} {
 			if code, _ := readTestLog(t, logs, other); code != http.StatusNotFound {
 				t.Fatalf("%+v returned %d", other, code)
@@ -98,7 +99,7 @@ func TestBuildLogsServesRunningBuild(t *testing.T) {
 
 func TestBuildLogsLimitsWhatIsServed(t *testing.T) {
 	t.Parallel()
-	logs := new(buildLogs)
+	logs := new(Logs)
 	_, finish := startTestLog(logs, strings.Repeat("x", 100)+strings.Repeat("y", maxBuildLogTail))
 	defer finish(true)
 
@@ -111,7 +112,7 @@ func TestBuildLogsLimitsWhatIsServed(t *testing.T) {
 func TestBuildLogsKeepsFinishedBuildForAWhile(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		logs := new(buildLogs)
+		logs := new(Logs)
 		progress, finish := startTestLog(logs, "building\n")
 		_, _ = progress.Write([]byte("==> Finished making\n"))
 		finish(true)
@@ -134,7 +135,7 @@ func TestBuildLogsKeepsFinishedBuildForAWhile(t *testing.T) {
 
 func TestBuildLogsCanDropFinishedBuild(t *testing.T) {
 	t.Parallel()
-	logs := new(buildLogs)
+	logs := new(Logs)
 	_, finish := startTestLog(logs, "nft: rule failed\n")
 	finish(false)
 
@@ -145,7 +146,7 @@ func TestBuildLogsCanDropFinishedBuild(t *testing.T) {
 
 func TestBuildLogsNewBuildReplacesOld(t *testing.T) {
 	t.Parallel()
-	logs := new(buildLogs)
+	logs := new(Logs)
 	_, finishOld := startTestLog(logs, "old\n")
 	_, finishNew := startTestLog(logs, "new\n")
 	defer finishNew(true)
@@ -159,7 +160,7 @@ func TestBuildLogsNewBuildReplacesOld(t *testing.T) {
 // TestBuildLogsConcurrentReads only finds something under -race.
 func TestBuildLogsConcurrentReads(t *testing.T) {
 	t.Parallel()
-	logs := new(buildLogs)
+	logs := new(Logs)
 	progress, finish := startTestLog(logs, "")
 	var wg sync.WaitGroup
 	wg.Go(func() {

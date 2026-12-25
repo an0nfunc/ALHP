@@ -15,6 +15,7 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/soname"
+	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
 // A held build is a pre-build kept unpublished until Arch releases its tag.
@@ -166,7 +167,7 @@ type takeover struct {
 // newTakeover is what a successful build() would have written. version is the
 // state's, as isEligible writes it; sonames and sonamesFiles the baseline
 // build() would store.
-func newTakeover(held *ent.DBPackage, state *StateInfo, sonames []string, sonamesFiles bool) takeover {
+func newTakeover(held *ent.DBPackage, state *upstream.StateInfo, sonames []string, sonamesFiles bool) takeover {
 	return takeover{
 		packages:         held.Packages,
 		counter:          buildCounter{base: held.MaxVersionBase, no: held.BuildNo},

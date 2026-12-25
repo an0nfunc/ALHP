@@ -15,6 +15,7 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/soname"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
+	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
 const (
@@ -194,7 +195,7 @@ func TestNewTakeover(t *testing.T) {
 	rss, ioIn, ioOut, uTime, sTime, dur := int64(1), int64(2), int64(3), int64(4), int64(5), int64(6)
 	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	tag := "abc123"
-	state := &StateInfo{Pkgbase: heldBase, PkgVer: heldTag, TagVer: heldTag, TagRev: tag}
+	state := &upstream.StateInfo{Pkgbase: heldBase, PkgVer: heldTag, TagVer: heldTag, TagRev: tag}
 	sonames := []string{"libbar.so.2-64"}
 
 	full := &ent.DBPackage{

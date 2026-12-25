@@ -21,6 +21,7 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
+	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
 // inRepo is a package as a repository database lists it.
@@ -33,14 +34,14 @@ func inRepo(name, base, version, fullRepo string) repodb.Entry {
 
 // clonedBy returns an upstream client that gets its checkouts from clone and
 // tries only once.
-func clonedBy(t *testing.T, clone func(ctx context.Context, url, ref, dir string) error) *upstream {
+func clonedBy(t *testing.T, clone func(ctx context.Context, url, ref, dir string) error) *upstream.Client {
 	t.Helper()
 
-	u, err := newUpstream(filepath.Join(t.TempDir(), sourceCacheDir), 0)
+	u, err := upstream.New(filepath.Join(t.TempDir(), sourceCacheDir), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	u.clone = clone
+	u.Clone = clone
 	return u
 }
 
@@ -258,31 +259,6 @@ func TestMaxBuildMemory(t *testing.T) { //nolint:paralleltest
 		if got := maxBuildMemory(); got != want {
 			t.Errorf("solo_memory_limit %s: maxBuildMemory() = %s, want %s", solo, got, want)
 		}
-	}
-}
-
-func TestStillListed(t *testing.T) {
-	t.Parallel()
-
-	repo := testkit.RepoExtra + "-" + testkit.MarchV3
-	const mesa = "mesa"
-	e := withdrawal{FullRepo: repo, Pkgbase: mesa, Pkgs: []repodb.Entry{
-		listed(mesa, mesa, testkit.VersionOld, repo),
-		listed("vulkan-radeon", mesa, testkit.VersionOld, repo),
-		listed("opencl-mesa", mesa, testkit.VersionOld, repo),
-	}}
-	listing := []repodb.Entry{
-		// still at the classified version
-		listed(mesa, mesa, testkit.VersionOld, repo),
-		// replaced by a newer build since
-		listed("vulkan-radeon", mesa, testkit.VersionNew, repo),
-		// opencl-mesa is no longer listed at all; this one belongs to another pkgbase
-		listed("opencl-mesa", "mesa-split", testkit.VersionOld, repo),
-	}
-
-	got := stillListed(listing, e)
-	if len(got) != 1 || got[0].Name != mesa || got[0].Version != testkit.VersionOld {
-		t.Errorf("got %+v, want only mesa at %s", got, testkit.VersionOld)
 	}
 }
 
@@ -954,7 +930,7 @@ func TestBuildQueueSurvivesLostSignal(t *testing.T) { //nolint:paralleltest
 		return errors.New("interrupted")
 	})
 	pkg := estimatePkg("a", testkit.MarchV3, datasize.GB, time.Hour)
-	pkg.Version, pkg.State = verOldRel1, &StateInfo{TagVer: verOldRel1}
+	pkg.Version, pkg.State = verOldRel1, &upstream.StateInfo{TagVer: verOldRel1}
 
 	done := make(chan error, 1)
 	go func() {
@@ -980,7 +956,7 @@ func TestResetStateRepoAfterKilledGit(t *testing.T) { //nolint:paralleltest
 
 			src := testkit.NewStateRepo(t, shallowBoundary())
 			dir := filepath.Join(t.TempDir(), stateDir)
-			if res, err := gitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.Dir, dir).CombinedOutput(); err != nil {
+			if res, err := upstream.GitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.Dir, dir).CombinedOutput(); err != nil {
 				t.Fatalf("clone: %v: %s", err, res)
 			}
 
@@ -999,7 +975,7 @@ func TestResetStateRepoAfterKilledGit(t *testing.T) { //nolint:paralleltest
 			if got, err := os.ReadFile(readme); err != nil || string(got) != "state.git\n" {
 				t.Errorf("README.md after the reset = %q, %v", got, err)
 			}
-			if res, err := gitCommand(t.Context(), dir, "pull").CombinedOutput(); err != nil {
+			if res, err := upstream.GitCommand(t.Context(), dir, "pull").CombinedOutput(); err != nil {
 				t.Errorf("pull after the reset: %v: %s", err, res)
 			}
 			if _, err := os.Stat(filepath.Join(dir, testkit.LibpngFile)); err != nil {
@@ -1017,7 +993,7 @@ func TestResetStateRepoDropsUntracked(t *testing.T) { //nolint:paralleltest
 
 	src := testkit.NewStateRepo(t, shallowBoundary())
 	dir := filepath.Join(t.TempDir(), stateDir)
-	if res, err := gitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.Dir, dir).CombinedOutput(); err != nil {
+	if res, err := upstream.GitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.Dir, dir).CombinedOutput(); err != nil {
 		t.Fatalf("clone: %v: %s", err, res)
 	}
 
@@ -1034,7 +1010,7 @@ func TestResetStateRepoDropsUntracked(t *testing.T) { //nolint:paralleltest
 	if err := resetStateRepo(t.Context(), dir); err != nil {
 		t.Fatalf("resetStateRepo: %v", err)
 	}
-	if res, err := gitCommand(t.Context(), dir, "pull").CombinedOutput(); err != nil {
+	if res, err := upstream.GitCommand(t.Context(), dir, "pull").CombinedOutput(); err != nil {
 		t.Errorf("pull after the reset: %v: %s", err, res)
 	}
 	if got, err := os.ReadFile(written); err != nil || string(got) != want {

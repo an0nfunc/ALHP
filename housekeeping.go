@@ -21,6 +21,8 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
 	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
 	"somegit.dev/ALHP/ALHP.GO/internal/soname"
+	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
+	"somegit.dev/ALHP/ALHP.GO/internal/versionbound"
 )
 
 const defaultSigRecheckInterval = 24 * time.Hour
@@ -162,7 +164,7 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 			// anywhere. A package leaving the repos is what a merge upstream looks
 			// like from here, and the row is deleted a few lines down, so a bound
 			// defeated by our build number has to be reported now or not at all
-			if n := reportDefeatedBounds(bounds, pkg.FullRepo, mPackage.Name(), mPackage.Version()); n > 0 {
+			if n := versionbound.ReportDefeated(bounds, pkg.FullRepo, mPackage.Name(), mPackage.Version()); n > 0 {
 				buildManager.metrics.defeatedBoundEntries.WithLabelValues(pkg.FullRepo, "purged").Add(float64(n))
 			}
 
@@ -418,7 +420,7 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 				continue
 			}
 
-			state, err := parseState(string(rawState))
+			state, err := upstream.ParseState(string(rawState))
 			if err != nil {
 				log.Warningf("[HK] error parsing state file for %s->%s: %v", fullRepo, dbPkg.Pkgbase, err)
 				continue
@@ -905,12 +907,12 @@ func debugHK() {
 	}
 }
 
-func readState(dir, pkgbase string) (*StateInfo, error) {
+func readState(dir, pkgbase string) (*upstream.StateInfo, error) {
 	raw, err := os.ReadFile(filepath.Join(conf.Basedir.Work, stateDir, dir, pkgbase))
 	if err != nil {
 		return nil, err
 	}
-	return parseState(string(raw))
+	return upstream.ParseState(string(raw))
 }
 
 // stateTag is the tag recorded by the state file of pkgbase under dir, ""

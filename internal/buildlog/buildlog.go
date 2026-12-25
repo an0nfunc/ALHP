@@ -1,4 +1,5 @@
-package main
+// Package buildlog serves the output of running builds.
+package buildlog
 
 import (
 	"bytes"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
 )
 
 const (
@@ -20,19 +22,19 @@ const (
 	finishedLogTTL = 2 * time.Minute
 )
 
-// buildOutput holds what a build has written, readable while the build runs.
-type buildOutput struct {
+// Output holds what a build has written, readable while the build runs.
+type Output struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
 }
 
-func (o *buildOutput) Write(b []byte) (int, error) {
+func (o *Output) Write(b []byte) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.buf.Write(b)
 }
 
-func (o *buildOutput) String() string {
+func (o *Output) String() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.buf.String()
@@ -40,15 +42,15 @@ func (o *buildOutput) String() string {
 
 // tail returns the last limit bytes and the offset they start at. It copies them,
 // so that keeping them does not keep the whole output in memory.
-func (o *buildOutput) tail(limit int) (data []byte, offset int64) {
+func (o *Output) tail(limit int) (data []byte, offset int64) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	start := max(0, o.buf.Len()-limit)
 	return bytes.Clone(o.buf.Bytes()[start:]), int64(start)
 }
 
-type buildLogKey struct {
-	level, repo, pkgbase string
+type Key struct {
+	Level, Repo, Pkgbase string
 }
 
 // buildLogSnapshot is the /log response, which alhp-web passes on to the status
@@ -67,20 +69,20 @@ type buildLog struct {
 	finished time.Time
 }
 
-// buildLogs serves the output of running builds and of those that just finished.
-type buildLogs struct {
+// Logs serves the output of running builds and of those that just finished.
+type Logs struct {
 	mu   sync.Mutex
-	logs map[buildLogKey]*buildLog
+	logs map[Key]*buildLog
 }
 
-// follow serves out under key. The returned function ends that: with keep, the end
+// Follow serves out under key. The returned function ends that: with keep, the end
 // of the output stays readable for finishedLogTTL, otherwise it is gone at once.
-func (l *buildLogs) follow(key buildLogKey, out *buildOutput, progress *progressWriter) (finish func(keep bool)) {
+func (l *Logs) Follow(key Key, out *Output, progress *sandbox.ProgressWriter) (finish func(keep bool)) {
 	read := func() buildLogSnapshot {
 		data, offset := out.tail(maxBuildLogTail)
 		return buildLogSnapshot{
-			Started:    progress.created.Unix(),
-			LastOutput: progress.lastWrite().Unix(),
+			Started:    progress.Created.Unix(),
+			LastOutput: progress.LastWrite().Unix(),
 			Offset:     offset,
 			Data:       data,
 		}
@@ -90,7 +92,7 @@ func (l *buildLogs) follow(key buildLogKey, out *buildOutput, progress *progress
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.logs == nil {
-		l.logs = make(map[buildLogKey]*buildLog)
+		l.logs = make(map[Key]*buildLog)
 	}
 	l.logs[key] = running
 
@@ -111,7 +113,7 @@ func (l *buildLogs) follow(key buildLogKey, out *buildOutput, progress *progress
 	}
 }
 
-func (l *buildLogs) get(key buildLogKey) (*buildLog, bool) {
+func (l *Logs) get(key Key) (*buildLog, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.dropExpired()
@@ -119,7 +121,7 @@ func (l *buildLogs) get(key buildLogKey) (*buildLog, bool) {
 	return b, ok
 }
 
-func (l *buildLogs) dropExpired() {
+func (l *Logs) dropExpired() {
 	for key, b := range l.logs {
 		if !b.finished.IsZero() && time.Since(b.finished) > finishedLogTTL {
 			delete(l.logs, key)
@@ -127,9 +129,9 @@ func (l *buildLogs) dropExpired() {
 	}
 }
 
-func (l *buildLogs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (l *Logs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	b, ok := l.get(buildLogKey{level: q.Get("level"), repo: q.Get("repo"), pkgbase: q.Get("pkgbase")})
+	b, ok := l.get(Key{Level: q.Get("level"), Repo: q.Get("repo"), Pkgbase: q.Get("pkgbase")})
 	if !ok {
 		http.NotFound(w, r)
 		return

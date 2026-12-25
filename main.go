@@ -21,6 +21,7 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/ent/migrate"
 	"somegit.dev/ALHP/ALHP.GO/internal/config"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
+	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
 )
 
 var (
@@ -146,7 +147,7 @@ func run(o Options) {
 
 	if networkIsolationEnabled() {
 		// refuse to start rather than silently build without isolation
-		if err := setupNetworkIsolation(ctx); err != nil {
+		if err := sandbox.Preflight(ctx); err != nil {
 			log.Panicf("network isolation unavailable: %v", err)
 		}
 	} else {
