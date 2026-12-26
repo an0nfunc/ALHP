@@ -80,7 +80,7 @@ func TestAheadOfUpstream(t *testing.T) {
 	}{
 		// a tag staged but never released: no repo has it.
 		{"staged-tag", verStaged, verReleased, verReleased, true},
-		// legitimate drift rebuild: state.git lags, the mirror does carry it.
+		// legitimate drift build: state.git lags, the mirror does carry it.
 		{"drift-rebuild-matches-mirror", verSyncAhead, verStateStale, verSyncAhead, false},
 		// built from the pinned tag before the mirror synced.
 		{"ahead-of-mirror-only", verReleased, verReleased, "32.2.1-2", false},

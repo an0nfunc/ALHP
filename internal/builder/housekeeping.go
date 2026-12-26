@@ -52,8 +52,8 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 	if err := repoDBHK(ctx, fullRepo, packages); err != nil {
 		log.Warningf("[HK/%s] repo-db check failed: %v", fullRepo, err)
 	}
-	// an empty fix only checks the database. After repoDBHK, so backups that were
-	// put back are brought in line with the files before the repo is released
+	// an empty fix only checks the database. It is sent after repoDBHK, so that a
+	// restored backup matches the files again before the repo is released
 	if buildManager.announcer.isHeld(fullRepo) {
 		buildManager.repoFix[fullRepo] <- repoDBFix{}
 	}
@@ -421,8 +421,8 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 
 			// Only reset when state.git has moved ahead of us. If dbPkg is
 			// already at-or-above state.PkgVer the mismatch is from a drift
-			// rebuild (built from the mirror's tag, ahead of state.git) and we
-			// must not bounce it back to queued: that produces a build loop.
+			// build (from the tag of the mirror's version, ahead of state.git) and
+			// we must not bounce it back to queued: that produces a build loop.
 			if dbPkg.TagRev != nil && state.TagRev == *dbPkg.TagRev &&
 				state.PkgVer != dbPkg.Version &&
 				alpm.VerCmp(state.PkgVer, dbPkg.Version) > 0 {
@@ -485,8 +485,8 @@ func newSigRecheck() *sigRecheck {
 }
 
 // check verifies the signature of file, a package of pkg, if the check is due. It
-// returns false when this pass is through with the file: its signature is invalid
-// or could not be checked.
+// returns false when the signature is invalid or could not be checked, and the pass
+// has to skip the file.
 func (s *sigRecheck) check(pkg *ProtoPackage, file pkgfile.Package) bool {
 	row := pkg.DBPackage
 	due, seen := s.due[row.ID]
@@ -516,7 +516,8 @@ func (s *sigRecheck) check(pkg *ProtoPackage, file pkgfile.Package) bool {
 
 // finish stamps the rows whose files all passed, and purges and requeues those
 // with an invalid signature. Signatures do not go bad at scale, so many invalid
-// ones out of files packages point at the key or the keyring, and none is touched.
+// ones among the files of the repo point at the key or the keyring, and no row is
+// purged.
 func (s *sigRecheck) finish(ctx context.Context, fullRepo string, files int) error {
 	if len(s.passed) > 0 {
 		err := db.DBPackage.Update().Where(dbpackage.IDIn(slices.Sorted(maps.Keys(s.passed))...)).
@@ -527,7 +528,7 @@ func (s *sigRecheck) finish(ctx context.Context, fullRepo string, files int) err
 	}
 
 	if maxInvalid := max(1, files/maxDBFixFraction); len(s.invalid) > maxInvalid {
-		log.Errorf("[HK/%s] %d of %d packages have an invalid signature, leaving all of them", fullRepo, len(s.invalid), files)
+		log.Errorf("[HK/%s] %d of %d packages have an invalid signature, purging none of them", fullRepo, len(s.invalid), files)
 		return nil
 	}
 	purged := make(map[int]struct{})

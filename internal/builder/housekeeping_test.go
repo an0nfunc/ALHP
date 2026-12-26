@@ -107,7 +107,7 @@ func TestSigRecheck(t *testing.T) { //nolint:paralleltest
 	tests := []struct {
 		name  string
 		files []file
-		// recent rows were verified moments ago
+		// recent: the last check of the rows was moments ago
 		recent bool
 		// total is the number of package files in the repo
 		total   int

@@ -523,8 +523,8 @@ func TestKillReasonCoversEveryCause(t *testing.T) {
 	}
 }
 
-// The published build is purged on any other error than ErrorNotEligible. That a
-// drift build's tag cannot be read is no reason to.
+// Any error other than ErrorNotEligible purges the published build. An unreadable
+// tag of a drift build must not.
 //
 // not parallel: withConf mutates the package-level conf
 func TestBuildVersionUnreadable(t *testing.T) { //nolint:paralleltest

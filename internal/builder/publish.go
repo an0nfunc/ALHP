@@ -184,10 +184,9 @@ type stagedRows struct {
 	// debug holds the debug packages by pkgbase, after which makepkg names them
 	debug map[string][]string
 	// kept counts the files left staged by why they could not be published, so the
-	// gauge distinguishes a pkgname collision from a filesystem problem instead of
-	// pointing at the wrong one
+	// gauge tells a pkgname collision from a filesystem problem
 	kept map[string]int
-	// keptNames holds the reason by pkgname, for the rows the files belong to
+	// keptNames holds the same reasons by pkgname, for keptBack
 	keptNames map[string]string
 }
 
@@ -414,13 +413,13 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 				log.Warningf("[MOVE] deleting orphan package %s, repo-add would reject it: %v", filepath.Base(file), err)
 				discardPackage(file)
 			case dispResolve:
-				// no row can be told to own it, and as long as it is staged IsBuilt
-				// takes every row that claims its name for built
+				// its owner is unknown, and as long as it is staged IsBuilt counts
+				// every row that claims its name as built
 				log.Warningf("[MOVE] deleting %s, repo-add would reject it and more than one row claims it: %v",
 					filepath.Base(file), err)
 				discardPackage(file)
 			case dispKeep:
-				log.Warningf("[MOVE] repo-add would reject %s and its row is unknown, leaving in %s: %v",
+				log.Warningf("[MOVE] repo-add would reject %s and its row cannot be looked up, leaving in %s: %v",
 					filepath.Base(file), waitingDir, errors.Join(err, dbErr))
 				staged.keep(pkg, keptReasonUnresolved)
 			}
@@ -494,9 +493,10 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 
 // publishStaged puts the staged rows into repoDir and their debug packages into
 // debugDir, and returns what repo-add has to add. A refused row is discarded and
-// queued again, one that gpg reached no verdict on or of which a package was kept
-// back stays staged. The first I/O error ends it, with everything not refused still
-// staged: staged files stay until the repo worker finds the package listed.
+// queued again. A row stays staged if gpg reached no verdict on it or one of its
+// packages was kept back. The first I/O error ends the publish. Published packages
+// are still staged then, since only the repo worker removes them, once it finds
+// them listed.
 func publishStaged(ctx context.Context, fullRepo string, staged *stagedRows, repoDir, debugDir string,
 ) (toAdd []*ProtoPackage, debugPkgs int, err error) {
 	if len(staged.debug) > 0 {

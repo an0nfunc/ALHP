@@ -280,8 +280,8 @@ func seedBuildNo(ctx context.Context, client *ent.Client) error {
 // building" unambiguous here and racy anywhere else.
 //
 // Most interrupted builds recover without this, because genQueue keys its
-// short-circuit on tag_rev rather than status. Two cases do not: a drift
-// build bypasses that check and can sit at building with tag_rev already equal to
+// short-circuit on tag_rev rather than status. Two cases do not: a drift build
+// bypasses that check and can sit at building with tag_rev already equal to
 // state.git, and the shutdown path in buildQueue is the one build error that neither
 // purges nor rewrites status, so nothing clears tag_rev for it. A plain SIGTERM
 // restart is enough to hit that.

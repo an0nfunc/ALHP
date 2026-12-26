@@ -46,8 +46,8 @@ func LoadSigningKeys(configured []string) error {
 		if !fingerprint.MatchString(key) {
 			return fmt.Errorf("signing_keys: %q is not a full fingerprint (40 hex digits)", key)
 		}
-		// a mistyped key or a subkey would have every package signed with the key
-		// that was meant count as signed by a stranger
+		// with a mistyped key or a subkey, every package signed with the key that
+		// was meant would count as invalid
 		if !slices.Contains(public, key) {
 			return fmt.Errorf("signing_keys: %s is not the primary fingerprint of a key in the keyring", key)
 		}
@@ -125,7 +125,7 @@ func (r *readRecorder) Read(p []byte) (int, error) {
 	return n, err //nolint:wrapcheck
 }
 
-// HasValidSignature returns if package has a detached signature by one of our
+// HasValidSignature reports whether pkg has a detached signature by one of our
 // keys. false is a verdict about the package; whatever keeps gpg from reaching
 // one is an error.
 func (pkg Package) HasValidSignature() (bool, error) {
@@ -170,11 +170,12 @@ var ErrNoVerdict = errors.New("gpg could not check it")
 // broken signature and for a full disk alike, and 0 for an expired key.
 //
 // Signatures made with a now-expired key (EXPKEYSIG) or with an expired
-// signature timestamp (EXPSIG) are invalid. Only when it is the first accepted
-// key, the one that signs, is there no verdict: extending it makes its signatures
-// good again, and until then a new build would be signed no better. KEYEXPIRED is
-// intentionally not matched because GnuPG may emit it for unrelated expired keys
-// in the keyring, not just the signing key of this signature.
+// signature timestamp (EXPSIG) are invalid. The exception is an expired key that is
+// the first accepted one, which signs: there is no verdict then. Extending the key
+// makes its signatures good again, and until then a new build would get an expired
+// signature too. KEYEXPIRED is intentionally not matched because GnuPG may emit it
+// for unrelated expired keys in the keyring, not just the signing key of this
+// signature.
 func verdict(status string, accepted []string) (valid, decided bool) {
 	good, ours, expired := false, false, false
 	for line := range strings.SplitSeq(status, "\n") {

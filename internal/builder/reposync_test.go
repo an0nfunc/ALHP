@@ -513,7 +513,7 @@ func TestUpdateRepoDB(t *testing.T) { //nolint:paralleltest
 		// add the unlisted package, otherwise the listed one again
 		add     bool
 		changed bool
-		// held: the database is not fit to copy
+		// held: the database is broken
 		held     bool
 		wantErr  bool
 		unsigned float64
@@ -526,7 +526,7 @@ func TestUpdateRepoDB(t *testing.T) { //nolint:paralleltest
 		{name: "nobody can sign", harm: func(t *testing.T) { t.Helper(); failSigning(t, signsAnyone) },
 			add: true, changed: true, held: true, unsigned: 2},
 		// repo-add refuses the database until it is signed again
-		{name: "signature of another generation", harm: func(t *testing.T) { t.Helper(); breakSignature(t, repoArchive(".files")) },
+		{name: "signature of other content", harm: func(t *testing.T) { t.Helper(); breakSignature(t, repoArchive(".files")) },
 			add: true, wantErr: true},
 		{name: "signature gpg cannot judge", harm: func(t *testing.T) { t.Helper(); signedByLostKey(t, repoArchive(".files")) },
 			add: true, wantErr: true},
@@ -536,7 +536,7 @@ func TestUpdateRepoDB(t *testing.T) { //nolint:paralleltest
 				t.Fatal(err)
 			}
 		}, add: true, held: true, wantErr: true, unsigned: 1},
-		{name: "compressor cut off", harm: cutOffFiles, add: true, changed: true, held: true, unsigned: 1},
+		{name: "archive cut off by a full disk", harm: cutOffFiles, add: true, changed: true, held: true, unsigned: 1},
 		{name: "leftover temporary signature", harm: func(t *testing.T) {
 			t.Helper()
 			temp := filepath.Join(filepath.Dir(repoDBPath(publishRepo)), ".tmp."+publishRepo+".db.tar.xz.sig")

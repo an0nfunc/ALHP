@@ -334,8 +334,8 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 	}
 }
 
-// No row can be told to own a file repo-add would reject and two rows claim. Kept,
-// it would have both count as built for good.
+// A file that repo-add would reject and two rows claim has no known owner. Left
+// staged, it would have both rows count as built for good.
 //
 // not parallel: the keyring, db and buildManager are shared
 func TestMovePackagesLiveUnattributed(t *testing.T) { //nolint:paralleltest

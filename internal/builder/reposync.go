@@ -122,9 +122,10 @@ func removeDBTemps(fullRepo string) {
 // of its own, so a change waits until no repo has a database clients would refuse.
 type announcer struct {
 	mu sync.Mutex
-	// held are the repos whose database is being changed or is not fit to copy
+	// held are the repos whose database is being changed or is broken: damaged, or
+	// without a valid signature
 	held map[string]struct{}
-	// pending is set while something changed that was not announced
+	// pending is set while a change is not announced yet
 	pending bool
 }
 
@@ -146,7 +147,7 @@ func (a *announcer) release(fullRepo string) {
 	a.announce()
 }
 
-// isHeld reports whether fullRepo's database is being changed or not fit to copy.
+// isHeld reports whether fullRepo's database is being changed or broken.
 func (a *announcer) isHeld(fullRepo string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -235,7 +236,7 @@ func checkAllRepoDBs(ctx context.Context) {
 
 // checkRepoDB makes sure that the .db and .files archives of fullRepo can be read
 // and have a valid signature, and signs those again that had none. While one of
-// them is not fit to copy, no change of any repo is announced.
+// them is broken, no change of any repo is announced.
 func checkRepoDB(ctx context.Context, fullRepo string) {
 	fit := true
 	for _, kind := range []string{".db", ".files"} {
@@ -252,15 +253,14 @@ func checkRepoDB(ctx context.Context, fullRepo string) {
 		return
 	}
 	buildManager.announcer.hold(fullRepo)
-	// its repair is a change of its own. This also covers a restart, which forgets
-	// what was pending
+	// the repair has to be announced too. Setting it here also covers a restart,
+	// which forgets what was pending
 	buildManager.announcer.changed()
 }
 
-// ensureDBSigned signs archive again if its signature is invalid. An archive that
-// cannot be read is an error even with a valid signature, since repo-add signs one
-// its compressor cut off on a full disk. A signature that could not be read is left
-// as it is.
+// ensureDBSigned signs archive again if it has no valid signature. A damaged archive
+// is an error even with a valid signature, since repo-add also signs one that a full
+// disk cut off. A signature that could not be read is left as it is.
 func ensureDBSigned(ctx context.Context, fullRepo, archive string) error {
 	if _, err := os.Stat(archive); os.IsNotExist(err) {
 		return nil
@@ -299,7 +299,7 @@ func ensureDBSigned(ctx context.Context, fullRepo, archive string) error {
 	if !valid {
 		return errors.New("still invalid after signing it again")
 	}
-	log.Warningf("[%s] signature of %s did not match, signed it again", fullRepo, filepath.Base(archive))
+	log.Warningf("[%s] %s had no valid signature, signed it again", fullRepo, filepath.Base(archive))
 	return nil
 }
 
@@ -387,8 +387,8 @@ func applyFix(ctx context.Context, fullRepo string, fix repoDBFix) {
 		return
 	}
 
-	// held under a name of its own over both commands: between them the entries that
-	// are added again are missing
+	// a hold of its own over both commands, since updateRepoDB releases the repo
+	// after the first, while the entries to add again are still missing
 	fixing := "fix of " + fullRepo
 	buildManager.announcer.hold(fixing)
 	defer buildManager.announcer.release(fixing)

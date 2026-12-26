@@ -47,7 +47,7 @@ func Drifted(syncVer, stateVer, repoVer string) bool {
 // AheadOfUpstream reports whether ver is a version no upstream repo carries, like
 // one that was only tagged for testing or staging.
 //
-// Being ahead of stateVer alone is a legitimate drift rebuild, and being ahead of
+// Being ahead of stateVer alone is a legitimate drift build, and being ahead of
 // syncVer alone is just building before the mirror synced. Both together mean
 // nothing upstream has this version, and its dependencies may not be installable.
 func AheadOfUpstream(ver, stateVer, syncVer string) bool {

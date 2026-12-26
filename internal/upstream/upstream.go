@@ -406,8 +406,8 @@ func withMaxDuration(limit time.Duration, next retry.Backoff) retry.Backoff {
 // tag still is the object rev. Callers copy it before building, since builds edit
 // the PKGBUILD in place.
 func (u *Client) Tree(ctx context.Context, pkgbase, tag, rev string) (string, error) {
-	// a delay like any other revision the tag does not have, and also what keeps a
-	// missing one from turning the check off
+	// tree takes an empty revision for "not recorded" and would skip the check. A
+	// delay, like a revision that differs from the tag's
 	if !reTagRev.MatchString(rev) {
 		return "", fmt.Errorf("%w: %s: revision %q of tag %s is not 40 hex digits", ErrSourceUnavailable, pkgbase, rev, tag)
 	}
@@ -415,8 +415,8 @@ func (u *Client) Tree(ctx context.Context, pkgbase, tag, rev string) (string, er
 	return u.tree(ctx, pkgbase, tag, rev)
 }
 
-// TagTree is Tree for a tag whose revision isn't recorded anywhere. It logs the
-// commit instead.
+// TagTree is Tree for a tag whose revision is not recorded anywhere. It logs the
+// commit it checked out.
 func (u *Client) TagTree(ctx context.Context, pkgbase, tag string) (string, error) {
 	return u.tree(ctx, pkgbase, tag, "")
 }
