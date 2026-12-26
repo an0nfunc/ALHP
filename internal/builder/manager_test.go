@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -152,30 +151,18 @@ func TestResetStateRepoDropsUntracked(t *testing.T) { //nolint:paralleltest
 	}
 }
 
-// failingPulls puts a git on PATH whose first n pulls write into the checkout and
-// then fail. The returned function counts the pulls so far.
+// failingPulls makes the first n pulls of git write into the checkout and then
+// fail. The returned function counts the pulls so far.
 func failingPulls(t *testing.T, n int) (pulls func() int) {
 	t.Helper()
 
-	git, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	calls := filepath.Join(bin, "calls")
-	stub := fmt.Sprintf(`#!/bin/sh
-if [ "$1" = pull ] && echo pull >> '%[1]s' && [ "$(wc -l < '%[1]s')" -le %[2]d ]; then
+	calls := filepath.Join(t.TempDir(), "calls")
+	shadowTool(t, "git", fmt.Sprintf(`if [ "$1" = pull ] && echo pull >> '%[1]s' && [ "$(wc -l < '%[1]s')" -le %[2]d ]; then
   echo half > README.md
   echo half > new
   : > .git/index.lock
   exit 1
-fi
-exec '%[3]s' "$@"
-`, calls, n, git)
-	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(stub), 0o755); err != nil { //nolint:gosec
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+fi`, calls, n))
 
 	return func() int {
 		raw, err := os.ReadFile(calls)

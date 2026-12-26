@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -179,10 +180,28 @@ func breakSignature(t *testing.T, path string) {
 	}
 }
 
-// breakGPG points gpg at a keyring that does not exist, so no check can run.
-func breakGPG(t *testing.T) {
+// breakGPG points gpg at a keyring that does not exist, so no check can run. It
+// takes a path like the helpers that harm a file, so a test table can hold both.
+func breakGPG(t *testing.T, _ string) {
 	t.Helper()
 	t.Setenv("GNUPGHOME", filepath.Join(t.TempDir(), "absent"))
+}
+
+// shadowTool puts a script first in PATH that runs before and then tool. before
+// can exit to keep tool from running.
+func shadowTool(t *testing.T, tool, before string) {
+	t.Helper()
+
+	path, err := exec.LookPath(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" + before + "\nexec '" + path + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, tool), []byte(script), 0o755); err != nil { //nolint:gosec
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 // dirNames lists the files in dir, which may be missing.

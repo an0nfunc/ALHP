@@ -417,7 +417,7 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 			// Only reset when state.git has moved ahead of us. If dbPkg is
 			// already at-or-above state.PkgVer the mismatch is from a drift
 			// rebuild (built from the mirror's tag, ahead of state.git) and we
-			// must not bounce it back to queued — that produces a build loop.
+			// must not bounce it back to queued: that produces a build loop.
 			if dbPkg.TagRev != nil && state.TagRev == *dbPkg.TagRev &&
 				state.PkgVer != dbPkg.Version &&
 				alpm.VerCmp(state.PkgVer, dbPkg.Version) > 0 {

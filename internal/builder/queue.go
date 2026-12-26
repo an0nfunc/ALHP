@@ -210,6 +210,7 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream.Client, l *l
 		}
 		if pkgver.Drifted(pkg.SyncPkg.Version(), state.PkgVer, pkg.DBPackage.RepoVersion) {
 			pkg.DriftVersion = pkg.SyncPkg.Version()
+			pkg.Version = pkg.DriftVersion
 			log.Infof("[QG] %s->%s upstream version drift detected (state: %s < upstream: %s, repo: %q), building from tag %s",
 				pkg.FullRepo, pkg.Pkgbase, state.PkgVer, pkg.DriftVersion, pkg.DBPackage.RepoVersion, pkgver.Tag(pkg.DriftVersion))
 		}
@@ -227,14 +228,8 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream.Client, l *l
 			return nil
 		}
 		pkg.Version = pkg.SyncPkg.Version()
-	} else {
-		if pkg.DriftVersion != "" {
-			pkg.Version = pkg.DriftVersion
-		}
-		srcInfo, err := up.FetchSrcinfo(ctx, pkg.DBPackage.Pkgbase, pkg.srcinfoRef())
-		if err == nil {
-			pkg.Srcinfo = srcInfo
-		}
+	} else if srcInfo, err := up.FetchSrcinfo(ctx, pkg.DBPackage.Pkgbase, pkg.srcinfoRef()); err == nil {
+		pkg.Srcinfo = srcInfo
 	}
 
 	if !pkg.isEligible(ctx) {

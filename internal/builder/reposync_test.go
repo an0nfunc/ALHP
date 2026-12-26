@@ -460,20 +460,10 @@ const (
 	signsAnyone  = "--detach-sign"
 )
 
-// failSigning puts a gpg first in PATH that fails when it is given option.
+// failSigning makes gpg fail when it is given option.
 func failSigning(t *testing.T, option string) {
 	t.Helper()
-
-	gpg, err := exec.LookPath("gpg")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	stub := "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = " + option + " ] && exit 2; done\nexec " + gpg + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(dir, "gpg"), []byte(stub), 0o755); err != nil { //nolint:gosec
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	shadowTool(t, "gpg", `for a in "$@"; do [ "$a" = `+option+` ] && exit 2; done`)
 }
 
 // not parallel: conf, the keyring and PATH are shared

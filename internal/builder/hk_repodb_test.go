@@ -344,8 +344,7 @@ func TestRepoDBHKChecksFiles(t *testing.T) { //nolint:paralleltest
 		{name: "invalid signature", rows: []*ent.DBPackage{row}, pkgbase: testkit.Pkgbase, harm: breakSignature},
 		{name: "other pkgbase", rows: []*ent.DBPackage{row}, pkgbase: "bar"},
 		{name: "no row to check against", pkgbase: testkit.Pkgbase},
-		{name: "gpg not able to run", rows: []*ent.DBPackage{row}, pkgbase: testkit.Pkgbase,
-			harm: func(t *testing.T, _ string) { t.Helper(); breakGPG(t) }},
+		{name: "gpg not able to run", rows: []*ent.DBPackage{row}, pkgbase: testkit.Pkgbase, harm: breakGPG},
 	}
 	for _, tt := range tests { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {

@@ -212,7 +212,13 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 			t.Helper()
 			resign(t, dir, splitLib, "pkgbase = foo\n")
 		}, refused: true},
-		{name: "gpg not able to run", harm: func(t *testing.T, _ string) { t.Helper(); breakGPG(t) }, fault: true},
+		{name: "unreadable debug package", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(dir, splitDbg), []byte("text"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, refused: true},
+		{name: "gpg not able to run", harm: breakGPG, fault: true},
 	}
 	for _, tt := range tests { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
@@ -270,6 +276,55 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 				t.Errorf("queued %v for repo-add, published %v", added, published)
 			}
 		})
+	}
+}
+
+// A file repo-add would reject says nothing about which of two rows it belongs to,
+// so it is kept.
+//
+// not parallel: the keyring, db and buildManager are shared
+func TestMovePackagesLiveUnattributed(t *testing.T) { //nolint:paralleltest
+	const lib = "foo-libs-1.0-1.1-x86_64.pkg.tar.zst"
+	claimed := []string{pkgfile.Package(lib).Name()}
+	withSigningKey(t)
+	waiting, repoDir, _ := withPublishDirs(t)
+	withRepoManager(t)
+	withFakeDB(t,
+		&ent.DBPackage{ID: 1, Pkgbase: testkit.Pkgbase, Packages: claimed, Repository: testkit.RepoExtra, March: testkit.MarchV3},
+		&ent.DBPackage{ID: 2, Pkgbase: "stale", Packages: claimed, Repository: testkit.RepoExtra, March: testkit.MarchV3})
+	signedArchive(t, waiting, lib, "pkgbase = foo\n")
+
+	if _, err := movePackagesLive(t.Context(), publishRepo); err != nil {
+		t.Fatal(err)
+	}
+	if got := dirNames(t, waiting); !slices.Equal(got, withSig(lib)) {
+		t.Errorf("staged: got %v, want %v", got, withSig(lib))
+	}
+	if got := dirNames(t, repoDir); len(got) != 0 {
+		t.Errorf("published %v", got)
+	}
+}
+
+// A debug package can be all that is left of a row that is published already. A
+// refused one is dropped and leaves the row alone.
+//
+// not parallel: the keyring, db and buildManager are shared
+func TestMovePackagesLiveDebugOnly(t *testing.T) { //nolint:paralleltest
+	const debug = "foo-debug-1.0-1.1-x86_64.pkg.tar.zst"
+	withSigningKey(t)
+	waiting, _, debugDir := withPublishDirs(t)
+	withRepoManager(t)
+	fake := withFakeDB(t)
+	breakSignature(t, signedPackage(t, waiting, debug, testkit.Pkgbase, "xdata = pkgtype=debug"))
+
+	if _, err := movePackagesLive(t.Context(), publishRepo); err != nil {
+		t.Fatal(err)
+	}
+	if got := append(dirNames(t, waiting), dirNames(t, debugDir)...); len(got) != 0 {
+		t.Errorf("kept %v", got)
+	}
+	if len(fake.updates) != 0 {
+		t.Errorf("changed the row: %v", fake.updates)
 	}
 }
 

@@ -347,8 +347,7 @@ func TestJudgeHeldChecksFiles(t *testing.T) { //nolint:paralleltest
 		{name: "invalid signature on the debug package", version: testkit.VersionNew, pkgbase: heldBase, harm: breakSignature, want: heldDrop},
 		{name: "other pkgbase", version: testkit.VersionNew, pkgbase: "bar", want: heldDrop},
 		{name: "other version", version: "1.0-2.2", pkgbase: heldBase, want: heldDrop},
-		{name: "gpg not able to run", version: testkit.VersionNew, pkgbase: heldBase,
-			harm: func(t *testing.T, _ string) { t.Helper(); breakGPG(t) }, want: heldWait},
+		{name: "gpg not able to run", version: testkit.VersionNew, pkgbase: heldBase, harm: breakGPG, want: heldWait},
 	}
 	for _, tt := range tests { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {

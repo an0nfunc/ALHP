@@ -179,32 +179,21 @@ type stagedRow struct {
 
 // stagedRows collects the staged files by the row they belong to.
 type stagedRows struct {
-	order []int
-	rows  map[int]*stagedRow
+	rows []*stagedRow
 	// debug holds the debug packages by pkgbase, after which makepkg names them
 	debug map[string][]string
 }
 
-func newStagedRows() *stagedRows {
-	return &stagedRows{rows: make(map[int]*stagedRow), debug: make(map[string][]string)}
-}
-
+// add records file under the row of dbPkg and returns that row.
 func (s *stagedRows) add(dbPkg *ent.DBPackage, file string) *stagedRow {
-	row, ok := s.rows[dbPkg.ID]
-	if !ok {
-		row = &stagedRow{dbPkg: dbPkg}
-		s.rows[dbPkg.ID] = row
-		s.order = append(s.order, dbPkg.ID)
+	i := slices.IndexFunc(s.rows, func(row *stagedRow) bool { return row.dbPkg.ID == dbPkg.ID })
+	if i < 0 {
+		i = len(s.rows)
+		s.rows = append(s.rows, &stagedRow{dbPkg: dbPkg})
 	}
+	row := s.rows[i]
 	row.files = append(row.files, file)
 	return row
-}
-
-// takeDebug returns the debug packages of pkgbase and forgets them.
-func (s *stagedRows) takeDebug(pkgbase string) []string {
-	files := s.debug[pkgbase]
-	delete(s.debug, pkgbase)
-	return files
 }
 
 // publishFiles copies staged files and their signatures to dests, which maps each
@@ -336,7 +325,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 		}
 	}
 
-	staged := newStagedRows()
+	staged := &stagedRows{debug: make(map[string][]string)}
 	// kept artifacts by why we could not publish them, so the gauge distinguishes a
 	// pkgname collision from a filesystem problem instead of pointing at the wrong one
 	kept := map[string]int{keptReasonUnresolved: 0, keptReasonState: 0}
@@ -359,7 +348,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 		// ruby-debug next to the ruby-debug gem) resolves cleanly to that row and
 		// would be published as it
 		isDebug, err := pkg.IsDebug()
-		if err != nil {
+		if ioFault(err) {
 			log.Warningf("[MOVE] cannot read %s, leaving in %s: %v", pkg.Name(), waitingDir, err)
 			kept[keptReasonUnresolved]++
 			continue
@@ -382,13 +371,23 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 				kept[keptReasonUnresolved]++
 				continue
 			}
-			if dbPkg, dErr := pkg.DBPackageIsolated(ctx, march, repo, db); dErr == nil {
+			dbPkg, dbErr := pkg.DBPackageIsolated(ctx, march, repo, db)
+			switch moveDisposition(dbErr) {
+			case dispPublish:
 				staged.add(dbPkg, file).refusal = err.Error()
-				continue
+			case dispDelete:
+				// an unreadable debug package looks like one no row claims
+				if base, ok := strings.CutSuffix(pkg.Name(), pkgfile.DebugSuffix); ok {
+					staged.debug[base] = append(staged.debug[base], file)
+					continue
+				}
+				log.Warningf("[MOVE] deleting orphan package %s, repo-add would reject it: %v", filepath.Base(file), err)
+				discardPackage(file)
+			case dispResolve, dispKeep:
+				log.Warningf("[MOVE] repo-add would reject %s and its row is unknown, leaving in %s: %v",
+					filepath.Base(file), waitingDir, errors.Join(err, dbErr))
+				kept[keptReasonUnresolved]++
 			}
-			log.Warningf("[MOVE] deleting %s, repo-add would reject it and its row is rebuilt once it counts as stuck: %v",
-				filepath.Base(file), err)
-			discardPackage(file)
 			continue
 		}
 
@@ -470,9 +469,9 @@ func publishStaged(ctx context.Context, fullRepo string, staged *stagedRows, rep
 	}
 
 	_, march := repodb.SplitRepo(fullRepo)
-	for _, id := range staged.order {
-		row := staged.rows[id]
-		debug := staged.takeDebug(row.dbPkg.Pkgbase)
+	for _, row := range staged.rows {
+		debug := staged.debug[row.dbPkg.Pkgbase]
+		delete(staged.debug, row.dbPkg.Pkgbase)
 		refusal := row.refusal
 		if refusal == "" {
 			dests := destinations(row.files, repoDir)
@@ -509,13 +508,15 @@ func publishStaged(ctx context.Context, fullRepo string, staged *stagedRows, rep
 			return nil, 0, err
 		}
 		if refusal != "" {
-			refuseStaged(ctx, fullRepo, base, refusal, files)
-			continue
+			// the packages are published or still staged, so there is nothing to
+			// queue again
+			log.Errorf("[MOVE] %s->%s dropping its debug package: %s", fullRepo, base, refusal)
+		} else {
+			debugPkgs += len(files)
 		}
 		for _, file := range files {
 			discardPackage(file)
 		}
-		debugPkgs += len(files)
 	}
 	return toAdd, debugPkgs, nil
 }
