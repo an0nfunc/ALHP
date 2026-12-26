@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -104,31 +103,6 @@ func (pkg Package) Arch() *string {
 	fNameSplit := strings.Split(filepath.Base(string(pkg)), "-")
 	fNameSplit = strings.Split(fNameSplit[len(fNameSplit)-1], ".")
 	return &fNameSplit[0]
-}
-
-// HasValidSignature returns if package has valid detached signature file.
-// Signatures made with a now-expired key (EXPKEYSIG) or with an expired
-// signature timestamp (EXPSIG) are reported invalid even though gpg exits 0 for them.
-// KEYEXPIRED is intentionally not matched because GnuPG may emit it for unrelated
-// expired keys in the keyring, not just the signing key of this signature.
-func (pkg Package) HasValidSignature() (bool, error) {
-	cmd := exec.Command("gpg", "--verify", "--status-fd", "1", string(pkg)+".sig", string(pkg)) //nolint:gosec
-	res, err := cmd.CombinedOutput()
-	switch {
-	case cmd.ProcessState.ExitCode() == 2 || cmd.ProcessState.ExitCode() == 1:
-		return false, nil
-	case cmd.ProcessState.ExitCode() == 0:
-		s := string(res)
-		if strings.Contains(s, "[GNUPG:] EXPKEYSIG ") ||
-			strings.Contains(s, "[GNUPG:] EXPSIG ") {
-			return false, nil
-		}
-		return true, nil
-	case err != nil:
-		return false, fmt.Errorf("error checking signature: %w (%s)", err, res)
-	}
-
-	return false, nil
 }
 
 // PkginfoName is the pacman metadata member carrying pkgbase.

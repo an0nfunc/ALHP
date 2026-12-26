@@ -22,6 +22,7 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/ent/migrate"
 	"somegit.dev/ALHP/ALHP.GO/internal/config"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
 	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
 )
@@ -79,6 +80,10 @@ func Run(o Options) {
 	}
 	for _, name := range levelNames {
 		levels = append(levels, &level{name: name})
+	}
+
+	if err := pkgfile.LoadSigningKeys(conf.SigningKeys); err != nil {
+		log.Fatalf("unable to choose the signing key: %v", err)
 	}
 
 	err = syscall.Setpriority(syscall.PRIO_PROCESS, 0, 5)

@@ -7,6 +7,14 @@ state_repo: "https://gitlab.archlinux.org/archlinux/packaging/state.git"
 
 max_clone_retries: 100
 
+# full fingerprints (40 hex digits) of the primary gpg keys for packages and databases.
+# the first one signs, all of them are accepted when signatures are checked. for a key
+# change, put the new key first and keep the old one until nothing signed with it is
+# published any more. read at startup only.
+# default: the only secret key in the keyring; startup fails if there is none or several
+#signing_keys:
+#  - "0123456789ABCDEF0123456789ABCDEF01234567"
+
 db:
   driver: pgx
   connect_to: "postgres://username:password@localhost:5432/database_name"

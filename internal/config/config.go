@@ -13,7 +13,10 @@ type Conf struct {
 	Arch         string
 	Repos, March []string
 	StateRepo    string `yaml:"state_repo"`
-	Basedir      struct {
+	// SigningKeys are full fingerprints. The first signs, all are accepted when
+	// checking, so packages signed with an old key stay valid after a key change.
+	SigningKeys []string `yaml:"signing_keys"`
+	Basedir     struct {
 		Repo, Work, Debug string
 	}
 	DB struct {

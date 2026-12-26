@@ -20,6 +20,7 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/buildlog"
 	"somegit.dev/ALHP/ALHP.GO/internal/kernelrelease"
 	"somegit.dev/ALHP/ALHP.GO/internal/makepkgconf"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
 	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
 	"somegit.dev/ALHP/ALHP.GO/internal/soname"
@@ -414,10 +415,8 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 
 	copyFiles := make([]string, 0, 2*len(pkgFiles))
 	for _, file := range pkgFiles {
-		cmd = exec.Command("gpg", "--batch", "--detach-sign", file)
-		res, err := cmd.CombinedOutput()
-		if err != nil {
-			return time.Since(start), p.requeueAfter(ctx, fmt.Errorf("error while signing artifact: %w (%s)", err, string(res)))
+		if err := pkgfile.Sign(file, file+".sig"); err != nil {
+			return time.Since(start), p.requeueAfter(ctx, err)
 		}
 		copyFiles = append(copyFiles, file, file+".sig")
 	}
