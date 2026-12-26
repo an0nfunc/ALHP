@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
@@ -154,6 +155,28 @@ func stateFile(t *testing.T, pkgbase string) {
 	}
 }
 
+// signedByLostKey signs path with a key that is then gone from the keyring, so gpg
+// reaches no verdict.
+func signedByLostKey(t *testing.T, path string) {
+	t.Helper()
+
+	key := testkit.NewKey(t, "lost", "never")
+	testkit.GPG(t, "--yes", "--local-user", key, "--output", path+".sig", "--detach-sign", path)
+	testkit.GPG(t, "--yes", "--delete-secret-and-public-key", key)
+}
+
+// unreadable has every read of path fail.
+func unreadable(t *testing.T, path string) {
+	t.Helper()
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // not parallel: conf, db, buildManager and the keyring are shared
 func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 	const (
@@ -184,6 +207,8 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 		refused bool
 		// fault: the publish ends with an error and everything stays staged
 		fault bool
+		// kept: foo stays staged, with its files counted by reason
+		kept map[string]int
 	}{
 		{name: "everything valid", harm: func(*testing.T, string) {}},
 		{name: "invalid signature", harm: func(t *testing.T, dir string) {
@@ -218,7 +243,29 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 				t.Fatal(err)
 			}
 		}, refused: true},
-		{name: "gpg not able to run", harm: breakGPG, fault: true},
+		// opens, and fails on the first read
+		{name: "signature file unreadable", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			if err := os.Remove(filepath.Join(dir, splitLib+".sig")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(dir, splitLib+".sig"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, fault: true},
+		// signed by a key gpg does not have
+		{name: "no verdict", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			signedByLostKey(t, filepath.Join(dir, splitLib))
+		}, kept: map[string]int{keptReasonUnchecked: 3}},
+		{name: "package kept back", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			unreadable(t, filepath.Join(dir, splitLib))
+		}, kept: map[string]int{keptReasonUnresolved: 3}},
+		{name: "debug package kept back", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			unreadable(t, filepath.Join(dir, splitDbg))
+		}, kept: map[string]int{keptReasonUnresolved: 3}},
 	}
 	for _, tt := range tests { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
@@ -249,6 +296,9 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 			case tt.fault:
 			case tt.refused:
 				staged, published, debug = withSig(good), withSig(good), withSig(goodDebug)
+			case tt.kept != nil:
+				staged = withSig(good, split, splitLib, splitDbg)
+				published, debug = withSig(good), withSig(goodDebug)
 			default:
 				staged = withSig(good, split, splitLib)
 				published, debug = staged, withSig(goodDebug, splitDbg)
@@ -263,6 +313,11 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 			}
 			if got := len(fake.updated(`"tag_rev" = NULL`, "queued", testkit.Pkgbase)) == 1; got != tt.refused {
 				t.Errorf("foo queued again: %t, want %t (%v)", got, tt.refused, fake.updates)
+			}
+			for _, reason := range []string{keptReasonUnresolved, keptReasonState, keptReasonUnchecked} {
+				if n := testutil.ToFloat64(b.metrics.waitingUnmovable.WithLabelValues(publishRepo, reason)); int(n) != tt.kept[reason] {
+					t.Errorf("%v files kept as %s, want %d", n, reason, tt.kept[reason])
+				}
 			}
 			if tt.fault {
 				return
@@ -279,8 +334,8 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 	}
 }
 
-// A file repo-add would reject says nothing about which of two rows it belongs to,
-// so it is kept.
+// No row can be told to own a file repo-add would reject and two rows claim. Kept,
+// it would have both count as built for good.
 //
 // not parallel: the keyring, db and buildManager are shared
 func TestMovePackagesLiveUnattributed(t *testing.T) { //nolint:paralleltest
@@ -297,11 +352,40 @@ func TestMovePackagesLiveUnattributed(t *testing.T) { //nolint:paralleltest
 	if _, err := movePackagesLive(t.Context(), publishRepo); err != nil {
 		t.Fatal(err)
 	}
-	if got := dirNames(t, waiting); !slices.Equal(got, withSig(lib)) {
-		t.Errorf("staged: got %v, want %v", got, withSig(lib))
+	if got := dirNames(t, waiting); len(got) != 0 {
+		t.Errorf("kept %v", got)
 	}
 	if got := dirNames(t, repoDir); len(got) != 0 {
 		t.Errorf("published %v", got)
+	}
+}
+
+// Without a working gpg everything waits, debug packages without a row included.
+//
+// not parallel: the keyring, db and buildManager are shared
+func TestMovePackagesLiveNoGPG(t *testing.T) { //nolint:paralleltest
+	const debug = "foo-debug-1.0-1.1-x86_64.pkg.tar.zst"
+	withSigningKey(t)
+	waiting, repoDir, debugDir := withPublishDirs(t)
+	b := withRepoManager(t)
+	fake := withFakeDB(t)
+	signedPackage(t, waiting, debug, testkit.Pkgbase, "xdata = pkgtype=debug")
+	breakGPG(t, "")
+
+	if _, err := movePackagesLive(t.Context(), publishRepo); err != nil {
+		t.Fatal(err)
+	}
+	if got := dirNames(t, waiting); !slices.Equal(got, withSig(debug)) {
+		t.Errorf("staged: got %v, want %v", got, withSig(debug))
+	}
+	if got := append(dirNames(t, repoDir), dirNames(t, debugDir)...); len(got) != 0 {
+		t.Errorf("published %v", got)
+	}
+	if n := testutil.ToFloat64(b.metrics.waitingUnmovable.WithLabelValues(publishRepo, keptReasonUnchecked)); n != 1 {
+		t.Errorf("counted %v unchecked files, want 1", n)
+	}
+	if len(fake.updates) != 0 {
+		t.Errorf("changed the row: %v", fake.updates)
 	}
 }
 

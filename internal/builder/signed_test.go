@@ -3,6 +3,7 @@ package builder
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -78,7 +79,7 @@ func (*fakeRows) Err() error                                 { return nil }
 func (*fakeRows) NextResultSet() bool                        { return false }
 
 func (*fakeRows) Columns() ([]string, error) {
-	return []string{dbpackage.FieldID, dbpackage.FieldPkgbase, dbpackage.FieldRepository, dbpackage.FieldMarch}, nil
+	return []string{dbpackage.FieldID, dbpackage.FieldPkgbase, dbpackage.FieldRepository, dbpackage.FieldMarch, dbpackage.FieldPackages}, nil
 }
 
 func (r *fakeRows) Next() bool {
@@ -90,7 +91,15 @@ func (r *fakeRows) Next() bool {
 }
 
 func (r *fakeRows) Scan(dest ...any) error {
-	for i, value := range []any{int64(r.cur.ID), r.cur.Pkgbase, r.cur.Repository.String(), r.cur.March} {
+	packages, err := json.Marshal(r.cur.Packages)
+	if err != nil {
+		return err
+	}
+	for i, value := range []any{int64(r.cur.ID), r.cur.Pkgbase, r.cur.Repository.String(), r.cur.March, packages} {
+		if raw, ok := dest[i].(*[]byte); ok {
+			*raw = packages
+			continue
+		}
 		if err := dest[i].(stdsql.Scanner).Scan(value); err != nil {
 			return err
 		}

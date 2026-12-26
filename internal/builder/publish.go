@@ -141,6 +141,7 @@ func stateDisposition(err error) disposition {
 const (
 	keptReasonUnresolved = "unresolved"
 	keptReasonState      = "state"
+	keptReasonUnchecked  = "unchecked"
 )
 
 // discardPackage removes an artifact and its detached signature.
@@ -182,6 +183,38 @@ type stagedRows struct {
 	rows []*stagedRow
 	// debug holds the debug packages by pkgbase, after which makepkg names them
 	debug map[string][]string
+	// kept counts the files left staged by why they could not be published, so the
+	// gauge distinguishes a pkgname collision from a filesystem problem instead of
+	// pointing at the wrong one
+	kept map[string]int
+	// keptNames holds the reason by pkgname, for the rows the files belong to
+	keptNames map[string]string
+}
+
+func newStagedRows() *stagedRows {
+	return &stagedRows{
+		debug:     make(map[string][]string),
+		kept:      map[string]int{keptReasonUnresolved: 0, keptReasonState: 0, keptReasonUnchecked: 0},
+		keptNames: make(map[string]string),
+	}
+}
+
+// keep records that pkg stays staged because of reason.
+func (s *stagedRows) keep(pkg pkgfile.Package, reason string) {
+	s.kept[reason]++
+	s.keptNames[pkg.Name()] = reason
+}
+
+// keptBack returns a package of dbPkg that was kept, the debug package included,
+// and why. The rest of the row has to wait for it, or a split package would be
+// published in part.
+func (s *stagedRows) keptBack(dbPkg *ent.DBPackage) (name, reason string, ok bool) {
+	for _, name := range append(slices.Clone(dbPkg.Packages), dbPkg.Pkgbase+pkgfile.DebugSuffix) {
+		if reason, ok := s.keptNames[name]; ok {
+			return name, reason, true
+		}
+	}
+	return "", "", false
 }
 
 // add records file under the row of dbPkg and returns that row.
@@ -325,17 +358,14 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 		}
 	}
 
-	staged := &stagedRows{debug: make(map[string][]string)}
-	// kept artifacts by why we could not publish them, so the gauge distinguishes a
-	// pkgname collision from a filesystem problem instead of pointing at the wrong one
-	kept := map[string]int{keptReasonUnresolved: 0, keptReasonState: 0}
+	staged := newStagedRows()
 
 	// deferred so the copy errors below cannot skip it: a partial count on an
 	// aborted cycle beats a stale full one, and the point of the gauge is that it
 	// keeps moving. Every reason is written every cycle, zero included, so a
 	// cleared condition reads as cleared rather than staying at its last value
 	defer func() {
-		for reason, n := range kept {
+		for reason, n := range staged.kept {
 			buildManager.metrics.waitingUnmovable.WithLabelValues(fullRepo, reason).Set(float64(n))
 		}
 	}()
@@ -350,7 +380,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 		isDebug, err := pkg.IsDebug()
 		if ioFault(err) {
 			log.Warningf("[MOVE] cannot read %s, leaving in %s: %v", pkg.Name(), waitingDir, err)
-			kept[keptReasonUnresolved]++
+			staged.keep(pkg, keptReasonUnresolved)
 			continue
 		}
 		if isDebug {
@@ -368,7 +398,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 		if err := addable(pkg); err != nil {
 			if ioFault(err) {
 				log.Warningf("[MOVE] cannot read %s, leaving in %s: %v", filepath.Base(file), waitingDir, err)
-				kept[keptReasonUnresolved]++
+				staged.keep(pkg, keptReasonUnresolved)
 				continue
 			}
 			dbPkg, dbErr := pkg.DBPackageIsolated(ctx, march, repo, db)
@@ -383,10 +413,16 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 				}
 				log.Warningf("[MOVE] deleting orphan package %s, repo-add would reject it: %v", filepath.Base(file), err)
 				discardPackage(file)
-			case dispResolve, dispKeep:
+			case dispResolve:
+				// no row can be told to own it, and as long as it is staged IsBuilt
+				// takes every row that claims its name for built
+				log.Warningf("[MOVE] deleting %s, repo-add would reject it and more than one row claims it: %v",
+					filepath.Base(file), err)
+				discardPackage(file)
+			case dispKeep:
 				log.Warningf("[MOVE] repo-add would reject %s and its row is unknown, leaving in %s: %v",
 					filepath.Base(file), waitingDir, errors.Join(err, dbErr))
-				kept[keptReasonUnresolved]++
+				staged.keep(pkg, keptReasonUnresolved)
 			}
 			continue
 		}
@@ -399,7 +435,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 				dbPkg, err = pkgfile.ResolveOwner(ctx, pkg, march, repo, db)
 				if err != nil {
 					log.Warningf("[MOVE] cannot attribute %s, leaving in %s: %v", pkg.Name(), waitingDir, err)
-					kept[keptReasonUnresolved]++
+					staged.keep(pkg, keptReasonUnresolved)
 					continue
 				}
 			case dispDelete:
@@ -410,7 +446,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			case dispKeep:
 				// a db error or anything else we cannot classify
 				log.Warningf("[MOVE] cannot resolve %s, leaving in %s: %v", pkg.Name(), waitingDir, err)
-				kept[keptReasonUnresolved]++
+				staged.keep(pkg, keptReasonUnresolved)
 				continue
 			case dispPublish:
 				// unreachable: this arm only runs when err != nil
@@ -426,7 +462,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			}
 			log.Warningf("[MOVE] state unreadable for %s->%s, leaving in %s: %v",
 				fullRepo, dbPkg.Pkgbase, waitingDir, err)
-			kept[keptReasonState]++
+			staged.keep(pkg, keptReasonState)
 			continue
 		}
 
@@ -436,7 +472,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			// whether the package still exists upstream, so it never deletes
 			log.Warningf("[MOVE] error parsing state file for %s->%s, leaving in %s: %v",
 				fullRepo, dbPkg.Pkgbase, waitingDir, err)
-			kept[keptReasonState]++
+			staged.keep(pkg, keptReasonState)
 			continue
 		}
 
@@ -458,7 +494,8 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 
 // publishStaged puts the staged rows into repoDir and their debug packages into
 // debugDir, and returns what repo-add has to add. A refused row is discarded and
-// queued again. The first host fault ends it, with everything not refused still
+// queued again, one that gpg reached no verdict on or of which a package was kept
+// back stays staged. The first I/O error ends it, with everything not refused still
 // staged: staged files stay until the repo worker finds the package listed.
 func publishStaged(ctx context.Context, fullRepo string, staged *stagedRows, repoDir, debugDir string,
 ) (toAdd []*ProtoPackage, debugPkgs int, err error) {
@@ -472,11 +509,22 @@ func publishStaged(ctx context.Context, fullRepo string, staged *stagedRows, rep
 	for _, row := range staged.rows {
 		debug := staged.debug[row.dbPkg.Pkgbase]
 		delete(staged.debug, row.dbPkg.Pkgbase)
+		if name, reason, ok := staged.keptBack(row.dbPkg); ok {
+			log.Warningf("[MOVE] %s->%s waits in %s for its package %s", fullRepo, row.dbPkg.Pkgbase, waitingDir, name)
+			staged.kept[reason] += len(row.files) + len(debug)
+			continue
+		}
 		refusal := row.refusal
 		if refusal == "" {
 			dests := destinations(row.files, repoDir)
 			maps.Copy(dests, destinations(debug, debugDir))
-			if refusal, err = publishFiles(dests, row.dbPkg.Pkgbase); err != nil {
+			refusal, err = publishFiles(dests, row.dbPkg.Pkgbase)
+			if errors.Is(err, pkgfile.ErrNoVerdict) {
+				log.Errorf("[MOVE] %s->%s cannot be checked, leaving in %s: %v", fullRepo, row.dbPkg.Pkgbase, waitingDir, err)
+				staged.kept[keptReasonUnchecked] += len(dests)
+				continue
+			}
+			if err != nil {
 				return nil, 0, err
 			}
 		}
@@ -504,6 +552,11 @@ func publishStaged(ctx context.Context, fullRepo string, staged *stagedRows, rep
 	// debug packages whose row has nothing else to publish
 	for base, files := range staged.debug {
 		refusal, err := publishFiles(destinations(files, debugDir), base)
+		if errors.Is(err, pkgfile.ErrNoVerdict) {
+			log.Errorf("[MOVE] %s->%s debug package cannot be checked, leaving in %s: %v", fullRepo, base, waitingDir, err)
+			staged.kept[keptReasonUnchecked] += len(files)
+			continue
+		}
 		if err != nil {
 			return nil, 0, err
 		}
