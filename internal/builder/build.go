@@ -224,7 +224,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 
 	err = p.increasePkgRel(ctx, buildNo)
 	if err != nil {
-		return time.Since(start), fmt.Errorf("error while increasing pkgrel: %w", err)
+		return time.Since(start), p.requeueAfter(ctx, fmt.Errorf("error while increasing pkgrel: %w", err))
 	}
 
 	p.PkgFiles = []string{}
@@ -271,6 +271,8 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 		return time.Since(start), fmt.Errorf("error starting build: %w", err)
 	}
 
+	p.disk.Start(buildFolder, filepath.Join(conf.Basedir.Work, p.level.chrootBase(), chroot))
+
 	finishLog := buildManager.logs.Follow(
 		buildlog.Key{Level: p.level.String(), Repo: p.FullRepo, Pkgbase: p.Pkgbase}, out, progress)
 
@@ -282,6 +284,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 
 	err = cmd.Wait()
 	peakMem := monitor.Stop()
+	peakDisk, minFree := p.disk.Stop()
 	// what a failed isolation setup prints is about the host, not the build
 	finishLog(!networkIsolationEnabled() || cmd.ProcessState.ExitCode() != sandbox.ExitSetupFailed)
 
@@ -343,6 +346,17 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 			return time.Since(start), fmt.Errorf("build killed: %w", cause)
 		}
 
+		// A full disk is usually not the package's fault: ErrorNotEligible keeps the
+		// published build, and the version is tried again. Comes before the LTO check,
+		// because a link that runs out of space matches that too.
+		if minFree < diskFull && buildManager.diskRetries.again(p.sourceKey(), maxDiskRetries) {
+			p.DBPackage.Update().SetStatus(dbpackage.StatusQueued).
+				SetMaxDisk(diskKB(max(peakDisk, diskSize(p.recordedDisk())))).ExecX(ctx)
+			log.Warningf("[P] %s->%s->%s will be built again: the disk was full (%s free, the build used %s)",
+				p.metricRepo(), p.Pkgbase, p.Version, minFree.HumanReadable(), peakDisk.HumanReadable())
+			return time.Since(start), ErrorNotEligible
+		}
+
 		if p.DBPackage.Lto != dbpackage.LtoAutoDisabled && p.DBPackage.Lto != dbpackage.LtoDisabled &&
 			(reLdError.MatchString(out.String()) || reRustLTOError.MatchString(out.String())) {
 			p.DBPackage.Update().SetStatus(dbpackage.StatusQueued).SetSkipReason("non-LTO rebuild").SetLto(dbpackage.LtoAutoDisabled).ExecX(ctx)
@@ -374,6 +388,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 
 	buildManager.isolationFailures.Store(0)
 	buildManager.sourceRetries.forget(p.sourceKey())
+	buildManager.diskRetries.forget(p.sourceKey())
 
 	Rusage, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage)
 	if !ok {
@@ -393,7 +408,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 		cmd = exec.Command("gpg", "--batch", "--detach-sign", file)
 		res, err := cmd.CombinedOutput()
 		if err != nil {
-			return time.Since(start), fmt.Errorf("error while signing artifact: %w (%s)", err, string(res))
+			return time.Since(start), p.requeueAfter(ctx, fmt.Errorf("error while signing artifact: %w (%s)", err, string(res)))
 		}
 	}
 
@@ -404,7 +419,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 
 	staged, err := stageArtifacts(copyFiles, p.level.targetDir(p.FullRepo))
 	if err != nil {
-		return time.Since(start), err
+		return time.Since(start), p.requeueAfter(ctx, err)
 	}
 	p.PkgFiles = append(p.PkgFiles, staged...)
 
@@ -501,6 +516,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 		SetLastVersionBuild(p.Version).
 		SetTagRev(p.State.TagRev).
 		SetMaxRss(peakMem).
+		SetMaxDisk(diskKB(peakDisk)).
 		SetIoOut(Rusage.Oublock).
 		SetIoIn(Rusage.Inblock).
 		SetUTime(Rusage.Utime.Sec).
@@ -514,6 +530,16 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 	updatePkg.ExecX(ctx)
 
 	return time.Since(start), nil
+}
+
+// requeueAfter queues the package again after a step that only fails because of the
+// server, such as a full disk. ErrorNotEligible keeps the published build.
+func (p *ProtoPackage) requeueAfter(ctx context.Context, cause error) error {
+	log.Errorf("[P] %s->%s->%s will be built again: %v", p.metricRepo(), p.Pkgbase, p.Version, cause)
+	if err := p.DBPackage.Update().SetStatus(dbpackage.StatusQueued).Exec(ctx); err != nil {
+		log.Errorf("[P] %s->%s error queueing it again: %v", p.metricRepo(), p.Pkgbase, err)
+	}
+	return fmt.Errorf("%w: %w", ErrorNotEligible, cause)
 }
 
 // recordFailedBuild writes the build log to the log directory and marks the package

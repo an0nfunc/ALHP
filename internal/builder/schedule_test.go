@@ -2,8 +2,12 @@ package builder
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"math"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +15,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/prometheus/client_golang/prometheus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/internal/diskspace"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
@@ -216,6 +221,106 @@ func TestSoloMemory(t *testing.T) { //nolint:paralleltest
 	}
 }
 
+// A build starts only if the disk holds it on top of what the running ones are still
+// going to write.
+func TestFitsDisk(t *testing.T) { //nolint:paralleltest
+	withConf(t)
+
+	gb := func(n int64) *int64 { return new(n * int64(datasize.GB/datasize.KB)) }
+	building := func(peaks ...*int64) (pkgs []*ProtoPackage) {
+		for _, peak := range peaks {
+			pkgs = append(pkgs, &ProtoPackage{maxDisk: peak, disk: new(diskspace.Meter)})
+		}
+		return pkgs
+	}
+
+	tests := []struct {
+		name     string
+		limit    datasize.ByteSize
+		free     datasize.ByteSize
+		building []*ProtoPackage
+		need     *int64
+		want     bool
+	}{
+		{"switched off", 0, datasize.GB, building(gb(40)), gb(40), true},
+		{"nothing running, not enough", 20 * datasize.GB, datasize.GB, nil, gb(40), true},
+		{"just enough", 20 * datasize.GB, 100 * datasize.GB, building(gb(40)), gb(40), true},
+		{"what is running needs the rest", 20 * datasize.GB, 99 * datasize.GB, building(gb(40)), gb(40), false},
+		{"third large build", 20 * datasize.GB, 110 * datasize.GB, building(gb(40), gb(40)), gb(40), false},
+		{"small build next to large ones", 20 * datasize.GB, 110 * datasize.GB, building(gb(40), gb(40)), gb(5), true},
+		{"unmeasured above the limit", 20 * datasize.GB, 20 * datasize.GB, building(nil), nil, true},
+		{"unmeasured below the limit", 20 * datasize.GB, 19 * datasize.GB, building(nil), nil, false},
+	}
+	for _, tt := range tests { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			conf.Build.MinFreeSpace = tt.limit
+			if got := fitsDisk(tt.free, tt.building, tt.need); got != tt.want {
+				t.Errorf("fitsDisk() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// The free space already excludes what a running build wrote, so that must not be set
+// aside again.
+func TestFitsDiskCountsWrittenOnce(t *testing.T) { //nolint:paralleltest
+	withConf(t)
+	conf.Build.MinFreeSpace = datasize.GB
+
+	dir := t.TempDir()
+	object := make([]byte, 6*datasize.MB)
+	rand.Read(object) // so that a compressing filesystem keeps the blocks
+	if err := os.WriteFile(filepath.Join(dir, "object"), object, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	running := &ProtoPackage{maxDisk: new(int64(4 * datasize.MB / datasize.KB)), disk: new(diskspace.Meter)}
+	if fitsDisk(datasize.GB, []*ProtoPackage{running}, nil) {
+		t.Error("fits although the running build has not written anything")
+	}
+	running.disk.Start(dir)
+	running.disk.Stop()
+	if !fitsDisk(datasize.GB, []*ProtoPackage{running}, nil) {
+		t.Errorf("does not fit although the running build has written %s", running.disk.Used())
+	}
+}
+
+func TestRecordedDisk(t *testing.T) {
+	t.Parallel()
+
+	measured, unmeasured := &ent.DBPackage{MaxDisk: new(int64(1))}, new(ent.DBPackage)
+	stable := &ent.DBPackage{MaxDisk: new(int64(2))}
+	for _, tt := range []struct {
+		name string
+		pkg  ProtoPackage
+		want *int64
+	}{
+		{"own", ProtoPackage{DBPackage: measured, stableRow: stable}, measured.MaxDisk},
+		{"from stable", ProtoPackage{DBPackage: unmeasured, stableRow: stable}, stable.MaxDisk},
+		{"never measured", ProtoPackage{DBPackage: unmeasured}, nil},
+	} {
+		if got := tt.pkg.recordedDisk(); got != tt.want {
+			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestFreeSpace(t *testing.T) { //nolint:paralleltest
+	withConf(t)
+	conf.Basedir.Work = t.TempDir()
+
+	if got := freeSpace(); got != math.MaxUint64 {
+		t.Errorf("switched off: %s", got)
+	}
+	conf.Build.MinFreeSpace = datasize.GB
+	if got := freeSpace(); got == 0 || got == math.MaxUint64 {
+		t.Errorf("free space = %s", got)
+	}
+	conf.Basedir.Work = filepath.Join(conf.Basedir.Work, "gone")
+	if got := freeSpace(); got != math.MaxUint64 {
+		t.Errorf("unreadable: %s, want no limit", got)
+	}
+}
+
 func TestMaxBuildMemory(t *testing.T) { //nolint:paralleltest
 	withConf(t)
 	conf.Build.MemoryLimit = 50 * datasize.GB
@@ -337,6 +442,73 @@ func testQueueManager(tracker *cycleTracker) *BuildManager {
 	b := &BuildManager{cycle: tracker, buildingLock: new(sync.RWMutex), buildWG: new(sync.WaitGroup)}
 	b.metrics.queueSize = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "queue", Help: "test"}, []string{"repo", "status"})
 	return b
+}
+
+// Without room for a second build they run one after another instead of not at all.
+func TestBuildQueueWaitsForDisk(t *testing.T) { //nolint:paralleltest
+	huge := new(int64(datasize.EB / datasize.KB))
+	for _, tt := range []struct { //nolint:paralleltest
+		name  string
+		limit datasize.ByteSize
+		peaks [2]*int64
+		want  int
+	}{
+		{"no limit", 0, [2]*int64{huge, huge}, 2},
+		{"room for both", 1, [2]*int64{}, 2},
+		{"limit above the free space", datasize.EB, [2]*int64{}, 1},
+		{"no room for the second", 1, [2]*int64{nil, huge}, 1},
+		{"the first needs all of it", 1, [2]*int64{huge, nil}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			withConf(t)
+			conf.Basedir.Work = t.TempDir()
+			conf.Build.MemoryLimit = 50 * datasize.GB
+			conf.Build.MinFreeSpace = tt.limit
+
+			tracker, _ := newTestCycleTracker()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var (
+				lock          sync.Mutex
+				running, most int
+			)
+			up := clonedBy(t, func(context.Context, string, string, string) error {
+				lock.Lock()
+				running++
+				most = max(most, running)
+				lock.Unlock()
+				defer func() {
+					lock.Lock()
+					running--
+					lock.Unlock()
+				}()
+				// long enough for buildQueue to start the others
+				time.Sleep(300 * time.Millisecond)
+				cancel()
+				return errors.New("interrupted")
+			})
+			queue := make([]*ProtoPackage, len(tt.peaks))
+			for i, peak := range tt.peaks {
+				queue[i] = estimatePkg(fmt.Sprintf("p%d", i), testkit.MarchV3, datasize.GB, time.Hour)
+				queue[i].Version, queue[i].State = verOldRel1, &upstream.StateInfo{TagVer: verOldRel1}
+				queue[i].DBPackage.MaxDisk = peak
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- testQueueManager(tracker).buildQueue(ctx, queue, up, time.Time{}) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("buildQueue did not get through the queue")
+			}
+			if most != tt.want {
+				t.Errorf("%d builds ran side by side, want %d", most, tt.want)
+			}
+		})
+	}
 }
 
 // Without a queueSignal every signal is lost.

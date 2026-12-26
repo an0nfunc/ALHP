@@ -336,6 +336,33 @@ func (_u *DBPackageUpdate) ClearMaxRss() *DBPackageUpdate {
 	return _u
 }
 
+// SetMaxDisk sets the "max_disk" field.
+func (_u *DBPackageUpdate) SetMaxDisk(v int64) *DBPackageUpdate {
+	_u.mutation.ResetMaxDisk()
+	_u.mutation.SetMaxDisk(v)
+	return _u
+}
+
+// SetNillableMaxDisk sets the "max_disk" field if the given value is not nil.
+func (_u *DBPackageUpdate) SetNillableMaxDisk(v *int64) *DBPackageUpdate {
+	if v != nil {
+		_u.SetMaxDisk(*v)
+	}
+	return _u
+}
+
+// AddMaxDisk adds value to the "max_disk" field.
+func (_u *DBPackageUpdate) AddMaxDisk(v int64) *DBPackageUpdate {
+	_u.mutation.AddMaxDisk(v)
+	return _u
+}
+
+// ClearMaxDisk clears the value of the "max_disk" field.
+func (_u *DBPackageUpdate) ClearMaxDisk() *DBPackageUpdate {
+	_u.mutation.ClearMaxDisk()
+	return _u
+}
+
 // SetUTime sets the "u_time" field.
 func (_u *DBPackageUpdate) SetUTime(v int64) *DBPackageUpdate {
 	_u.mutation.ResetUTime()
@@ -695,6 +722,15 @@ func (_u *DBPackageUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.MaxRssCleared() {
 		_spec.ClearField(dbpackage.FieldMaxRss, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.MaxDisk(); ok {
+		_spec.SetField(dbpackage.FieldMaxDisk, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedMaxDisk(); ok {
+		_spec.AddField(dbpackage.FieldMaxDisk, field.TypeInt64, value)
+	}
+	if _u.mutation.MaxDiskCleared() {
+		_spec.ClearField(dbpackage.FieldMaxDisk, field.TypeInt64)
 	}
 	if value, ok := _u.mutation.UTime(); ok {
 		_spec.SetField(dbpackage.FieldUTime, field.TypeInt64, value)
@@ -1089,6 +1125,33 @@ func (_u *DBPackageUpdateOne) ClearMaxRss() *DBPackageUpdateOne {
 	return _u
 }
 
+// SetMaxDisk sets the "max_disk" field.
+func (_u *DBPackageUpdateOne) SetMaxDisk(v int64) *DBPackageUpdateOne {
+	_u.mutation.ResetMaxDisk()
+	_u.mutation.SetMaxDisk(v)
+	return _u
+}
+
+// SetNillableMaxDisk sets the "max_disk" field if the given value is not nil.
+func (_u *DBPackageUpdateOne) SetNillableMaxDisk(v *int64) *DBPackageUpdateOne {
+	if v != nil {
+		_u.SetMaxDisk(*v)
+	}
+	return _u
+}
+
+// AddMaxDisk adds value to the "max_disk" field.
+func (_u *DBPackageUpdateOne) AddMaxDisk(v int64) *DBPackageUpdateOne {
+	_u.mutation.AddMaxDisk(v)
+	return _u
+}
+
+// ClearMaxDisk clears the value of the "max_disk" field.
+func (_u *DBPackageUpdateOne) ClearMaxDisk() *DBPackageUpdateOne {
+	_u.mutation.ClearMaxDisk()
+	return _u
+}
+
 // SetUTime sets the "u_time" field.
 func (_u *DBPackageUpdateOne) SetUTime(v int64) *DBPackageUpdateOne {
 	_u.mutation.ResetUTime()
@@ -1478,6 +1541,15 @@ func (_u *DBPackageUpdateOne) sqlSave(ctx context.Context) (_node *DBPackage, er
 	}
 	if _u.mutation.MaxRssCleared() {
 		_spec.ClearField(dbpackage.FieldMaxRss, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.MaxDisk(); ok {
+		_spec.SetField(dbpackage.FieldMaxDisk, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedMaxDisk(); ok {
+		_spec.AddField(dbpackage.FieldMaxDisk, field.TypeInt64, value)
+	}
+	if _u.mutation.MaxDiskCleared() {
+		_spec.ClearField(dbpackage.FieldMaxDisk, field.TypeInt64)
 	}
 	if value, ok := _u.mutation.UTime(); ok {
 		_spec.SetField(dbpackage.FieldUTime, field.TypeInt64, value)

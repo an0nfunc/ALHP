@@ -54,6 +54,11 @@ build:
   # it, up to this much memory. above that it is skipped.
   # default: memory_limit, so every package over it is skipped
   solo_memory_limit: "24gb"
+  # start another build only if this much disk space stays free in basedir.work once it
+  # and the running builds have written as much as their earlier builds did.
+  # with nothing running, one build starts regardless.
+  # default: 0, which disables this check
+  min_free_space: "20gb"
   # kill a build that produces neither output nor meaningful CPU work for this long.
   # a build that is silent but busy (e.g. a long LTO link) is not affected.
   # accepts any time.ParseDuration string, "0" disables, default: 2h

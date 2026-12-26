@@ -47,6 +47,8 @@ const (
 	FieldDebugSymbols = "debug_symbols"
 	// FieldMaxRss holds the string denoting the max_rss field in the database.
 	FieldMaxRss = "max_rss"
+	// FieldMaxDisk holds the string denoting the max_disk field in the database.
+	FieldMaxDisk = "max_disk"
 	// FieldUTime holds the string denoting the u_time field in the database.
 	FieldUTime = "u_time"
 	// FieldSTime holds the string denoting the s_time field in the database.
@@ -87,6 +89,7 @@ var Columns = []string{
 	FieldLastVerified,
 	FieldDebugSymbols,
 	FieldMaxRss,
+	FieldMaxDisk,
 	FieldUTime,
 	FieldSTime,
 	FieldIoIn,
@@ -316,6 +319,11 @@ func ByDebugSymbols(opts ...sql.OrderTermOption) OrderOption {
 // ByMaxRss orders the results by the max_rss field.
 func ByMaxRss(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldMaxRss, opts...).ToFunc()
+}
+
+// ByMaxDisk orders the results by the max_disk field.
+func ByMaxDisk(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldMaxDisk, opts...).ToFunc()
 }
 
 // ByUTime orders the results by the u_time field.

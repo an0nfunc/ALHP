@@ -226,6 +226,20 @@ func (_c *DBPackageCreate) SetNillableMaxRss(v *int64) *DBPackageCreate {
 	return _c
 }
 
+// SetMaxDisk sets the "max_disk" field.
+func (_c *DBPackageCreate) SetMaxDisk(v int64) *DBPackageCreate {
+	_c.mutation.SetMaxDisk(v)
+	return _c
+}
+
+// SetNillableMaxDisk sets the "max_disk" field if the given value is not nil.
+func (_c *DBPackageCreate) SetNillableMaxDisk(v *int64) *DBPackageCreate {
+	if v != nil {
+		_c.SetMaxDisk(*v)
+	}
+	return _c
+}
+
 // SetUTime sets the "u_time" field.
 func (_c *DBPackageCreate) SetUTime(v int64) *DBPackageCreate {
 	_c.mutation.SetUTime(v)
@@ -524,6 +538,10 @@ func (_c *DBPackageCreate) createSpec() (*DBPackage, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.MaxRss(); ok {
 		_spec.SetField(dbpackage.FieldMaxRss, field.TypeInt64, value)
 		_node.MaxRss = &value
+	}
+	if value, ok := _c.mutation.MaxDisk(); ok {
+		_spec.SetField(dbpackage.FieldMaxDisk, field.TypeInt64, value)
+		_node.MaxDisk = &value
 	}
 	if value, ok := _c.mutation.UTime(); ok {
 		_spec.SetField(dbpackage.FieldUTime, field.TypeInt64, value)

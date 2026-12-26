@@ -114,6 +114,11 @@ func MaxRss(v int64) predicate.DBPackage {
 	return predicate.DBPackage(sql.FieldEQ(FieldMaxRss, v))
 }
 
+// MaxDisk applies equality check predicate on the "max_disk" field. It's identical to MaxDiskEQ.
+func MaxDisk(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldEQ(FieldMaxDisk, v))
+}
+
 // UTime applies equality check predicate on the "u_time" field. It's identical to UTimeEQ.
 func UTime(v int64) predicate.DBPackage {
 	return predicate.DBPackage(sql.FieldEQ(FieldUTime, v))
@@ -1022,6 +1027,56 @@ func MaxRssIsNil() predicate.DBPackage {
 // MaxRssNotNil applies the NotNil predicate on the "max_rss" field.
 func MaxRssNotNil() predicate.DBPackage {
 	return predicate.DBPackage(sql.FieldNotNull(FieldMaxRss))
+}
+
+// MaxDiskEQ applies the EQ predicate on the "max_disk" field.
+func MaxDiskEQ(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldEQ(FieldMaxDisk, v))
+}
+
+// MaxDiskNEQ applies the NEQ predicate on the "max_disk" field.
+func MaxDiskNEQ(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldNEQ(FieldMaxDisk, v))
+}
+
+// MaxDiskIn applies the In predicate on the "max_disk" field.
+func MaxDiskIn(vs ...int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldIn(FieldMaxDisk, vs...))
+}
+
+// MaxDiskNotIn applies the NotIn predicate on the "max_disk" field.
+func MaxDiskNotIn(vs ...int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldNotIn(FieldMaxDisk, vs...))
+}
+
+// MaxDiskGT applies the GT predicate on the "max_disk" field.
+func MaxDiskGT(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldGT(FieldMaxDisk, v))
+}
+
+// MaxDiskGTE applies the GTE predicate on the "max_disk" field.
+func MaxDiskGTE(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldGTE(FieldMaxDisk, v))
+}
+
+// MaxDiskLT applies the LT predicate on the "max_disk" field.
+func MaxDiskLT(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldLT(FieldMaxDisk, v))
+}
+
+// MaxDiskLTE applies the LTE predicate on the "max_disk" field.
+func MaxDiskLTE(v int64) predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldLTE(FieldMaxDisk, v))
+}
+
+// MaxDiskIsNil applies the IsNil predicate on the "max_disk" field.
+func MaxDiskIsNil() predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldIsNull(FieldMaxDisk))
+}
+
+// MaxDiskNotNil applies the NotNil predicate on the "max_disk" field.
+func MaxDiskNotNil() predicate.DBPackage {
+	return predicate.DBPackage(sql.FieldNotNull(FieldMaxDisk))
 }
 
 // UTimeEQ applies the EQ predicate on the "u_time" field.

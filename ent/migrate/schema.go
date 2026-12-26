@@ -28,6 +28,7 @@ var (
 		{Name: "last_verified", Type: field.TypeTime, Nullable: true},
 		{Name: "debug_symbols", Type: field.TypeEnum, Nullable: true, Enums: []string{"available", "unknown", "not_available"}, Default: "unknown"},
 		{Name: "max_rss", Type: field.TypeInt64, Nullable: true},
+		{Name: "max_disk", Type: field.TypeInt64, Nullable: true},
 		{Name: "u_time", Type: field.TypeInt64, Nullable: true},
 		{Name: "s_time", Type: field.TypeInt64, Nullable: true},
 		{Name: "io_in", Type: field.TypeInt64, Nullable: true},

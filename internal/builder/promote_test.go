@@ -192,7 +192,7 @@ func TestHeldDepends(t *testing.T) {
 func TestNewTakeover(t *testing.T) {
 	t.Parallel()
 
-	rss, ioIn, ioOut, uTime, sTime, dur := int64(1), int64(2), int64(3), int64(4), int64(5), int64(6)
+	rss, ioIn, ioOut, uTime, sTime, dur, disk := int64(1), int64(2), int64(3), int64(4), int64(5), int64(6), int64(7)
 	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	tag := "abc123"
 	state := &upstream.StateInfo{Pkgbase: heldBase, PkgVer: heldTag, TagVer: heldTag, TagRev: tag}
@@ -201,13 +201,13 @@ func TestNewTakeover(t *testing.T) {
 	full := &ent.DBPackage{
 		Packages: []string{heldBase, "foo-libs"}, MaxVersionBase: heldTag, BuildNo: 3,
 		Lto: dbpackage.LtoAutoDisabled, LastVersionBuild: "1.0-2.3", BuildTimeStart: start,
-		MaxRss: &rss, IoIn: &ioIn, IoOut: &ioOut, UTime: &uTime, STime: &sTime, BuildDuration: &dur,
+		MaxRss: &rss, MaxDisk: &disk, IoIn: &ioIn, IoOut: &ioOut, UTime: &uTime, STime: &sTime, BuildDuration: &dur,
 	}
 	got := newTakeover(full, state, sonames, true)
 	want := takeover{
 		packages: full.Packages, counter: buildCounter{heldTag, 3}, version: heldTag, tagRev: tag, sonames: sonames, sonamesFiles: true,
 		lto: dbpackage.LtoAutoDisabled, lastVersionBuild: "1.0-2.3", buildTimeStart: start,
-		maxRSS: &rss, ioIn: &ioIn, ioOut: &ioOut, uTime: &uTime, sTime: &sTime, buildDuration: &dur,
+		maxRSS: &rss, maxDisk: &disk, ioIn: &ioIn, ioOut: &ioOut, uTime: &uTime, sTime: &sTime, buildDuration: &dur,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("with statistics: got %+v, want %+v", got, want)

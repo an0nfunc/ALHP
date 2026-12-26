@@ -52,6 +52,8 @@ type DBPackage struct {
 	DebugSymbols dbpackage.DebugSymbols `json:"debug_symbols,omitempty"`
 	// MaxRss holds the value of the "max_rss" field.
 	MaxRss *int64 `json:"max_rss,omitempty"`
+	// MaxDisk holds the value of the "max_disk" field.
+	MaxDisk *int64 `json:"max_disk,omitempty"`
 	// UTime holds the value of the "u_time" field.
 	UTime *int64 `json:"u_time,omitempty"`
 	// STime holds the value of the "s_time" field.
@@ -80,7 +82,7 @@ func (*DBPackage) scanValues(columns []string) ([]any, error) {
 			values[i] = new([]byte)
 		case dbpackage.FieldSonamesFiles:
 			values[i] = new(sql.NullBool)
-		case dbpackage.FieldID, dbpackage.FieldBuildNo, dbpackage.FieldMaxRss, dbpackage.FieldUTime, dbpackage.FieldSTime, dbpackage.FieldIoIn, dbpackage.FieldIoOut, dbpackage.FieldBuildDuration:
+		case dbpackage.FieldID, dbpackage.FieldBuildNo, dbpackage.FieldMaxRss, dbpackage.FieldMaxDisk, dbpackage.FieldUTime, dbpackage.FieldSTime, dbpackage.FieldIoIn, dbpackage.FieldIoOut, dbpackage.FieldBuildDuration:
 			values[i] = new(sql.NullInt64)
 		case dbpackage.FieldPkgbase, dbpackage.FieldStatus, dbpackage.FieldSkipReason, dbpackage.FieldRepository, dbpackage.FieldMarch, dbpackage.FieldVersion, dbpackage.FieldRepoVersion, dbpackage.FieldLto, dbpackage.FieldLastVersionBuild, dbpackage.FieldMaxVersionBase, dbpackage.FieldDebugSymbols, dbpackage.FieldTagRev:
 			values[i] = new(sql.NullString)
@@ -211,6 +213,13 @@ func (_m *DBPackage) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.MaxRss = new(int64)
 				*_m.MaxRss = value.Int64
+			}
+		case dbpackage.FieldMaxDisk:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field max_disk", values[i])
+			} else if value.Valid {
+				_m.MaxDisk = new(int64)
+				*_m.MaxDisk = value.Int64
 			}
 		case dbpackage.FieldUTime:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
@@ -354,6 +363,11 @@ func (_m *DBPackage) String() string {
 	builder.WriteString(", ")
 	if v := _m.MaxRss; v != nil {
 		builder.WriteString("max_rss=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.MaxDisk; v != nil {
+		builder.WriteString("max_disk=")
 		builder.WriteString(fmt.Sprintf("%v", *v))
 	}
 	builder.WriteString(", ")

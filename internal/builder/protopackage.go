@@ -15,6 +15,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/internal/diskspace"
 	"somegit.dev/ALHP/ALHP.GO/internal/glob"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
@@ -85,6 +86,10 @@ type ProtoPackage struct {
 	// needs the peak of every in-flight build, but build() reassigns DBPackage as
 	// it goes, so reading it there would race.
 	maxRSS *int64
+	// maxDisk is recordedDisk, snapshotted together with maxRSS.
+	maxDisk *int64
+	// disk measures the running build. Set when the package was admitted.
+	disk *diskspace.Meter
 	// stagedFile is the waiting dir file PkgFiles was copied from. Set only on
 	// what movePackagesLive queues, one file per package.
 	stagedFile string
@@ -254,10 +259,10 @@ func (p *ProtoPackage) toDBPackage(ctx context.Context, create bool) error {
 			SetPkgbase(p.Pkgbase).
 			SetMarch(p.March).
 			SetRepository(p.Repo)
-		// a new level row inherits the peak memory stable recorded, so the
-		// scheduler can budget it
+		// a new level row inherits the peaks stable recorded, so the scheduler can
+		// budget it
 		if p.stableRow != nil {
-			newRow.SetNillableMaxRss(p.stableRow.MaxRss)
+			newRow.SetNillableMaxRss(p.stableRow.MaxRss).SetNillableMaxDisk(p.stableRow.MaxDisk)
 		}
 		dbPkg, err = newRow.Save(ctx)
 		if err != nil {
@@ -297,8 +302,8 @@ func (p *ProtoPackage) metricRepo() string {
 }
 
 // sourceKey names one upstream version of the package in one repo for the count
-// of its failed source downloads. From the srcinfo, because p.Version carries a
-// new build number on every attempt and would never reach the limit.
+// of its retries. From the srcinfo, because p.Version carries a new build number
+// on every attempt and would never reach the limit.
 func (p *ProtoPackage) sourceKey() string {
 	return p.metricRepo() + "/" + p.Pkgbase + "/" + pkgver.Construct(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
 }

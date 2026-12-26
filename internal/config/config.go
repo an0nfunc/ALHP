@@ -26,6 +26,9 @@ type Conf struct {
 		// SoloMemoryLimit lets a package over MemoryLimit build, with nothing next to
 		// it, up to this peak. Below MemoryLimit, or unset, it has no effect.
 		SoloMemoryLimit datasize.ByteSize `yaml:"solo_memory_limit"`
+		// MinFreeSpace is how much must stay free on the work dir's filesystem for
+		// another build to start next to running ones. 0 disables the check.
+		MinFreeSpace datasize.ByteSize `yaml:"min_free_space"`
 		// StallTimeout is how long a build may produce neither output nor CPU work
 		// before it is killed. time.ParseDuration string, "0" disables.
 		StallTimeout string `yaml:"stall_timeout"`

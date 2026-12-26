@@ -53,6 +53,8 @@ type DBPackageMutation struct {
 	debug_symbols      *dbpackage.DebugSymbols
 	max_rss            *int64
 	addmax_rss         *int64
+	max_disk           *int64
+	addmax_disk        *int64
 	u_time             *int64
 	addu_time          *int64
 	s_time             *int64
@@ -1023,6 +1025,76 @@ func (m *DBPackageMutation) ResetMaxRss() {
 	delete(m.clearedFields, dbpackage.FieldMaxRss)
 }
 
+// SetMaxDisk sets the "max_disk" field.
+func (m *DBPackageMutation) SetMaxDisk(i int64) {
+	m.max_disk = &i
+	m.addmax_disk = nil
+}
+
+// MaxDisk returns the value of the "max_disk" field in the mutation.
+func (m *DBPackageMutation) MaxDisk() (r int64, exists bool) {
+	v := m.max_disk
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldMaxDisk returns the old "max_disk" field's value of the DBPackage entity.
+// If the DBPackage object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *DBPackageMutation) OldMaxDisk(ctx context.Context) (v *int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldMaxDisk is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldMaxDisk requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldMaxDisk: %w", err)
+	}
+	return oldValue.MaxDisk, nil
+}
+
+// AddMaxDisk adds i to the "max_disk" field.
+func (m *DBPackageMutation) AddMaxDisk(i int64) {
+	if m.addmax_disk != nil {
+		*m.addmax_disk += i
+	} else {
+		m.addmax_disk = &i
+	}
+}
+
+// AddedMaxDisk returns the value that was added to the "max_disk" field in this mutation.
+func (m *DBPackageMutation) AddedMaxDisk() (r int64, exists bool) {
+	v := m.addmax_disk
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearMaxDisk clears the value of the "max_disk" field.
+func (m *DBPackageMutation) ClearMaxDisk() {
+	m.max_disk = nil
+	m.addmax_disk = nil
+	m.clearedFields[dbpackage.FieldMaxDisk] = struct{}{}
+}
+
+// MaxDiskCleared returns if the "max_disk" field was cleared in this mutation.
+func (m *DBPackageMutation) MaxDiskCleared() bool {
+	_, ok := m.clearedFields[dbpackage.FieldMaxDisk]
+	return ok
+}
+
+// ResetMaxDisk resets all changes to the "max_disk" field.
+func (m *DBPackageMutation) ResetMaxDisk() {
+	m.max_disk = nil
+	m.addmax_disk = nil
+	delete(m.clearedFields, dbpackage.FieldMaxDisk)
+}
+
 // SetUTime sets the "u_time" field.
 func (m *DBPackageMutation) SetUTime(i int64) {
 	m.u_time = &i
@@ -1557,7 +1629,7 @@ func (m *DBPackageMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *DBPackageMutation) Fields() []string {
-	fields := make([]string, 0, 25)
+	fields := make([]string, 0, 26)
 	if m.pkgbase != nil {
 		fields = append(fields, dbpackage.FieldPkgbase)
 	}
@@ -1608,6 +1680,9 @@ func (m *DBPackageMutation) Fields() []string {
 	}
 	if m.max_rss != nil {
 		fields = append(fields, dbpackage.FieldMaxRss)
+	}
+	if m.max_disk != nil {
+		fields = append(fields, dbpackage.FieldMaxDisk)
 	}
 	if m.u_time != nil {
 		fields = append(fields, dbpackage.FieldUTime)
@@ -1675,6 +1750,8 @@ func (m *DBPackageMutation) Field(name string) (ent.Value, bool) {
 		return m.DebugSymbols()
 	case dbpackage.FieldMaxRss:
 		return m.MaxRss()
+	case dbpackage.FieldMaxDisk:
+		return m.MaxDisk()
 	case dbpackage.FieldUTime:
 		return m.UTime()
 	case dbpackage.FieldSTime:
@@ -1734,6 +1811,8 @@ func (m *DBPackageMutation) OldField(ctx context.Context, name string) (ent.Valu
 		return m.OldDebugSymbols(ctx)
 	case dbpackage.FieldMaxRss:
 		return m.OldMaxRss(ctx)
+	case dbpackage.FieldMaxDisk:
+		return m.OldMaxDisk(ctx)
 	case dbpackage.FieldUTime:
 		return m.OldUTime(ctx)
 	case dbpackage.FieldSTime:
@@ -1878,6 +1957,13 @@ func (m *DBPackageMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetMaxRss(v)
 		return nil
+	case dbpackage.FieldMaxDisk:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetMaxDisk(v)
+		return nil
 	case dbpackage.FieldUTime:
 		v, ok := value.(int64)
 		if !ok {
@@ -1948,6 +2034,9 @@ func (m *DBPackageMutation) AddedFields() []string {
 	if m.addmax_rss != nil {
 		fields = append(fields, dbpackage.FieldMaxRss)
 	}
+	if m.addmax_disk != nil {
+		fields = append(fields, dbpackage.FieldMaxDisk)
+	}
 	if m.addu_time != nil {
 		fields = append(fields, dbpackage.FieldUTime)
 	}
@@ -1975,6 +2064,8 @@ func (m *DBPackageMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedBuildNo()
 	case dbpackage.FieldMaxRss:
 		return m.AddedMaxRss()
+	case dbpackage.FieldMaxDisk:
+		return m.AddedMaxDisk()
 	case dbpackage.FieldUTime:
 		return m.AddedUTime()
 	case dbpackage.FieldSTime:
@@ -2007,6 +2098,13 @@ func (m *DBPackageMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddMaxRss(v)
+		return nil
+	case dbpackage.FieldMaxDisk:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddMaxDisk(v)
 		return nil
 	case dbpackage.FieldUTime:
 		v, ok := value.(int64)
@@ -2093,6 +2191,9 @@ func (m *DBPackageMutation) ClearedFields() []string {
 	if m.FieldCleared(dbpackage.FieldMaxRss) {
 		fields = append(fields, dbpackage.FieldMaxRss)
 	}
+	if m.FieldCleared(dbpackage.FieldMaxDisk) {
+		fields = append(fields, dbpackage.FieldMaxDisk)
+	}
 	if m.FieldCleared(dbpackage.FieldUTime) {
 		fields = append(fields, dbpackage.FieldUTime)
 	}
@@ -2169,6 +2270,9 @@ func (m *DBPackageMutation) ClearField(name string) error {
 		return nil
 	case dbpackage.FieldMaxRss:
 		m.ClearMaxRss()
+		return nil
+	case dbpackage.FieldMaxDisk:
+		m.ClearMaxDisk()
 		return nil
 	case dbpackage.FieldUTime:
 		m.ClearUTime()
@@ -2249,6 +2353,9 @@ func (m *DBPackageMutation) ResetField(name string) error {
 		return nil
 	case dbpackage.FieldMaxRss:
 		m.ResetMaxRss()
+		return nil
+	case dbpackage.FieldMaxDisk:
+		m.ResetMaxDisk()
 		return nil
 	case dbpackage.FieldUTime:
 		m.ResetUTime()

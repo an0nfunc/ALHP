@@ -42,6 +42,10 @@ func (DBPackage) Fields() []ent.Field {
 		field.Time("last_verified").Optional(),
 		field.Enum("debug_symbols").Values("available", "unknown", "not_available").Default("unknown").Optional(),
 		field.Int64("max_rss").Optional().Nillable(),
+		// Peak disk use of the last successful build in kB, raised when a later one runs
+		// out of space. Unlike max_rss it is kept when a build fails, so that the next
+		// one can be planned for.
+		field.Int64("max_disk").Optional().Nillable(),
 		field.Int64("u_time").Optional().Nillable(),
 		field.Int64("s_time").Optional().Nillable(),
 		field.Int64("io_in").Optional().Nillable(),

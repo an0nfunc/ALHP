@@ -157,6 +157,7 @@ type takeover struct {
 	lastVersionBuild string
 	buildTimeStart   time.Time
 	maxRSS           *int64
+	maxDisk          *int64
 	ioIn             *int64
 	ioOut            *int64
 	uTime            *int64
@@ -179,6 +180,7 @@ func newTakeover(held *ent.DBPackage, state *upstream.StateInfo, sonames []strin
 		lastVersionBuild: held.LastVersionBuild,
 		buildTimeStart:   held.BuildTimeStart,
 		maxRSS:           held.MaxRss,
+		maxDisk:          held.MaxDisk,
 		ioIn:             held.IoIn,
 		ioOut:            held.IoOut,
 		uTime:            held.UTime,
@@ -383,6 +385,7 @@ func (b *BuildManager) promote(ctx context.Context, pkg *ProtoPackage, held held
 				SetLastVersionBuild(t.lastVersionBuild).
 				SetBuildTimeStart(t.buildTimeStart).
 				SetNillableMaxRss(t.maxRSS).
+				SetNillableMaxDisk(t.maxDisk).
 				SetNillableIoIn(t.ioIn).
 				SetNillableIoOut(t.ioOut).
 				SetNillableUTime(t.uTime).

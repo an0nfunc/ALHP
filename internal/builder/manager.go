@@ -84,6 +84,7 @@ type BuildManager struct {
 	// fresh checkout from gitlab.archlinux.org before failing at the same place.
 	isolationFailures atomic.Int64
 	sourceRetries     retryCounter
+	diskRetries       retryCounter
 	cycle             *cycleTracker
 	logs              buildlog.Logs
 	metrics           struct {

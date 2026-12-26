@@ -3,11 +3,13 @@ package builder
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"time"
 
 	"github.com/c2h5oh/datasize"
 	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/internal/diskspace"
 	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
@@ -21,6 +23,14 @@ const maxIsolationFailures = 5
 // maxSourceRetries is how often one version is built again after makepkg could
 // not fetch a source, before the failure is recorded like any other.
 const maxSourceRetries = 3
+
+// maxDiskRetries is how often one version is built again after the disk was full.
+// Limited, since a large package can fill it on its own.
+const maxDiskRetries = 3
+
+// diskFull is the free space below which a failing build is blamed on the disk.
+// Above zero, since the last writes fail before a sample sees nothing left.
+const diskFull = datasize.GB
 
 // retryCounter counts failures per key. In memory only: a restart grants every
 // key its retries again, which costs less than a database column for a rare
@@ -96,6 +106,7 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 		unknownBuilds bool
 		queueNoMatch  bool
 		isolationWait bool
+		diskWait      bool
 	)
 
 	b.isolationFailures.Store(0)
@@ -159,6 +170,7 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 		if !queueNoMatch && canAdmit(pkgList2MaxMem(b.building), len(b.building), unknownBuilds) {
 			queueNoMatch = true
 			b.buildingLock.RUnlock()
+			free, heldBack := freeSpace(), false
 			for _, pkg := range queue {
 				// check if package is already build
 				doneQLock.RLock()
@@ -220,6 +232,18 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 					b.buildingLock.RUnlock()
 				}
 
+				b.buildingLock.RLock()
+				fits := fitsDisk(free, b.building, pkg.recordedDisk())
+				b.buildingLock.RUnlock()
+				if !fits {
+					if !diskWait && !heldBack {
+						log.Infof("[Q] %s free, not enough to start %s->%s next to the running builds",
+							free.HumanReadable(), pkg.metricRepo(), pkg.Pkgbase)
+					}
+					heldBack = true
+					continue
+				}
+
 				if !admit(time.Now(), deadline) {
 					break
 				}
@@ -236,7 +260,8 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 				}
 				// snapshot under the same lock that publishes the package, so the
 				// scheduler never reads DBPackage while build() reassigns it
-				pkg.maxRSS = pkg.DBPackage.MaxRss
+				pkg.maxRSS, pkg.maxDisk = pkg.DBPackage.MaxRss, pkg.recordedDisk()
+				pkg.disk = new(diskspace.Meter)
 				b.building = append(b.building, pkg)
 				estimate.start(pkg, time.Now())
 				b.buildWG.Add(1)
@@ -295,6 +320,7 @@ func (b *BuildManager) buildQueue(ctx context.Context, queue []*ProtoPackage, up
 					}
 				}(pkg)
 			}
+			diskWait = heldBack
 		} else {
 			log.Debugf("[Q] memory/build limit reached, waiting for package to finish...")
 			b.buildingLock.RUnlock()
@@ -361,4 +387,59 @@ func canAdmit(load datasize.ByteSize, building int, unknownBuilds bool) bool {
 // builds.
 func fitsMemory(load datasize.ByteSize, building int, peak datasize.ByteSize) bool {
 	return building == 0 || load+peak <= conf.Build.MemoryLimit
+}
+
+// freeSpace returns what is left for builds. An error reads as unlimited, so that it
+// does not stop the queue.
+func freeSpace() datasize.ByteSize {
+	if conf.Build.MinFreeSpace == 0 {
+		return math.MaxUint64
+	}
+	free, err := diskspace.Free(conf.Basedir.Work)
+	if err != nil {
+		log.Warningf("[Q] %v", err)
+		return math.MaxUint64
+	}
+	return free
+}
+
+// fitsDisk reports whether a build that needs maxDisk kB may start next to the running
+// ones and leave min_free_space free. free still includes what the running ones are going
+// to write. A build nobody has measured counts as nothing. With nothing running every
+// build fits, since waiting would not free anything.
+//
+// Callers must hold buildingLock.
+func fitsDisk(free datasize.ByteSize, building []*ProtoPackage, maxDisk *int64) bool {
+	if conf.Build.MinFreeSpace == 0 || len(building) == 0 {
+		return true
+	}
+	need := conf.Build.MinFreeSpace + diskSize(maxDisk)
+	for _, pkg := range building {
+		if peak, used := diskSize(pkg.maxDisk), pkg.disk.Used(); peak > used {
+			need += peak - used
+		}
+	}
+	return free >= need
+}
+
+// recordedDisk returns the max_disk to plan a build with. A pre-build that was never
+// measured falls back to the stable row.
+func (p *ProtoPackage) recordedDisk() *int64 {
+	if p.DBPackage.MaxDisk == nil && p.stableRow != nil {
+		return p.stableRow.MaxDisk
+	}
+	return p.DBPackage.MaxDisk
+}
+
+// diskSize converts the kB of a max_disk column.
+func diskSize(maxDisk *int64) datasize.ByteSize {
+	if maxDisk == nil {
+		return 0
+	}
+	return datasize.ByteSize(*maxDisk) * datasize.KB //nolint:gosec
+}
+
+// diskKB converts to the kB of a max_disk column.
+func diskKB(size datasize.ByteSize) int64 {
+	return int64(size / datasize.KB) //nolint:gosec
 }
