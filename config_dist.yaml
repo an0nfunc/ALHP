@@ -11,6 +11,7 @@ max_clone_retries: 100
 # the first one signs, all of them are accepted when signatures are checked. for a key
 # change, put the new key first and keep the old one until nothing signed with it is
 # published any more. read at startup only.
+# all of them have to be in the keyring, the first one with its secret key.
 # default: the only secret key in the keyring; startup fails if there is none or several
 #signing_keys:
 #  - "0123456789ABCDEF0123456789ABCDEF01234567"

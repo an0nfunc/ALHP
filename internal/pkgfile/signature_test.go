@@ -36,14 +36,16 @@ func TestLoadSigningKeys(t *testing.T) { //nolint:paralleltest
 		t.Errorf("two secret keys: got %v, want an error naming signing_keys", err)
 	}
 
-	old := strings.Repeat("A", 40)
+	old := testkit.NewKey(t, "old", "never")
+	testkit.GPG(t, "--yes", "--delete-secret-keys", old)
 	if err := LoadSigningKeys([]string{strings.ToLower(second), old}); err != nil || SigningKey() != second ||
 		!slices.Equal(signingKeys, []string{second, old}) {
 		t.Errorf("configured: got %v, %v, want %s and %s", signingKeys, err, second, old)
 	}
-	for _, bad := range []string{second[24:], old} {
-		if err := LoadSigningKeys([]string{bad}); err == nil {
-			t.Errorf("%s accepted as the key to sign with", bad)
+	absent := strings.Repeat("A", 40)
+	for _, bad := range [][]string{{second[24:]}, {absent}, {second, absent}, {old, second}} {
+		if err := LoadSigningKeys(bad); err == nil {
+			t.Errorf("accepted %v", bad)
 		}
 	}
 }
@@ -104,6 +106,11 @@ func TestHasValidSignature(t *testing.T) { //nolint:paralleltest
 		{name: "another key", prepare: sign(stranger)},
 		{name: "ours and another key", prepare: sign(ours, "--local-user", stranger)},
 		{name: "expired key", prepare: sign(expired, past...)},
+		{name: "expired key that signs", prepare: func(t *testing.T, path string) {
+			t.Helper()
+			withSigningKeys(t, expired, ours)
+			sign(expired, past...)(t, path)
+		}, wantErr: true},
 		{name: "expired signature", prepare: sign(ours, append([]string{"--default-sig-expire", "1d"}, past...)...)},
 		{name: "revoked key", prepare: func(t *testing.T, path string) {
 			t.Helper()

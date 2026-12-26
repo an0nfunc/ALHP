@@ -24,7 +24,7 @@ var errNoSigningKeys = errors.New("no signing keys loaded")
 // signing_keys or, without it, from the only secret key in the keyring. Several
 // secret keys are refused: gpg would pick one of them on its own.
 func LoadSigningKeys(configured []string) error {
-	secret, err := secretKeys()
+	secret, err := primaryKeys("--list-secret-keys", "sec")
 	if err != nil {
 		return err
 	}
@@ -36,17 +36,25 @@ func LoadSigningKeys(configured []string) error {
 		return nil
 	}
 
+	public, err := primaryKeys("--list-keys", "pub")
+	if err != nil {
+		return err
+	}
 	keys := make([]string, 0, len(configured))
 	for _, key := range configured {
 		key = strings.ToUpper(key)
 		if !fingerprint.MatchString(key) {
 			return fmt.Errorf("signing_keys: %q is not a full fingerprint (40 hex digits)", key)
 		}
+		// a mistyped key or a subkey would have every package signed with the key
+		// that was meant count as signed by a stranger
+		if !slices.Contains(public, key) {
+			return fmt.Errorf("signing_keys: %s is not the primary fingerprint of a key in the keyring", key)
+		}
 		keys = append(keys, key)
 	}
-	// a mistyped key would have every published package count as signed by a stranger
 	if !slices.Contains(secret, keys[0]) {
-		return fmt.Errorf("signing_keys: %s is not the primary fingerprint of a secret key in the keyring", keys[0])
+		return fmt.Errorf("signing_keys: the keyring has no secret key for %s, the first one has to sign", keys[0])
 	}
 	signingKeys = keys
 	return nil
@@ -60,14 +68,15 @@ func SigningKey() string {
 	return signingKeys[0]
 }
 
-// secretKeys lists the primary fingerprints of all secret keys in the keyring.
-func secretKeys() ([]string, error) {
+// primaryKeys returns the primary fingerprints gpg prints for list, in whose
+// output a line of type record starts every key.
+func primaryKeys(list, record string) ([]string, error) {
 	var stderr bytes.Buffer
-	cmd := exec.Command("gpg", "--batch", "--with-colons", "--list-secret-keys")
+	cmd := exec.Command("gpg", "--batch", "--with-colons", list)
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("error listing secret keys: %w (%s)", err, stderr.String())
+		return nil, fmt.Errorf("error reading the keyring with %s: %w (%s)", list, err, stderr.String())
 	}
 
 	var keys []string
@@ -75,10 +84,10 @@ func secretKeys() ([]string, error) {
 	for line := range strings.SplitSeq(string(out), "\n") {
 		fields := strings.Split(line, ":")
 		switch {
-		case fields[0] == "sec":
+		case fields[0] == record:
 			primary = true
 		case fields[0] == "fpr" && primary && len(fields) > 9:
-			// the first fpr after sec is the primary key's, later ones are subkeys'
+			// the first fpr after it is the primary key's, later ones are subkeys'
 			keys = append(keys, fields[9])
 			primary = false
 		}
@@ -149,22 +158,25 @@ func (pkg Package) HasValidSignature() (bool, error) {
 
 	valid, decided := verdict(stdout.String(), signingKeys)
 	if !decided {
-		return false, fmt.Errorf("no verdict on the signature of %s: %w (%s)", string(pkg), errors.Join(errNoVerdict, runErr), stderr.String())
+		return false, fmt.Errorf("no verdict on the signature of %s: %w (%s)", string(pkg), errors.Join(ErrNoVerdict, runErr), stderr.String())
 	}
 	return valid, nil
 }
 
-var errNoVerdict = errors.New("gpg could not check it")
+// ErrNoVerdict reports that gpg could not tell whether a signature is valid.
+var ErrNoVerdict = errors.New("gpg could not check it")
 
 // verdict reads gpg's status lines. The exit code is not used: gpg exits 2 for a
 // broken signature and for a full disk alike, and 0 for an expired key.
 //
 // Signatures made with a now-expired key (EXPKEYSIG) or with an expired
-// signature timestamp (EXPSIG) are invalid. KEYEXPIRED is intentionally not
-// matched because GnuPG may emit it for unrelated expired keys in the keyring, not
-// just the signing key of this signature.
+// signature timestamp (EXPSIG) are invalid. Only when it is the first accepted
+// key, the one that signs, is there no verdict: extending it makes its signatures
+// good again, and until then a new build would be signed no better. KEYEXPIRED is
+// intentionally not matched because GnuPG may emit it for unrelated expired keys
+// in the keyring, not just the signing key of this signature.
 func verdict(status string, accepted []string) (valid, decided bool) {
-	good, ours := false, false
+	good, ours, expired := false, false, false
 	for line := range strings.SplitSeq(status, "\n") {
 		line, ok := strings.CutPrefix(line, "[GNUPG:] ")
 		if !ok {
@@ -176,19 +188,25 @@ func verdict(status string, accepted []string) (valid, decided bool) {
 		}
 		switch fields[0] {
 		// NODATA: the file holds no detached signature
-		case "BADSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NODATA":
+		case "BADSIG", "EXPSIG", "REVKEYSIG", "NODATA":
 			return false, true
 		case "ERRSIG":
 			return false, false
 		case "GOODSIG":
-			good = true
+			good, expired = true, false
+		case "EXPKEYSIG":
+			expired = true
 		case "VALIDSIG":
 			// the last field is the primary key's fingerprint
-			if !slices.Contains(accepted, fields[len(fields)-1]) {
+			key := fields[len(fields)-1]
+			if expired {
+				return false, key != accepted[0]
+			}
+			if !slices.Contains(accepted, key) {
 				return false, true
 			}
 			ours = true
 		}
 	}
-	return good && ours, good && ours
+	return good && ours, good && ours && !expired
 }
