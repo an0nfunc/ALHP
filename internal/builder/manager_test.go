@@ -2,11 +2,16 @@ package builder
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
@@ -144,5 +149,111 @@ func TestResetStateRepoDropsUntracked(t *testing.T) { //nolint:paralleltest
 	}
 	if got, err := os.ReadFile(written); err != nil || string(got) != want {
 		t.Errorf("%s after the pull = %q, %v, want %q", testkit.LibpngFile, got, err, want)
+	}
+}
+
+// failingPulls puts a git on PATH whose first n pulls write into the checkout and
+// then fail. The returned function counts the pulls so far.
+func failingPulls(t *testing.T, n int) (pulls func() int) {
+	t.Helper()
+
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	stub := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = pull ] && echo pull >> '%[1]s' && [ "$(wc -l < '%[1]s')" -le %[2]d ]; then
+  echo half > README.md
+  echo half > new
+  : > .git/index.lock
+  exit 1
+fi
+exec '%[3]s' "$@"
+`, calls, n, git)
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(stub), 0o755); err != nil { //nolint:gosec
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	return func() int {
+		raw, err := os.ReadFile(calls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(string(raw), "\n")
+	}
+}
+
+// TestUpdateStateRepo covers pulls that die halfway: one is made up for by the next
+// attempt, and if all fail the cycle gets the last complete state.
+// not parallel: testkit.IsolateGit sets the environment
+func TestUpdateStateRepo(t *testing.T) { //nolint:paralleltest
+	for _, tt := range []struct { //nolint:paralleltest
+		name      string
+		failures  int
+		wait      time.Duration
+		shutdown  bool
+		wantPulls int
+		wantNew   bool
+		wantGauge float64
+	}{
+		{"works", 0, time.Millisecond, false, 1, true, 0},
+		{"fails once", 1, time.Millisecond, false, 2, true, 0},
+		{"fails every time", 3, time.Millisecond, false, 3, false, 1},
+		{"shutdown while waiting", 3, time.Hour, true, 1, false, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testkit.IsolateGit(t)
+
+			src := testkit.NewStateRepo(t, shallowBoundary())
+			dir := filepath.Join(t.TempDir(), stateDir)
+			if res, err := upstream.GitCommand(t.Context(), "", "clone", "--depth=1", "file://"+src.Dir, dir).CombinedOutput(); err != nil {
+				t.Fatalf("clone: %v: %s", err, res)
+			}
+			src.Commit(testkit.AuthorBob, time.Now(), map[string]string{testkit.LibpngFile: testkit.StateLine(testkit.Libpng, testkit.LibpngV1)})
+			pulls := failingPulls(t, tt.failures)
+
+			b := &BuildManager{}
+			b.metrics.statePullFailed = prometheus.NewGauge(prometheus.GaugeOpts{Name: "pull_failed", Help: "test"})
+			// the opposite of the result, so a gauge left alone shows
+			b.metrics.statePullFailed.Set(1 - tt.wantGauge)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.shutdown {
+				// long enough for the first pull to fail
+				time.AfterFunc(time.Second, cancel)
+			}
+			done := make(chan error, 1)
+			go func() { done <- b.updateStateRepo(ctx, dir, tt.wait) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("updateStateRepo: %v", err)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("updateStateRepo still waits")
+			}
+
+			if n := pulls(); n != tt.wantPulls {
+				t.Errorf("pulled %d times, want %d", n, tt.wantPulls)
+			}
+			if got := testutil.ToFloat64(b.metrics.statePullFailed); got != tt.wantGauge {
+				t.Errorf("gauge = %v, want %v", got, tt.wantGauge)
+			}
+			if _, err := os.Stat(filepath.Join(dir, testkit.LibpngFile)); (err == nil) != tt.wantNew {
+				t.Errorf("new state file: %v, want it there: %t", err, tt.wantNew)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, "README.md")); err != nil || string(got) != "state.git\n" {
+				t.Errorf("README.md = %q, %v", got, err)
+			}
+			for _, left := range []string{"new", ".git/index.lock"} {
+				if _, err := os.Stat(filepath.Join(dir, left)); !os.IsNotExist(err) {
+					t.Errorf("a failed pull left %s behind: %v", left, err)
+				}
+			}
+		})
 	}
 }

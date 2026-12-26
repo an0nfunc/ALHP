@@ -38,6 +38,13 @@ const buildShutdownTimeout = 60 * time.Second
 // stays unbounded, since a deadline there would turn a hang into a Fatalf.
 const stateRepoPullTimeout = 5 * time.Minute
 
+// A cycle can take more than a day, so a pull that fails is tried again before the
+// cycle goes on with the last state.
+const (
+	stateRepoPullRetries = 2
+	stateRepoPullWait    = 30 * time.Second
+)
+
 type BuildManager struct {
 	repoPurge    map[string]chan []*ProtoPackage
 	repoAdd      map[string]chan repoAddRequest
@@ -105,6 +112,7 @@ type BuildManager struct {
 		prebuildPromoted      *prometheus.CounterVec
 		prebuildDropped       *prometheus.CounterVec
 		sonameFileIndex       *prometheus.GaugeVec
+		statePullFailed       prometheus.Gauge
 	}
 }
 
@@ -268,6 +276,39 @@ func resetStateRepo(ctx context.Context, dir string) error {
 	return nil
 }
 
+// updateStateRepo updates the state repo checkout in dir, trying a failed pull
+// again after wait. If no pull works, that is no error: the cycle goes on with the
+// last state. An error means that state could not be restored.
+func (b *BuildManager) updateStateRepo(ctx context.Context, dir string, wait time.Duration) error {
+	// a shutdown can end a pull, and the checkout has to be restored after that too
+	resetCtx := context.WithoutCancel(ctx)
+	err := retry.Do(ctx, retry.WithMaxRetries(stateRepoPullRetries, retry.NewConstant(wait)), func(ctx context.Context) error {
+		if err := resetStateRepo(resetCtx, dir); err != nil {
+			return err
+		}
+
+		pullCtx, cancel := context.WithTimeout(ctx, stateRepoPullTimeout)
+		defer cancel()
+		res, err := upstream.GitCommand(pullCtx, dir, "pull").CombinedOutput()
+		log.Debug(string(res))
+		if err != nil {
+			log.Warningf("failed to update state repo: %v", err)
+			return retry.RetryableError(err)
+		}
+		return nil
+	})
+	if err == nil {
+		b.metrics.statePullFailed.Set(0)
+		return nil
+	}
+
+	log.Warningf("state repo not updated, going on with the last state: %v", err)
+	b.metrics.statePullFailed.Set(1)
+	// housekeeping and the queue read the checkout next, and a killed pull leaves it
+	// half updated
+	return resetStateRepo(resetCtx, dir)
+}
+
 func (b *BuildManager) syncWorker(ctx context.Context) error {
 	err := os.MkdirAll(conf.Basedir.Work, 0o755)
 	if err != nil {
@@ -284,18 +325,10 @@ func (b *BuildManager) syncWorker(ctx context.Context) error {
 			if err != nil {
 				log.Fatalf("error cloning state repo: %v", err)
 			}
+			b.metrics.statePullFailed.Set(0)
 		} else if err == nil {
-			if err := resetStateRepo(ctx, gitPath); err != nil {
+			if err := b.updateStateRepo(ctx, gitPath, stateRepoPullWait); err != nil {
 				log.Fatalf("error reseting state repo: %v", err)
-			}
-
-			pullCtx, cancel := context.WithTimeout(ctx, stateRepoPullTimeout)
-			cmd := upstream.GitCommand(pullCtx, gitPath, "pull")
-			res, err := cmd.CombinedOutput()
-			cancel()
-			log.Debug(string(res))
-			if err != nil {
-				log.Warningf("failed to update state repo: %v", err)
 			}
 		}
 

@@ -144,6 +144,11 @@ func (b *BuildManager) setupMetrics(port uint32) {
 		Help: "1 if the soname index of a sync handle includes the sync file lists, 0 if it is provides-only",
 	}, []string{"handle"})
 
+	b.metrics.statePullFailed = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "state_repo_pull_failed",
+		Help: "1 while the last update of the state repo failed and the cycle uses an older state",
+	})
+
 	b.cycle = newCycleTracker(promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "build_cycle_phase",
 		Help: "Build cycle phase, 1 for the current phase and 0 for the others",
