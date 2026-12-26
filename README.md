@@ -274,7 +274,7 @@ namespace, `deploy/alhp-netns` describes the setup for that.
 | `ent/schema`       | Database schema                                                     |
 | `flags.yaml`       | Compiler flags for each level                                       |
 | `config_dist.yaml` | Example config                                                      |
-| `deploy/`          | systemd unit and the helpers that run as root                       |
+| `deploy/`          | systemd unit, build limits and the helpers that run as root         |
 
 Other ALHP repos: [alhp-web](https://somegit.dev/ALHP/alhp-web) (status page and API),
 [alhp-mirrorlist](https://somegit.dev/ALHP/alhp-mirrorlist) and [alhp-keyring](https://somegit.dev/ALHP/alhp-keyring).
