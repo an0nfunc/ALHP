@@ -78,8 +78,11 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 		// A deadline or a shutdown says the host ran out of time, not that the
 		// package is broken, and the plain error below reaches the purge. Without
 		// this a slow PKGBUILD deletes its own published build, which is the one
-		// thing the timeout must not be able to cause.
-		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		// thing the timeout must not be able to cause. A drift build's tag is a
+		// guess from the mirror's version, so what it holds says nothing about the
+		// published build either.
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || p.DriftVersion != "" {
+			log.Warningf("[P] %s->%s stays queued, its version can't be read: %v", p.FullRepo, p.Pkgbase, err)
 			return time.Since(start), fmt.Errorf("%w: error generating srcinfo: %w", ErrorNotEligible, err)
 		}
 

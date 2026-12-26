@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -519,5 +520,37 @@ func TestKillReasonCoversEveryCause(t *testing.T) {
 
 	if _, _, ok := killReason(errors.New("some build error")); ok {
 		t.Error("killReason reported an unrelated error as one of our kills")
+	}
+}
+
+// The published build is purged on any other error than ErrorNotEligible. That a
+// drift build's tag cannot be read is no reason to.
+//
+// not parallel: withConf mutates the package-level conf
+func TestBuildVersionUnreadable(t *testing.T) { //nolint:paralleltest
+	needMakepkg(t)
+	// removes the tree as well, or build() would have sudo do it
+	shadowTool(t, "makepkg", `rm -r "$PWD"; exit 1`)
+	for _, tt := range []struct {
+		name, drift string
+		keeps       bool
+	}{
+		{name: "pinned build"},
+		{name: "drift build", drift: testkit.Tag, keeps: true},
+	} {
+		withConf(t)
+		conf.Basedir.Work = t.TempDir()
+		p := &ProtoPackage{
+			Pkgbase: testkit.Pkgbase, Version: testkit.Tag, DriftVersion: tt.drift, March: testkit.MarchV3,
+			State: &upstream.StateInfo{TagVer: testkit.Tag, TagRev: testkit.TagRev(t, testkit.Tag)},
+		}
+
+		_, err := p.build(t.Context(), clonedBy(t, testkit.FakeClone(new(atomic.Int64))))
+		if err == nil || !strings.Contains(err.Error(), "srcinfo") {
+			t.Fatalf("%s: build() = %v, want an error reading the version", tt.name, err)
+		}
+		if got := errors.Is(err, ErrorNotEligible); got != tt.keeps {
+			t.Errorf("%s: %v keeps the published build: %t, want %t", tt.name, err, got, tt.keeps)
+		}
 	}
 }
