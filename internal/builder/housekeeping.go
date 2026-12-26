@@ -3,6 +3,7 @@ package builder
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -62,6 +63,7 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 
 	log.Debugf("[HK/%s] removing orphans, signature check", fullRepo)
 	backfilled := 0
+	sigs := newSigRecheck()
 	for _, path := range packages {
 		mPackage := pkgfile.Package(path)
 
@@ -160,30 +162,8 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 			continue
 		}
 
-		needsSigRecheck := pkg.DBPackage.LastVerified.Before(pkg.DBPackage.BuildTimeStart) ||
-			time.Since(pkg.DBPackage.LastVerified) > sigRecheckInterval()
-
-		if needsSigRecheck {
-			valid, err := mPackage.HasValidSignature()
-			if err != nil {
-				return err
-			}
-			if !valid {
-				log.Infof("[HK] %s->%s invalid package signature, purging+requeue", pkg.FullRepo, pkg.Pkgbase)
-				pkg.DBPackage, err = pkg.DBPackage.Update().
-					SetStatus(dbpackage.StatusQueued).
-					ClearTagRev().
-					SetLastVerified(time.Now().UTC()).
-					Save(ctx)
-				if err != nil {
-					return err
-				}
-				buildManager.repoPurge[pkg.FullRepo] <- []*ProtoPackage{pkg}
-				continue
-			}
-			if err := pkg.DBPackage.Update().SetLastVerified(time.Now().UTC()).Exec(ctx); err != nil {
-				return err
-			}
+		if !sigs.check(pkg, mPackage) {
+			continue
 		}
 
 		// compare db-version with repo version
@@ -272,6 +252,10 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 				return err
 			}
 		}
+	}
+
+	if err := sigs.finish(ctx, fullRepo, len(packages)); err != nil {
+		return err
 	}
 
 	// check all packages from db for existence
@@ -477,6 +461,88 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 	}
 
 	log.Debugf("[HK/%s] all tasks finished", fullRepo)
+	return nil
+}
+
+// sigRecheck collects the signature checks of one housekeeping pass over a repo.
+type sigRecheck struct {
+	// due holds whether a row's check is due. Decided at its first file, so the
+	// other files of a split package are checked too.
+	due map[int]bool
+	// passed are the due rows none of whose files failed so far
+	passed map[int]struct{}
+	// invalid has one entry per package file
+	invalid []*ProtoPackage
+}
+
+func newSigRecheck() *sigRecheck {
+	return &sigRecheck{due: make(map[int]bool), passed: make(map[int]struct{})}
+}
+
+// check verifies the signature of file, a package of pkg, if the check is due. It
+// returns false when this pass is through with the file: its signature is invalid
+// or could not be checked.
+func (s *sigRecheck) check(pkg *ProtoPackage, file pkgfile.Package) bool {
+	row := pkg.DBPackage
+	due, seen := s.due[row.ID]
+	if !seen {
+		due = row.LastVerified.Before(row.BuildTimeStart) || time.Since(row.LastVerified) > sigRecheckInterval()
+		s.due[row.ID] = due
+		if due {
+			s.passed[row.ID] = struct{}{}
+		}
+	}
+	if !due {
+		return true
+	}
+
+	valid, err := file.HasValidSignature()
+	if err == nil && valid {
+		return true
+	}
+	delete(s.passed, row.ID)
+	if err != nil {
+		log.Warningf("[HK] %s->%s unable to check the signature, skipping: %v", pkg.FullRepo, file.Name(), err)
+	} else {
+		s.invalid = append(s.invalid, pkg)
+	}
+	return false
+}
+
+// finish stamps the rows whose files all passed, and purges and requeues those
+// with an invalid signature. Signatures do not go bad at scale, so many invalid
+// ones out of files packages point at the key or the keyring, and none is touched.
+func (s *sigRecheck) finish(ctx context.Context, fullRepo string, files int) error {
+	if len(s.passed) > 0 {
+		err := db.DBPackage.Update().Where(dbpackage.IDIn(slices.Sorted(maps.Keys(s.passed))...)).
+			SetLastVerified(time.Now().UTC()).Exec(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	if maxInvalid := max(1, files/maxDBFixFraction); len(s.invalid) > maxInvalid {
+		log.Errorf("[HK/%s] %d of %d packages have an invalid signature, leaving all of them", fullRepo, len(s.invalid), files)
+		return nil
+	}
+	purged := make(map[int]struct{})
+	for _, pkg := range s.invalid {
+		if _, done := purged[pkg.DBPackage.ID]; done {
+			continue
+		}
+		purged[pkg.DBPackage.ID] = struct{}{}
+		log.Infof("[HK] %s->%s invalid package signature, purging+requeue", pkg.FullRepo, pkg.Pkgbase)
+		row, err := pkg.DBPackage.Update().
+			SetStatus(dbpackage.StatusQueued).
+			ClearTagRev().
+			SetLastVerified(time.Now().UTC()).
+			Save(ctx)
+		if err != nil {
+			return err
+		}
+		pkg.DBPackage = row
+		buildManager.repoPurge[pkg.FullRepo] <- []*ProtoPackage{pkg}
+	}
 	return nil
 }
 

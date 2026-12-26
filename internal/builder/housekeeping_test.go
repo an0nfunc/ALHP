@@ -3,9 +3,13 @@ package builder
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
+	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
@@ -79,5 +83,78 @@ func TestStateVersion(t *testing.T) { //nolint:paralleltest
 		if got != tt.want || ok != tt.wantOK {
 			t.Errorf("%s: stateVersion() = %q, %t, want %q, %t", tt.pkgbase, got, ok, tt.want, tt.wantOK)
 		}
+	}
+}
+
+// not parallel: conf, db, buildManager and the keyring are shared
+func TestSigRecheck(t *testing.T) { //nolint:paralleltest
+	withPublishDirs(t)
+	withSigningKey(t)
+
+	const stamp, requeue = `"last_verified" = `, `"tag_rev" = NULL`
+	dir := t.TempDir()
+	valid := signedPackage(t, dir, "foo-1.0-1.1-x86_64.pkg.tar.zst", testkit.Pkgbase)
+	unsigned := signedPackage(t, dir, "foo-libs-1.0-1.1-x86_64.pkg.tar.zst", testkit.Pkgbase)
+	breakSignature(t, unsigned)
+	missing := filepath.Join(dir, "foo-docs-1.0-1.1-any.pkg.tar.zst")
+
+	type file struct {
+		row  int
+		path string
+	}
+	tests := []struct {
+		name  string
+		files []file
+		// recent rows were verified moments ago
+		recent bool
+		// total is the number of package files in the repo
+		total   int
+		stamped bool
+		// purged are the ids of the rows withdrawn
+		purged []int
+	}{
+		{name: "all valid", files: []file{{1, valid}, {1, valid}}, total: 2, stamped: true},
+		{name: "second file of a split package invalid", files: []file{{1, valid}, {1, unsigned}}, total: 2, purged: []int{1}},
+		{name: "not due", files: []file{{1, unsigned}}, recent: true, total: 1},
+		{name: "check failed on the second file", files: []file{{1, valid}, {1, missing}}, total: 2},
+		{name: "check failed, next package invalid", files: []file{{1, missing}, {2, unsigned}}, total: 2, purged: []int{2}},
+		{name: "two files of one row invalid", files: []file{{1, unsigned}, {1, unsigned}}, total: 20, purged: []int{1}},
+		{name: "too many invalid", files: []file{{1, unsigned}, {2, unsigned}}, total: 19},
+		{name: "a tenth invalid", files: []file{{1, unsigned}, {2, unsigned}}, total: 20, purged: []int{1, 2}},
+	}
+	for _, tt := range tests { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			fake, b := withFakeDB(t, &ent.DBPackage{ID: 1}, &ent.DBPackage{ID: 2}), withRepoManager(t)
+			sigs := newSigRecheck()
+			for _, f := range tt.files {
+				row, err := db.DBPackage.Get(t.Context(), f.row)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tt.recent {
+					row.LastVerified = time.Now()
+				}
+				sigs.check(&ProtoPackage{FullRepo: publishRepo, DBPackage: row}, pkgfile.Package(f.path))
+			}
+			if n := len(fake.updates); n != 0 {
+				t.Errorf("%d updates before the pass was over", n)
+			}
+			if err := sigs.finish(t.Context(), publishRepo, tt.total); err != nil {
+				t.Fatal(err)
+			}
+
+			requeued := fake.updated(requeue)
+			if got := len(fake.updated(stamp)) > len(requeued); got != tt.stamped {
+				t.Errorf("stamped = %t, want %t: %v", got, tt.stamped, fake.updates)
+			}
+			close(b.repoPurge[publishRepo])
+			var purged []int
+			for pkgs := range b.repoPurge[publishRepo] {
+				purged = append(purged, pkgs[0].DBPackage.ID)
+			}
+			if !slices.Equal(purged, tt.purged) || len(requeued) != len(tt.purged) {
+				t.Errorf("purged %v and requeued %v, want %v", purged, requeued, tt.purged)
+			}
+		})
 	}
 }
