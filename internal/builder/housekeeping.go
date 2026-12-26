@@ -537,6 +537,11 @@ func (s *sigRecheck) finish(ctx context.Context, fullRepo string, files int) err
 			ClearTagRev().
 			SetLastVerified(time.Now().UTC()).
 			Save(ctx)
+		if ent.IsNotFound(err) {
+			// deleted since its file was checked: the package left the repos, and
+			// what is left of its files is an orphan to the next pass
+			continue
+		}
 		if err != nil {
 			return err
 		}

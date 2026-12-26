@@ -158,3 +158,31 @@ func TestSigRecheck(t *testing.T) { //nolint:paralleltest
 		})
 	}
 }
+
+// A row can be deleted between the check of its files and the end of the pass.
+//
+// not parallel: db and buildManager are shared
+func TestSigRecheckRowDeleted(t *testing.T) { //nolint:paralleltest
+	fake, b := withFakeDB(t, &ent.DBPackage{ID: 1}, &ent.DBPackage{ID: 2}), withRepoManager(t)
+	sigs := newSigRecheck()
+	for _, row := range fake.rows {
+		row, err := db.DBPackage.Get(t.Context(), row.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sigs.invalid = append(sigs.invalid, &ProtoPackage{FullRepo: publishRepo, DBPackage: row})
+	}
+	fake.rows = fake.rows[1:]
+
+	if err := sigs.finish(t.Context(), publishRepo, 20); err != nil {
+		t.Fatal(err)
+	}
+	close(b.repoPurge[publishRepo])
+	var purged []int
+	for pkgs := range b.repoPurge[publishRepo] {
+		purged = append(purged, pkgs[0].DBPackage.ID)
+	}
+	if !slices.Equal(purged, []int{2}) {
+		t.Errorf("purged %v, want the row that is left", purged)
+	}
+}
