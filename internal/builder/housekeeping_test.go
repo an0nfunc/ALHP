@@ -4,12 +4,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/soname"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
@@ -184,5 +186,29 @@ func TestSigRecheckRowDeleted(t *testing.T) { //nolint:paralleltest
 	}
 	if !slices.Equal(purged, []int{2}) {
 		t.Errorf("purged %v, want the row that is left", purged)
+	}
+}
+
+// not parallel: conf, db and buildManager are shared
+func TestHousekeepingChecksHeldDatabase(t *testing.T) { //nolint:paralleltest
+	withPublishDirs(t)
+	withFakeDB(t)
+	b := withRepoManager(t)
+	pass := func() int {
+		t.Helper()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		if err := housekeeping(t.Context(), testkit.RepoExtra, testkit.MarchV3, soname.Index{}, &wg); err != nil {
+			t.Fatal(err)
+		}
+		return len(b.repoFix[publishRepo])
+	}
+
+	if n := pass(); n != 0 {
+		t.Errorf("%d checks of a database that is fine", n)
+	}
+	b.announcer.hold(publishRepo)
+	if n := pass(); n != 1 {
+		t.Errorf("%d checks of a held database, want 1", n)
 	}
 }

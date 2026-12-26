@@ -52,6 +52,11 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 	if err := repoDBHK(ctx, fullRepo, packages); err != nil {
 		log.Warningf("[HK/%s] repo-db check failed: %v", fullRepo, err)
 	}
+	// an empty fix only checks the database. After repoDBHK, so backups that were
+	// put back are brought in line with the files before the repo is released
+	if buildManager.announcer.isHeld(fullRepo) {
+		buildManager.repoFix[fullRepo] <- repoDBFix{}
+	}
 
 	// a stale soname is not stale for the users of this repo while we still serve
 	// its provider old in this march, together with the rest of its release set

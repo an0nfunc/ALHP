@@ -445,10 +445,12 @@ func withRepoTools(t *testing.T) (listed, unlisted string) {
 
 	testkit.NeedTools(t, "repo-add", "repo-remove", "bsdtar")
 	_, repoDir, _ := withPublishDirs(t)
+	withRepoManager(t)
 	listed = signedPackage(t, repoDir, "foo-1.0-1.1-x86_64.pkg.tar.zst", testkit.Pkgbase)
 	unlisted = signedPackage(t, repoDir, "bar-1.0-1.1-x86_64.pkg.tar.zst", "bar")
-	if got, err := updateRepoDB(t.Context(), publishRepo, "repo-add", addOpts, []string{listed}); err != nil || got != (dbUpdate{true, true}) {
-		t.Fatalf("setting up the database: %+v, %v", got, err)
+	changed, err := updateRepoDB(t.Context(), publishRepo, "repo-add", addOpts, []string{listed})
+	if err != nil || !changed || buildManager.announcer.isHeld(publishRepo) {
+		t.Fatalf("setting up the database: changed %t, %v", changed, err)
 	}
 	return listed, unlisted
 }
@@ -466,38 +468,75 @@ func failSigning(t *testing.T, option string) {
 	shadowTool(t, "gpg", `for a in "$@"; do [ "$a" = `+option+` ] && exit 2; done`)
 }
 
+// repoArchive is the .db or .files archive of publishRepo.
+func repoArchive(kind string) string {
+	return filepath.Join(filepath.Dir(repoDBPath(publishRepo)), publishRepo+kind+".tar.xz")
+}
+
+// cutOffFiles has the compressor of repo-add cut off the .files archive, as a full
+// disk does: xz fails, repo-add goes on, signs what there is and exits 0.
+func cutOffFiles(t *testing.T) {
+	t.Helper()
+	// the .files archive is the second one repo-add writes
+	count := filepath.Join(t.TempDir(), "count")
+	shadowTool(t, "xz", `echo x >>'`+count+`'
+if [ $(wc -l <'`+count+`') = 2 ]; then '`+lookPath(t, "xz")+`' "$@" | head -c 100; exit 1; fi`)
+}
+
+func lookPath(t *testing.T, tool string) string {
+	t.Helper()
+
+	path, err := exec.LookPath(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// announced reports whether lastupdate was written, and removes it.
+func announced(t *testing.T) bool {
+	t.Helper()
+
+	err := os.Remove(filepath.Join(conf.Basedir.Repo, lastUpdate))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
 // not parallel: conf, the keyring and PATH are shared
 func TestUpdateRepoDB(t *testing.T) { //nolint:paralleltest
 	withSigningKey(t)
-	archive := func(kind string) string {
-		return filepath.Join(filepath.Dir(repoDBPath(publishRepo)), publishRepo+kind+".tar.xz")
-	}
-
 	tests := []struct {
 		name string
 		harm func(t *testing.T)
 		// add the unlisted package, otherwise the listed one again
-		add      bool
-		want     dbUpdate
+		add     bool
+		changed bool
+		// held: the database is not fit to copy
+		held     bool
 		wantErr  bool
 		unsigned float64
 	}{
 		{name: "repo-add signs with our key", harm: func(t *testing.T) { t.Helper(); failSigning(t, signsUs) },
-			add: true, want: dbUpdate{changed: true, signed: true}},
-		{name: "nothing to change", want: dbUpdate{signed: true}},
+			add: true, changed: true},
+		{name: "nothing to change"},
 		{name: "repo-add fails to sign", harm: func(t *testing.T) { t.Helper(); failSigning(t, signsRepoAdd) },
-			add: true, want: dbUpdate{changed: true, signed: true}},
+			add: true, changed: true},
 		{name: "nobody can sign", harm: func(t *testing.T) { t.Helper(); failSigning(t, signsAnyone) },
-			add: true, want: dbUpdate{changed: true}, unsigned: 2},
+			add: true, changed: true, held: true, unsigned: 2},
 		// repo-add refuses the database until it is signed again
-		{name: "signature of another generation", harm: func(t *testing.T) { t.Helper(); breakSignature(t, archive(".files")) },
-			add: true, want: dbUpdate{signed: true}, wantErr: true},
+		{name: "signature of another generation", harm: func(t *testing.T) { t.Helper(); breakSignature(t, repoArchive(".files")) },
+			add: true, wantErr: true},
+		{name: "signature gpg cannot judge", harm: func(t *testing.T) { t.Helper(); signedByLostKey(t, repoArchive(".files")) },
+			add: true, wantErr: true},
 		{name: "unreadable archive is not signed", harm: func(t *testing.T) {
 			t.Helper()
-			if err := os.WriteFile(archive(".files"), []byte("cut off"), 0o600); err != nil {
+			if err := os.WriteFile(repoArchive(".files"), []byte("cut off"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-		}, add: true, want: dbUpdate{}, wantErr: true, unsigned: 1},
+		}, add: true, held: true, wantErr: true, unsigned: 1},
+		{name: "compressor cut off", harm: cutOffFiles, add: true, changed: true, held: true, unsigned: 1},
 		{name: "leftover temporary signature", harm: func(t *testing.T) {
 			t.Helper()
 			temp := filepath.Join(filepath.Dir(repoDBPath(publishRepo)), ".tmp."+publishRepo+".db.tar.xz.sig")
@@ -505,7 +544,7 @@ func TestUpdateRepoDB(t *testing.T) { //nolint:paralleltest
 				t.Fatal(err)
 			}
 			failSigning(t, signsUs)
-		}, add: true, want: dbUpdate{changed: true, signed: true}},
+		}, add: true, changed: true},
 	}
 	for _, tt := range tests { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
@@ -520,8 +559,11 @@ func TestUpdateRepoDB(t *testing.T) { //nolint:paralleltest
 			counted := testutil.ToFloat64(repoDBUnsigned.WithLabelValues(publishRepo))
 
 			got, err := updateRepoDB(t.Context(), publishRepo, "repo-add", addOpts, []string{target})
-			if got != tt.want || (err != nil) != tt.wantErr {
-				t.Errorf("updateRepoDB() = %+v, %v, want %+v, error %t", got, err, tt.want, tt.wantErr)
+			if got != tt.changed || (err != nil) != tt.wantErr {
+				t.Errorf("updateRepoDB() = %t, %v, want %t, error %t", got, err, tt.changed, tt.wantErr)
+			}
+			if held := buildManager.announcer.isHeld(publishRepo); held != tt.held {
+				t.Errorf("held = %t, want %t", held, tt.held)
 			}
 			if n := testutil.ToFloat64(repoDBUnsigned.WithLabelValues(publishRepo)) - counted; n != tt.unsigned {
 				t.Errorf("counted %v unsigned archives, want %v", n, tt.unsigned)
@@ -530,17 +572,39 @@ func TestUpdateRepoDB(t *testing.T) { //nolint:paralleltest
 				t.Errorf("left %v behind", temps)
 			}
 
-			recordUpdate(got)
-			_, err = os.Stat(filepath.Join(conf.Basedir.Repo, lastUpdate))
-			if written := err == nil; written != (tt.want.changed && tt.want.signed) {
+			announceIf(got)
+			if written := announced(t); written != (tt.changed && !tt.held) {
 				t.Errorf("lastupdate written: %t", written)
 			}
 		})
 	}
 }
 
+// repo-add can succeed on a damaged database, and then keeps only what it could
+// read and replaces the backups the repair needs.
+//
 // not parallel: conf, the keyring and PATH are shared
-func TestCheckAllDBSignatures(t *testing.T) { //nolint:paralleltest
+func TestUpdateRepoDBLeavesDamaged(t *testing.T) { //nolint:paralleltest
+	withSigningKey(t)
+	_, unlisted := withRepoTools(t)
+	if err := os.WriteFile(repoArchive(".db"), []byte("cut off"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkRepoDB(t.Context(), publishRepo)
+	ran := filepath.Join(t.TempDir(), "ran")
+	shadowTool(t, "repo-add", "touch '"+ran+"'")
+
+	changed, err := updateRepoDB(t.Context(), publishRepo, "repo-add", addOpts, []string{unlisted})
+	if changed || err == nil {
+		t.Errorf("updateRepoDB() = %t, %v, want an error", changed, err)
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Error("ran repo-add on a damaged database")
+	}
+}
+
+// not parallel: conf, the keyring and PATH are shared
+func TestCheckAllRepoDBs(t *testing.T) { //nolint:paralleltest
 	withSigningKey(t)
 	withRepoTools(t)
 	db := repoDBPath(publishRepo)
@@ -551,7 +615,7 @@ func TestCheckAllDBSignatures(t *testing.T) { //nolint:paralleltest
 		}
 	}
 
-	checkAllDBSignatures(t.Context())
+	checkAllRepoDBs(t.Context())
 	if valid, err := pkgfile.Package(db).HasValidSignature(); err != nil || !valid {
 		t.Errorf("database signature valid = %t, %v", valid, err)
 	}
@@ -597,5 +661,72 @@ func TestRemoveDBTempsWhileRunning(t *testing.T) { //nolint:paralleltest
 	removeDBTemps(publishRepo)
 	if _, err := os.Stat(temp); !os.IsNotExist(err) {
 		t.Errorf("leftover not removed: %v", err)
+	}
+}
+
+// One broken repo keeps the changes of every other back, since the mirrors copy all
+// of them.
+//
+// not parallel: conf, the keyring and PATH are shared
+func TestAnnounceWaitsForBrokenRepo(t *testing.T) { //nolint:paralleltest
+	const changing = testkit.RepoCore + "-" + testkit.MarchV3
+	withSigningKey(t)
+	_, unlisted := withRepoTools(t)
+	other := signedPackage(t, filepath.Dir(repoDBPath(changing)), "nettle-1.0-1.1-x86_64.pkg.tar.zst", "nettle")
+
+	t.Run("break", func(t *testing.T) {
+		cutOffFiles(t)
+		applyFix(t.Context(), publishRepo, repoDBFix{readd: []string{unlisted}})
+	})
+	files := pkgfile.Package(repoArchive(".files"))
+	if valid, err := files.HasValidSignature(); err != nil || !valid {
+		t.Fatalf("the cut off archive has to be signed: %t, %v", valid, err)
+	}
+	applyFix(t.Context(), changing, repoDBFix{readd: []string{other}})
+	if announced(t) {
+		t.Fatal("announced with a broken repo")
+	}
+	applyFix(t.Context(), publishRepo, repoDBFix{})
+	if announced(t) {
+		t.Fatal("announced although nothing was repaired")
+	}
+
+	// the repair the error asks for
+	for _, kind := range []string{".db", ".files"} {
+		for _, sig := range []string{"", ".sig"} {
+			if err := os.Rename(repoArchive(kind)+".old"+sig, repoArchive(kind)+sig); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	applyFix(t.Context(), publishRepo, repoDBFix{})
+	if !announced(t) {
+		t.Error("not announced after the repair")
+	}
+	applyFix(t.Context(), publishRepo, repoDBFix{})
+	if announced(t) {
+		t.Error("announced twice")
+	}
+}
+
+// While a fix is between its two commands, the entry it adds again is missing.
+//
+// not parallel: conf, the keyring and PATH are shared
+func TestApplyFixAnnouncesOnce(t *testing.T) { //nolint:paralleltest
+	withSigningKey(t)
+	listed, _ := withRepoTools(t)
+	buildManager.announcer.changed()
+	announced(t)
+	early := filepath.Join(t.TempDir(), "early")
+	// a change of another repo that waits is announced as soon as nothing is held
+	buildManager.announcer.pending = true
+	shadowTool(t, "repo-add", "[ -e '"+filepath.Join(conf.Basedir.Repo, lastUpdate)+"' ] && touch '"+early+"'")
+
+	applyFix(t.Context(), publishRepo, repoDBFix{remove: []string{testkit.Pkgbase}, readd: []string{listed}})
+	if _, err := os.Stat(early); err == nil {
+		t.Error("announced between the two commands")
+	}
+	if !announced(t) {
+		t.Error("not announced after the fix")
 	}
 }

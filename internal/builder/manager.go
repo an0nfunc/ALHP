@@ -91,6 +91,7 @@ type BuildManager struct {
 	// sudoers edit) puts every eligible package back every cycle, each doing a
 	// fresh checkout from gitlab.archlinux.org before failing at the same place.
 	isolationFailures atomic.Int64
+	announcer         announcer
 	sourceRetries     retryCounter
 	diskRetries       retryCounter
 	cycle             *cycleTracker

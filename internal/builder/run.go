@@ -163,7 +163,7 @@ func Run(o Options) {
 	}
 	// before syncMarchs starts the repo workers, so no lock found is one of ours
 	clearStaleDBLocks()
-	checkAllDBSignatures(ctx)
+	checkAllRepoDBs(ctx)
 	err = syncMarchs(ctx)
 	if err != nil {
 		log.Panicf("error syncing marchs: %v", err)

@@ -14,11 +14,11 @@ import (
 // labelRepository is the repo-march label every metric here is keyed by.
 const labelRepository = "repository"
 
-// repoDBUnsigned counts the times a database archive was left without a valid
-// signature, which makes pacman refuse the whole repo.
+// repoDBUnsigned counts the times a database archive was left damaged or without a
+// valid signature, which makes pacman refuse the whole repo.
 var repoDBUnsigned = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "repo_db_unsigned_total",
-	Help: "Times a repo's .db or .files archive had no valid signature and could not be signed again",
+	Help: "Times a repo's .db or .files archive was damaged, or had no valid signature and could not be signed again",
 }, []string{labelRepository})
 
 // initPrebuildSeries creates the pre-build counters' series at 0, as

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -116,51 +117,109 @@ func removeDBTemps(fullRepo string) {
 	}
 }
 
-// dbUpdate is what a repo-add or repo-remove did to a database.
-type dbUpdate struct {
-	changed bool
-	// signed is set if both archives have a valid signature afterwards
-	signed bool
+// announcer decides when lastupdate is written. The file is shared by all repos
+// and has the mirrors copy every one of them, while each repo changes in a worker
+// of its own, so a change waits until no repo has a database clients would refuse.
+type announcer struct {
+	mu sync.Mutex
+	// held are the repos whose database is being changed or is not fit to copy
+	held map[string]struct{}
+	// pending is set while something changed that was not announced
+	pending bool
 }
 
+// hold keeps lastupdate from being written until release is called for fullRepo.
+func (a *announcer) hold(fullRepo string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.held == nil {
+		a.held = make(map[string]struct{})
+	}
+	a.held[fullRepo] = struct{}{}
+}
+
+// release ends the hold of fullRepo and announces what waited for it.
+func (a *announcer) release(fullRepo string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.held, fullRepo)
+	a.announce()
+}
+
+// isHeld reports whether fullRepo's database is being changed or not fit to copy.
+func (a *announcer) isHeld(fullRepo string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, held := a.held[fullRepo]
+	return held
+}
+
+// changed announces a change, now or once no repo is held.
+func (a *announcer) changed() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.pending = true
+	a.announce()
+}
+
+// announce writes lastupdate if a change is pending and no repo is held. A write
+// that fails leaves the change pending. Callers hold mu.
+func (a *announcer) announce() {
+	if !a.pending || len(a.held) > 0 {
+		return
+	}
+	if err := updateLastUpdated(); err != nil {
+		log.Warningf("error updating lastupdate: %v", err)
+		return
+	}
+	a.pending = false
+}
+
+var errDamagedDB = errors.New("the database has to be repaired first")
+
 // updateRepoDB runs tool, repo-add or repo-remove, with opts on fullRepo's
-// database for targets. The signatures are checked whatever the exit code:
-// repo-add exits 0 when signing failed, and one that was killed may have replaced
-// an archive already.
-func updateRepoDB(ctx context.Context, fullRepo, tool string, opts, targets []string) (dbUpdate, error) {
+// database for targets, and reports whether the database changed. The caller
+// announces the change once it is through with the package files. The database is
+// checked whatever the exit code: repo-add exits 0 when signing or compressing
+// failed, and one that was killed may have replaced an archive already.
+func updateRepoDB(ctx context.Context, fullRepo, tool string, opts, targets []string) (changed bool, err error) {
+	// repo-add can succeed on a damaged archive. It then keeps only the entries it
+	// could read, and replaces the backups the repair needs
+	if buildManager.announcer.isHeld(fullRepo) {
+		checkRepoDB(ctx, fullRepo)
+		if buildManager.announcer.isHeld(fullRepo) {
+			return false, errDamagedDB
+		}
+	}
+
 	dbFile := repoDBPath(fullRepo)
 	removeDBTemps(fullRepo)
 	before, beforeErr := os.Stat(dbFile)
 
+	buildManager.announcer.hold(fullRepo)
 	args := slices.Concat([]string{"-s", "-v", "-k", pkgfile.SigningKey()}, opts, []string{dbFile}, targets)
 	res, err := exec.CommandContext(ctx, tool, args...).CombinedOutput()
 	log.Debug(string(res))
 	if err != nil {
 		err = fmt.Errorf("%w: %s", err, res)
 	}
+	checkRepoDB(ctx, fullRepo)
 
 	// a change replaces the file, repo-add never writes into it
 	after, afterErr := os.Stat(dbFile)
-	return dbUpdate{
-		changed: afterErr == nil && (beforeErr != nil || !os.SameFile(before, after)),
-		signed:  checkDBSignatures(ctx, fullRepo),
-	}, err
+	return afterErr == nil && (beforeErr != nil || !os.SameFile(before, after)), err
 }
 
-// recordUpdate updates lastupdate for a database that changed and that clients
-// can verify.
-func recordUpdate(u dbUpdate) {
-	if !u.changed || !u.signed {
-		return
-	}
-	if err := updateLastUpdated(); err != nil {
-		log.Warningf("error updating lastupdate: %v", err)
+// announceIf announces a change of a database if there was one.
+func announceIf(changed bool) {
+	if changed {
+		buildManager.announcer.changed()
 	}
 }
 
-// checkAllDBSignatures is checkDBSignatures for every database. One that a
-// running repo-add is about to replace is left to it.
-func checkAllDBSignatures(ctx context.Context) {
+// checkAllRepoDBs is checkRepoDB for every database. One that a running repo-add
+// is about to replace is left to it.
+func checkAllRepoDBs(ctx context.Context) {
 	for _, march := range conf.March {
 		for _, repo := range conf.Repos {
 			fullRepo := repo + "-" + march
@@ -168,40 +227,52 @@ func checkAllDBSignatures(ctx context.Context) {
 				continue
 			}
 			repoLockFile := lockRepoShared()
-			checkDBSignatures(ctx, fullRepo)
+			checkRepoDB(ctx, fullRepo)
 			unlockRepo(repoLockFile)
 		}
 	}
 }
 
-// checkDBSignatures reports whether the .db and .files archives of fullRepo have
-// a valid signature, after signing again those that had none.
-func checkDBSignatures(ctx context.Context, fullRepo string) bool {
-	signed := true
+// checkRepoDB makes sure that the .db and .files archives of fullRepo can be read
+// and have a valid signature, and signs those again that had none. While one of
+// them is not fit to copy, no change of any repo is announced.
+func checkRepoDB(ctx context.Context, fullRepo string) {
+	fit := true
 	for _, kind := range []string{".db", ".files"} {
 		archive := filepath.Join(filepath.Dir(repoDBPath(fullRepo)), fullRepo+kind+".tar.xz")
 		if err := ensureDBSigned(ctx, fullRepo, archive); err != nil {
-			log.Errorf("[%s] %s has no valid signature: %v", fullRepo, filepath.Base(archive), err)
+			log.Errorf("[%s] clients would refuse %s, lastupdate is not written for any repo until it is repaired: %v",
+				fullRepo, filepath.Base(archive), err)
 			repoDBUnsigned.WithLabelValues(fullRepo).Inc()
-			signed = false
+			fit = false
 		}
 	}
-	return signed
+	if fit {
+		buildManager.announcer.release(fullRepo)
+		return
+	}
+	buildManager.announcer.hold(fullRepo)
+	// its repair is a change of its own. This also covers a restart, which forgets
+	// what was pending
+	buildManager.announcer.changed()
 }
 
 // ensureDBSigned signs archive again if its signature is invalid. An archive that
-// cannot be read is not signed, so clients never trust a truncated one. A
-// signature that could not be checked is left as it is.
+// cannot be read is an error even with a valid signature, since repo-add signs one
+// its compressor cut off on a full disk. A signature that could not be read is left
+// as it is.
 func ensureDBSigned(ctx context.Context, fullRepo, archive string) error {
 	if _, err := os.Stat(archive); os.IsNotExist(err) {
 		return nil
 	}
-	valid, err := pkgfile.Package(archive).HasValidSignature()
-	if err != nil || valid {
-		return err
+	if _, err := archiveMembers(ctx, archive); err != nil {
+		return fmt.Errorf("archive damaged, to repair it rename repo-add's backups in %s, *.db.tar.xz.old, *.files.tar.xz.old "+
+			"and the .old.sig of both, to their names without .old: %w", filepath.Dir(archive), err)
 	}
-	if _, err := readRepoArchive(ctx, archive, fullRepo); err != nil {
-		return fmt.Errorf("not signing it again: %w", err)
+	// a damaged signature can leave gpg without a verdict, and a new one settles it
+	valid, err := pkgfile.Package(archive).HasValidSignature()
+	if valid || err != nil && !errors.Is(err, pkgfile.ErrNoVerdict) {
+		return err
 	}
 
 	temp := filepath.Join(filepath.Dir(archive), ".tmp."+filepath.Base(archive)+".sig")
@@ -308,24 +379,33 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 	}
 }
 
-// applyFix brings the database of fullRepo in line with fix.
+// applyFix brings the database of fullRepo in line with fix. An empty fix only
+// checks it, which releases a repo that was repaired.
 func applyFix(ctx context.Context, fullRepo string, fix repoDBFix) {
-	var update dbUpdate
+	if len(fix.remove) == 0 && len(fix.readd) == 0 {
+		checkRepoDB(ctx, fullRepo)
+		return
+	}
+
+	// held under a name of its own over both commands: between them the entries that
+	// are added again are missing
+	fixing := "fix of " + fullRepo
+	buildManager.announcer.hold(fixing)
+	defer buildManager.announcer.release(fixing)
+
+	var removed, added bool
+	var err error
 	if len(fix.remove) > 0 {
-		removed, err := updateRepoDB(ctx, fullRepo, "repo-remove", nil, fix.remove)
-		if err != nil {
+		if removed, err = updateRepoDB(ctx, fullRepo, "repo-remove", nil, fix.remove); err != nil {
 			log.Warningf("[%s] error dropping stale db entries %v: %v", fullRepo, fix.remove, err)
 		}
-		update = removed
 	}
 	if len(fix.readd) > 0 {
-		added, err := updateRepoDB(ctx, fullRepo, "repo-add", addOpts, fix.readd)
-		if err != nil {
+		if added, err = updateRepoDB(ctx, fullRepo, "repo-add", addOpts, fix.readd); err != nil {
 			log.Warningf("[%s] error re-adding %d package(s) to db: %v", fullRepo, len(fix.readd), err)
 		}
-		update = dbUpdate{changed: update.changed || added.changed, signed: added.signed}
 	}
-	recordUpdate(update)
+	announceIf(removed || added)
 }
 
 // addOpts keep repo-add from replacing an entry with the same or an older version.
@@ -379,9 +459,10 @@ func purgePackage(ctx context.Context, pkg *ProtoPackage) {
 	for _, p := range owned {
 		names = append(names, p.Name)
 	}
-	var update dbUpdate
+	var changed bool
 	if len(names) > 0 {
-		if update, err = updateRepoDB(ctx, pkg.FullRepo, "repo-remove", nil, names); err != nil {
+		if changed, err = updateRepoDB(ctx, pkg.FullRepo, "repo-remove", nil, names); err != nil {
+			announceIf(changed)
 			log.Warningf("[%s] repo-remove of %v failed, nothing purged: %v", pkg.FullRepo, names, err)
 			return
 		}
@@ -410,7 +491,7 @@ func purgePackage(ctx context.Context, pkg *ProtoPackage) {
 			log.Error(err)
 		}
 	}
-	recordUpdate(update)
+	announceIf(changed)
 }
 
 // purgeBase returns the pkgbase a purge is about, the row's or else the
@@ -514,7 +595,7 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 		toAdd = append(toAdd, pkg.PkgFiles...)
 	}
 
-	update, err := updateRepoDB(ctx, fullRepo, "repo-add", addOpts, toAdd)
+	changed, err := updateRepoDB(ctx, fullRepo, "repo-add", addOpts, toAdd)
 	if err != nil {
 		log.Errorf("[%s] repo-add of %d package(s) failed: %v", fullRepo, len(toAdd), err)
 	}
@@ -523,6 +604,7 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 	if err != nil {
 		log.Errorf("[%s] database unreadable after repo-add, leaving %d package(s) staged: %v", fullRepo, len(toAdd), err)
 		b.metrics.publishFailed.WithLabelValues(fullRepo).Add(float64(len(toAdd)))
+		announceIf(changed)
 		close(req.done)
 		return
 	}
@@ -586,7 +668,7 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 			log.Warningf("error running paccache: %v", err)
 		}
 	}
-	recordUpdate(update)
+	announceIf(changed)
 }
 
 // discardStaged removes the staged file a published package was copied from.
@@ -688,8 +770,9 @@ func withdrawListed(ctx context.Context, fullRepo string, entries []releaseset.W
 				names = append(names, p.Name)
 			}
 		}
-		update, err := updateRepoDB(ctx, fullRepo, "repo-remove", nil, names)
+		changed, err := updateRepoDB(ctx, fullRepo, "repo-remove", nil, names)
 		if err != nil {
+			announceIf(changed)
 			log.Warningf("[RS/%s] repo-remove of %v failed, nothing withdrawn: %v", fullRepo, names, err)
 			return
 		}
@@ -700,7 +783,7 @@ func withdrawListed(ctx context.Context, fullRepo string, entries []releaseset.W
 				log.Warningf("[RS/%s] unable to delete withdrawn %s: %v", fullRepo, file, err)
 			}
 		}
-		recordUpdate(update)
+		announceIf(changed)
 
 		if listing, err = readRepoListing(ctx, fullRepo); err != nil {
 			log.Warningf("[RS/%s] database unreadable after withdrawing, rows left as they are: %v", fullRepo, err)

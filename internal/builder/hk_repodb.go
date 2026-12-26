@@ -213,12 +213,24 @@ func readRepoListing(ctx context.Context, fullRepo string) ([]repodb.Entry, erro
 	if _, err := os.Stat(dbFile); os.IsNotExist(err) {
 		return nil, nil
 	}
-	return readRepoArchive(ctx, dbFile, fullRepo)
+	members, err := archiveMembers(ctx, dbFile)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.ContainsFunc(members, func(m string) bool { return strings.HasSuffix(m, "/desc") }) {
+		return nil, nil
+	}
+
+	out, err := exec.CommandContext(ctx, "bsdtar", "-xOf", dbFile, "*/desc").Output()
+	if err != nil {
+		return nil, fmt.Errorf("error reading %s: %w", dbFile, err)
+	}
+	return repodb.Parse(string(out), fullRepo), nil
 }
 
-// readRepoArchive lists the entries of the .db or .files archive at dbFile, which
-// both carry the desc files.
-func readRepoArchive(ctx context.Context, dbFile, fullRepo string) ([]repodb.Entry, error) {
+// archiveMembers lists the members of the archive at dbFile. That reads it to the
+// end, so an archive that was cut off is an error.
+func archiveMembers(ctx context.Context, dbFile string) ([]string, error) {
 	stat, err := os.Stat(dbFile)
 	if err != nil {
 		return nil, err
@@ -231,17 +243,7 @@ func readRepoArchive(ctx context.Context, dbFile, fullRepo string) ([]repodb.Ent
 	if err != nil {
 		return nil, fmt.Errorf("error listing %s: %w", dbFile, err)
 	}
-	if !slices.ContainsFunc(strings.Split(string(members), "\n"), func(m string) bool {
-		return strings.HasSuffix(m, "/desc")
-	}) {
-		return nil, nil
-	}
-
-	out, err := exec.CommandContext(ctx, "bsdtar", "-xOf", dbFile, "*/desc").Output()
-	if err != nil {
-		return nil, fmt.Errorf("error reading %s: %w", dbFile, err)
-	}
-	return repodb.Parse(string(out), fullRepo), nil
+	return strings.Split(string(members), "\n"), nil
 }
 
 // readMarchListing lists every repo of one march by pkgbase. One unreadable
