@@ -14,6 +14,13 @@ import (
 // labelRepository is the repo-march label every metric here is keyed by.
 const labelRepository = "repository"
 
+// repoDBUnsigned counts the times a database archive was left without a valid
+// signature, which makes pacman refuse the whole repo.
+var repoDBUnsigned = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "repo_db_unsigned_total",
+	Help: "Times a repo's .db or .files archive had no valid signature and could not be signed again",
+}, []string{labelRepository})
+
 // initPrebuildSeries creates the pre-build counters' series at 0, as
 // newCycleTracker does for the phase gauge: a series born with its first
 // increment hides that increment from increase().
@@ -123,6 +130,12 @@ func (b *BuildManager) setupMetrics(port uint32) {
 		Name: "prebuild_dropped_total",
 		Help: "Held builds deleted, by reason",
 	}, []string{"level", "reason"})
+
+	for _, march := range conf.March {
+		for _, repo := range conf.Repos {
+			repoDBUnsigned.WithLabelValues(repo + "-" + march)
+		}
+	}
 
 	initPrebuildSeries(b.metrics.prebuildPromoted, b.metrics.prebuildDropped, levels, conf.Repos, conf.March)
 

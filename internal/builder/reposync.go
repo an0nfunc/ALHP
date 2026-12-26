@@ -2,6 +2,8 @@ package builder
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -84,6 +86,152 @@ func clearStaleDBLocks() {
 	}
 }
 
+// repoToolRunning reports whether a repo-add or repo-remove holds the lock of
+// fullRepo's database, or whether that cannot be told.
+func repoToolRunning(fullRepo string) bool {
+	lock := repoDBPath(fullRepo) + ".lck"
+	if _, err := os.Lstat(lock); os.IsNotExist(err) {
+		return false
+	}
+	stale, err := staleDBLock(lock, "/proc")
+	return err != nil || !stale
+}
+
+// removeDBTemps removes the .tmp files a killed repo-add left next to fullRepo's
+// database. gpg refuses to overwrite a signature among them, and repo-add then
+// publishes the database unsigned.
+func removeDBTemps(fullRepo string) {
+	if repoToolRunning(fullRepo) {
+		return
+	}
+	temps, err := filepath.Glob(filepath.Join(filepath.Dir(repoDBPath(fullRepo)), ".tmp."+fullRepo+".*"))
+	if err != nil {
+		log.Warningf("[%s] unable to look for leftovers of repo-add: %v", fullRepo, err)
+		return
+	}
+	for _, temp := range temps {
+		if err := os.Remove(temp); err != nil && !os.IsNotExist(err) {
+			log.Warningf("[%s] unable to remove leftover %s: %v", fullRepo, temp, err)
+		}
+	}
+}
+
+// dbUpdate is what a repo-add or repo-remove did to a database.
+type dbUpdate struct {
+	changed bool
+	// signed is set if both archives have a valid signature afterwards
+	signed bool
+}
+
+// updateRepoDB runs tool, repo-add or repo-remove, with opts on fullRepo's
+// database for targets. The signatures are checked whatever the exit code:
+// repo-add exits 0 when signing failed, and one that was killed may have replaced
+// an archive already.
+func updateRepoDB(ctx context.Context, fullRepo, tool string, opts, targets []string) (dbUpdate, error) {
+	dbFile := repoDBPath(fullRepo)
+	removeDBTemps(fullRepo)
+	before, beforeErr := os.Stat(dbFile)
+
+	args := slices.Concat([]string{"-s", "-v", "-k", pkgfile.SigningKey()}, opts, []string{dbFile}, targets)
+	res, err := exec.CommandContext(ctx, tool, args...).CombinedOutput()
+	log.Debug(string(res))
+	if err != nil {
+		err = fmt.Errorf("%w: %s", err, res)
+	}
+
+	// a change replaces the file, repo-add never writes into it
+	after, afterErr := os.Stat(dbFile)
+	return dbUpdate{
+		changed: afterErr == nil && (beforeErr != nil || !os.SameFile(before, after)),
+		signed:  checkDBSignatures(ctx, fullRepo),
+	}, err
+}
+
+// recordUpdate updates lastupdate for a database that changed and that clients
+// can verify.
+func recordUpdate(u dbUpdate) {
+	if !u.changed || !u.signed {
+		return
+	}
+	if err := updateLastUpdated(); err != nil {
+		log.Warningf("error updating lastupdate: %v", err)
+	}
+}
+
+// checkAllDBSignatures is checkDBSignatures for every database. One that a
+// running repo-add is about to replace is left to it.
+func checkAllDBSignatures(ctx context.Context) {
+	for _, march := range conf.March {
+		for _, repo := range conf.Repos {
+			fullRepo := repo + "-" + march
+			if repoToolRunning(fullRepo) {
+				continue
+			}
+			repoLockFile := lockRepoShared()
+			checkDBSignatures(ctx, fullRepo)
+			unlockRepo(repoLockFile)
+		}
+	}
+}
+
+// checkDBSignatures reports whether the .db and .files archives of fullRepo have
+// a valid signature, after signing again those that had none.
+func checkDBSignatures(ctx context.Context, fullRepo string) bool {
+	signed := true
+	for _, kind := range []string{".db", ".files"} {
+		archive := filepath.Join(filepath.Dir(repoDBPath(fullRepo)), fullRepo+kind+".tar.xz")
+		if err := ensureDBSigned(ctx, fullRepo, archive); err != nil {
+			log.Errorf("[%s] %s has no valid signature: %v", fullRepo, filepath.Base(archive), err)
+			repoDBUnsigned.WithLabelValues(fullRepo).Inc()
+			signed = false
+		}
+	}
+	return signed
+}
+
+// ensureDBSigned signs archive again if its signature is invalid. An archive that
+// cannot be read is not signed, so clients never trust a truncated one. A
+// signature that could not be checked is left as it is.
+func ensureDBSigned(ctx context.Context, fullRepo, archive string) error {
+	if _, err := os.Stat(archive); os.IsNotExist(err) {
+		return nil
+	}
+	valid, err := pkgfile.Package(archive).HasValidSignature()
+	if err != nil || valid {
+		return err
+	}
+	if _, err := readRepoArchive(ctx, archive, fullRepo); err != nil {
+		return fmt.Errorf("not signing it again: %w", err)
+	}
+
+	temp := filepath.Join(filepath.Dir(archive), ".tmp."+filepath.Base(archive)+".sig")
+	if err := os.Remove(temp); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	defer func() { _ = os.Remove(temp) }()
+	if err := pkgfile.Sign(archive, temp); err != nil {
+		return err
+	}
+	if err := os.Rename(temp, archive+".sig"); err != nil {
+		return err
+	}
+	// pacman asks for this name, and repo-add only links a signature it made
+	link := strings.TrimSuffix(archive, ".tar.xz") + ".sig"
+	if err := os.Symlink(filepath.Base(archive)+".sig", link); err != nil && !os.IsExist(err) {
+		return err
+	}
+
+	valid, err = pkgfile.Package(archive).HasValidSignature()
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return errors.New("still invalid after signing it again")
+	}
+	log.Warningf("[%s] signature of %s did not match, signed it again", fullRepo, filepath.Base(archive))
+	return nil
+}
+
 // repoDBFix repairs a repo db that disagrees with the packages on disk.
 // Routed through repoWorker so every repo-add/repo-remove for a repo stays
 // serialized on one goroutine and cannot lose the db lock to a concurrent call.
@@ -135,31 +283,7 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 		case fix := <-b.repoFix[repo]:
 			b.repoWG.Add(1)
 			repoLockFile := lockRepoShared()
-			dbFile := repoDBPath(repo)
-
-			if len(fix.remove) > 0 {
-				args := append([]string{"-s", "-v", dbFile}, fix.remove...)
-				cmd := exec.CommandContext(opCtx, "repo-remove", args...)
-				res, err := cmd.CombinedOutput()
-				log.Debug(string(res))
-				if err != nil {
-					log.Warningf("[%s] error dropping stale db entries %v: %v: %s", repo, fix.remove, err, res)
-				}
-			}
-
-			if len(fix.readd) > 0 {
-				args := append([]string{"-s", "-v", "-p", "-n", dbFile}, fix.readd...)
-				cmd := exec.CommandContext(opCtx, "repo-add", args...)
-				res, err := cmd.CombinedOutput()
-				log.Debug(string(res))
-				if err != nil {
-					log.Warningf("[%s] error re-adding %d package(s) to db: %v: %s", repo, len(fix.readd), err, res)
-				}
-			}
-
-			if err := updateLastUpdated(); err != nil {
-				log.Warningf("error updating lastupdate: %v", err)
-			}
+			applyFix(opCtx, repo, fix)
 			unlockRepo(repoLockFile)
 			b.repoWG.Done()
 		case req := <-b.repoWithdraw[repo]:
@@ -183,6 +307,29 @@ func (b *BuildManager) repoWorker(ctx context.Context, repo string) {
 		}
 	}
 }
+
+// applyFix brings the database of fullRepo in line with fix.
+func applyFix(ctx context.Context, fullRepo string, fix repoDBFix) {
+	var update dbUpdate
+	if len(fix.remove) > 0 {
+		removed, err := updateRepoDB(ctx, fullRepo, "repo-remove", nil, fix.remove)
+		if err != nil {
+			log.Warningf("[%s] error dropping stale db entries %v: %v", fullRepo, fix.remove, err)
+		}
+		update = removed
+	}
+	if len(fix.readd) > 0 {
+		added, err := updateRepoDB(ctx, fullRepo, "repo-add", addOpts, fix.readd)
+		if err != nil {
+			log.Warningf("[%s] error re-adding %d package(s) to db: %v", fullRepo, len(fix.readd), err)
+		}
+		update = dbUpdate{changed: update.changed || added.changed, signed: added.signed}
+	}
+	recordUpdate(update)
+}
+
+// addOpts keep repo-add from replacing an entry with the same or an older version.
+var addOpts = []string{"-p", "-n"}
 
 // purgePackage removes pkg from its repo. repo-remove removes all names or
 // none, so the files and the row are only let go of once the database no longer
@@ -232,13 +379,10 @@ func purgePackage(ctx context.Context, pkg *ProtoPackage) {
 	for _, p := range owned {
 		names = append(names, p.Name)
 	}
+	var update dbUpdate
 	if len(names) > 0 {
-		args := append([]string{"-s", "-v", repoDBPath(pkg.FullRepo)}, names...)
-		cmd := exec.CommandContext(ctx, "repo-remove", args...)
-		res, err := cmd.CombinedOutput()
-		log.Debug(string(res))
-		if err != nil {
-			log.Warningf("[%s] repo-remove of %v failed, nothing purged: %v: %s", pkg.FullRepo, names, err, res)
+		if update, err = updateRepoDB(ctx, pkg.FullRepo, "repo-remove", nil, names); err != nil {
+			log.Warningf("[%s] repo-remove of %v failed, nothing purged: %v", pkg.FullRepo, names, err)
 			return
 		}
 	}
@@ -266,11 +410,7 @@ func purgePackage(ctx context.Context, pkg *ProtoPackage) {
 			log.Error(err)
 		}
 	}
-	if len(names) > 0 {
-		if err := updateLastUpdated(); err != nil {
-			log.Warningf("error updating lastupdate: %v", err)
-		}
-	}
+	recordUpdate(update)
 }
 
 // purgeBase returns the pkgbase a purge is about, the row's or else the
@@ -374,12 +514,9 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 		toAdd = append(toAdd, pkg.PkgFiles...)
 	}
 
-	args := append([]string{"-s", "-v", "-p", "-n", repoDBPath(fullRepo)}, toAdd...)
-	cmd := exec.CommandContext(ctx, "repo-add", args...)
-	res, err := cmd.CombinedOutput()
-	log.Debug(string(res))
+	update, err := updateRepoDB(ctx, fullRepo, "repo-add", addOpts, toAdd)
 	if err != nil {
-		log.Errorf("[%s] repo-add of %d package(s) failed: %v: %s", fullRepo, len(toAdd), err, res)
+		log.Errorf("[%s] repo-add of %d package(s) failed: %v", fullRepo, len(toAdd), err)
 	}
 
 	listing, err := readRepoListing(ctx, fullRepo)
@@ -390,12 +527,11 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 		return
 	}
 
-	allListed, anyListed := true, false
+	allListed := true
 	for _, pkg := range req.pkgs {
 		for _, file := range pkg.PkgFiles {
 			switch settleAdded(listing, file) {
 			case addListed:
-				anyListed = true
 				discardStaged(pkg)
 			case addSuperseded:
 				allListed = false
@@ -443,18 +579,14 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 	// paccache keeps the newest file of each pkgname, and while a file of this
 	// batch is not listed that need not be the listed one
 	if allListed {
-		cmd = exec.CommandContext(ctx, "paccache", "-rc", filepath.Join(conf.Basedir.Repo, fullRepo, "os", conf.Arch), "-k", "1") //nolint:gosec
-		res, err = cmd.CombinedOutput()
+		cmd := exec.CommandContext(ctx, "paccache", "-rc", filepath.Join(conf.Basedir.Repo, fullRepo, "os", conf.Arch), "-k", "1") //nolint:gosec
+		res, err := cmd.CombinedOutput()
 		log.Debug(string(res))
 		if err != nil {
 			log.Warningf("error running paccache: %v", err)
 		}
 	}
-	if anyListed {
-		if err := updateLastUpdated(); err != nil {
-			log.Warningf("error updating lastupdate: %v", err)
-		}
-	}
+	recordUpdate(update)
 }
 
 // discardStaged removes the staged file a published package was copied from.
@@ -556,12 +688,9 @@ func withdrawListed(ctx context.Context, fullRepo string, entries []releaseset.W
 				names = append(names, p.Name)
 			}
 		}
-		args := append([]string{"-s", "-v", repoDBPath(fullRepo)}, names...)
-		cmd := exec.CommandContext(ctx, "repo-remove", args...)
-		res, err := cmd.CombinedOutput()
-		log.Debug(string(res))
+		update, err := updateRepoDB(ctx, fullRepo, "repo-remove", nil, names)
 		if err != nil {
-			log.Warningf("[RS/%s] repo-remove of %v failed, nothing withdrawn: %v: %s", fullRepo, names, err, res)
+			log.Warningf("[RS/%s] repo-remove of %v failed, nothing withdrawn: %v", fullRepo, names, err)
 			return
 		}
 
@@ -571,9 +700,7 @@ func withdrawListed(ctx context.Context, fullRepo string, entries []releaseset.W
 				log.Warningf("[RS/%s] unable to delete withdrawn %s: %v", fullRepo, file, err)
 			}
 		}
-		if err := updateLastUpdated(); err != nil {
-			log.Warningf("error updating lastupdate: %v", err)
-		}
+		recordUpdate(update)
 
 		if listing, err = readRepoListing(ctx, fullRepo); err != nil {
 			log.Warningf("[RS/%s] database unreadable after withdrawing, rows left as they are: %v", fullRepo, err)

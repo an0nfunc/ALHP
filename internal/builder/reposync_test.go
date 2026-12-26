@@ -4,12 +4,17 @@ import (
 	"cmp"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/Morganamilo/go-srcinfo"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
@@ -430,5 +435,177 @@ func TestStaleDBLock(t *testing.T) {
 				t.Errorf("staleDBLock() = %t, want %t", stale, tc.want)
 			}
 		})
+	}
+}
+
+// withRepoTools sets up publishRepo with one package in a signed database, and a
+// second package that is not listed yet.
+func withRepoTools(t *testing.T) (listed, unlisted string) {
+	t.Helper()
+
+	testkit.NeedTools(t, "repo-add", "repo-remove", "bsdtar")
+	_, repoDir, _ := withPublishDirs(t)
+	listed = signedPackage(t, repoDir, "foo-1.0-1.1-x86_64.pkg.tar.zst", testkit.Pkgbase)
+	unlisted = signedPackage(t, repoDir, "bar-1.0-1.1-x86_64.pkg.tar.zst", "bar")
+	if got, err := updateRepoDB(t.Context(), publishRepo, "repo-add", addOpts, []string{listed}); err != nil || got != (dbUpdate{true, true}) {
+		t.Fatalf("setting up the database: %+v, %v", got, err)
+	}
+	return listed, unlisted
+}
+
+// options that tell who runs gpg to sign
+const (
+	signsRepoAdd = "--use-agent"
+	signsUs      = "--output"
+	signsAnyone  = "--detach-sign"
+)
+
+// failSigning puts a gpg first in PATH that fails when it is given option.
+func failSigning(t *testing.T, option string) {
+	t.Helper()
+
+	gpg, err := exec.LookPath("gpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	stub := "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = " + option + " ] && exit 2; done\nexec " + gpg + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "gpg"), []byte(stub), 0o755); err != nil { //nolint:gosec
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// not parallel: conf, the keyring and PATH are shared
+func TestUpdateRepoDB(t *testing.T) { //nolint:paralleltest
+	withSigningKey(t)
+	archive := func(kind string) string {
+		return filepath.Join(filepath.Dir(repoDBPath(publishRepo)), publishRepo+kind+".tar.xz")
+	}
+
+	tests := []struct {
+		name string
+		harm func(t *testing.T)
+		// add the unlisted package, otherwise the listed one again
+		add      bool
+		want     dbUpdate
+		wantErr  bool
+		unsigned float64
+	}{
+		{name: "repo-add signs with our key", harm: func(t *testing.T) { t.Helper(); failSigning(t, signsUs) },
+			add: true, want: dbUpdate{changed: true, signed: true}},
+		{name: "nothing to change", want: dbUpdate{signed: true}},
+		{name: "repo-add fails to sign", harm: func(t *testing.T) { t.Helper(); failSigning(t, signsRepoAdd) },
+			add: true, want: dbUpdate{changed: true, signed: true}},
+		{name: "nobody can sign", harm: func(t *testing.T) { t.Helper(); failSigning(t, signsAnyone) },
+			add: true, want: dbUpdate{changed: true}, unsigned: 2},
+		// repo-add refuses the database until it is signed again
+		{name: "signature of another generation", harm: func(t *testing.T) { t.Helper(); breakSignature(t, archive(".files")) },
+			add: true, want: dbUpdate{signed: true}, wantErr: true},
+		{name: "unreadable archive is not signed", harm: func(t *testing.T) {
+			t.Helper()
+			if err := os.WriteFile(archive(".files"), []byte("cut off"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, add: true, want: dbUpdate{}, wantErr: true, unsigned: 1},
+		{name: "leftover temporary signature", harm: func(t *testing.T) {
+			t.Helper()
+			temp := filepath.Join(filepath.Dir(repoDBPath(publishRepo)), ".tmp."+publishRepo+".db.tar.xz.sig")
+			if err := os.WriteFile(temp, []byte("cut off"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			failSigning(t, signsUs)
+		}, add: true, want: dbUpdate{changed: true, signed: true}},
+	}
+	for _, tt := range tests { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			listed, unlisted := withRepoTools(t)
+			if tt.harm != nil {
+				tt.harm(t)
+			}
+			target := listed
+			if tt.add {
+				target = unlisted
+			}
+			counted := testutil.ToFloat64(repoDBUnsigned.WithLabelValues(publishRepo))
+
+			got, err := updateRepoDB(t.Context(), publishRepo, "repo-add", addOpts, []string{target})
+			if got != tt.want || (err != nil) != tt.wantErr {
+				t.Errorf("updateRepoDB() = %+v, %v, want %+v, error %t", got, err, tt.want, tt.wantErr)
+			}
+			if n := testutil.ToFloat64(repoDBUnsigned.WithLabelValues(publishRepo)) - counted; n != tt.unsigned {
+				t.Errorf("counted %v unsigned archives, want %v", n, tt.unsigned)
+			}
+			if temps, _ := filepath.Glob(filepath.Join(filepath.Dir(repoDBPath(publishRepo)), ".tmp.*")); len(temps) != 0 {
+				t.Errorf("left %v behind", temps)
+			}
+
+			recordUpdate(got)
+			_, err = os.Stat(filepath.Join(conf.Basedir.Repo, lastUpdate))
+			if written := err == nil; written != (tt.want.changed && tt.want.signed) {
+				t.Errorf("lastupdate written: %t", written)
+			}
+		})
+	}
+}
+
+// not parallel: conf, the keyring and PATH are shared
+func TestCheckAllDBSignatures(t *testing.T) { //nolint:paralleltest
+	withSigningKey(t)
+	withRepoTools(t)
+	db := repoDBPath(publishRepo)
+	link := strings.TrimSuffix(db, ".tar.xz") + ".sig"
+	for _, path := range []string{db + ".sig", link} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checkAllDBSignatures(t.Context())
+	if valid, err := pkgfile.Package(db).HasValidSignature(); err != nil || !valid {
+		t.Errorf("database signature valid = %t, %v", valid, err)
+	}
+	if target, err := os.Readlink(link); err != nil || target != filepath.Base(db)+".sig" {
+		t.Errorf("%s points at %q, %v", filepath.Base(link), target, err)
+	}
+}
+
+// not parallel: conf is shared
+func TestRemoveDBTempsWhileRunning(t *testing.T) { //nolint:paralleltest
+	withPublishDirs(t)
+	temp := filepath.Join(filepath.Dir(repoDBPath(publishRepo)), ".tmp."+publishRepo+".db.tar.xz")
+	if err := os.WriteFile(temp, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// a process whose command line looks like repo-add
+	cmd := exec.Command("sh", "-c", "echo ready; read _", "repo-add")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// its command line is only complete once it runs
+	if _, err := stdout.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(repoDBPath(publishRepo)+".lck", []byte(strconv.Itoa(cmd.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	removeDBTemps(publishRepo)
+	if _, err := os.Stat(temp); err != nil {
+		t.Errorf("removed the file of a running repo-add: %v", err)
+	}
+	_ = stdin.Close()
+	_ = cmd.Wait()
+	removeDBTemps(publishRepo)
+	if _, err := os.Stat(temp); !os.IsNotExist(err) {
+		t.Errorf("leftover not removed: %v", err)
 	}
 }
