@@ -396,26 +396,30 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 		log.Panicf("rusage is not of type *syscall.Rusage, are we running on unix-like?")
 	}
 
-	pkgFiles, err := filepath.Glob(filepath.Join(filepath.Dir(p.Pkgbuild), "*.pkg.tar.zst"))
+	artifactDir := filepath.Dir(p.Pkgbuild)
+	pkgFiles, err := p.builtPackages(artifactDir)
+	if ioFault(err) {
+		return time.Since(start), p.requeueAfter(ctx, err)
+	}
 	if err != nil {
-		return time.Since(start), fmt.Errorf("error scanning builddir for artifacts: %w", err)
+		log.Warningf("[P] discarding %s->%s->%s: %v", p.FullRepo, p.Pkgbase, p.Version, err)
+		// Only the reason is stored as the log, like for a kernel release below. The
+		// log is public, so our paths are cut from it.
+		reason := strings.ReplaceAll(err.Error(), artifactDir+string(filepath.Separator), "")
+		if fErr := p.recordFailedBuild(ctx, start, reason+"\n", SkipReasonArtifacts); fErr != nil {
+			return time.Since(start), fErr
+		}
+		return time.Since(start), err
 	}
 
-	if len(pkgFiles) == 0 {
-		return time.Since(start), errors.New("no build-artifacts found")
-	}
-
+	copyFiles := make([]string, 0, 2*len(pkgFiles))
 	for _, file := range pkgFiles {
 		cmd = exec.Command("gpg", "--batch", "--detach-sign", file)
 		res, err := cmd.CombinedOutput()
 		if err != nil {
 			return time.Since(start), p.requeueAfter(ctx, fmt.Errorf("error while signing artifact: %w (%s)", err, string(res)))
 		}
-	}
-
-	copyFiles, err := filepath.Glob(filepath.Join(filepath.Dir(p.Pkgbuild), "*.pkg.tar.zst*"))
-	if err != nil {
-		return time.Since(start), fmt.Errorf("error scanning builddir for artifacts: %w", err)
+		copyFiles = append(copyFiles, file, file+".sig")
 	}
 
 	staged, err := stageArtifacts(copyFiles, p.level.targetDir(p.FullRepo))

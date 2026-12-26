@@ -54,6 +54,9 @@ const (
 	// SkipReasonKernelRelease marks a kernel build refused because its release
 	// still carries our pkgrel, which prebuilt module packages cannot load on.
 	SkipReasonKernelRelease = "kernel release carries build number"
+	// SkipReasonArtifacts marks a build refused because builtPackages would not
+	// accept what it left behind.
+	SkipReasonArtifacts = "unexpected build artifacts"
 	// SkipReasonSteppedAside marks a package withdrawn because Arch released it
 	// together with packages we do not serve at the new version yet.
 	SkipReasonSteppedAside = "stepped aside for a release"

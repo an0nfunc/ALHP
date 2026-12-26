@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"entgo.io/ent/dialect/sql"
@@ -191,14 +192,11 @@ func (pkg Package) PkginfoValues(keys ...string) (map[string][]string, error) {
 		scanner := bufio.NewScanner(tr)
 		for scanner.Scan() {
 			line := scanner.Text()
-			for _, key := range keys {
-				value, ok := strings.CutPrefix(line, key+" = ")
-				if !ok {
-					continue
-				}
-				if value = strings.TrimSpace(value); value != "" {
-					values[key] = append(values[key], value)
-				}
+			// spaces around the = are optional, as they are to repo-add
+			key, value, ok := strings.Cut(line, "=")
+			key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+			if ok && value != "" && slices.Contains(keys, key) {
+				values[key] = append(values[key], value)
 			}
 		}
 		if err := scanner.Err(); err != nil {
