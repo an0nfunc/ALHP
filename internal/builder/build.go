@@ -262,7 +262,8 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 		return time.Since(start), err
 	}
 	defer releaseCmd()
-	out := new(buildlog.Output)
+	buildManager.addresses.AddInterfaces()
+	out := &buildlog.Output{Hide: buildManager.addresses.Hide}
 	progress := sandbox.NewProgressWriter(out)
 	cmd.Stdout = progress
 	cmd.Stderr = progress
@@ -548,8 +549,9 @@ func (p *ProtoPackage) recordFailedBuild(ctx context.Context, start time.Time, b
 	if err := os.MkdirAll(p.level.logDir(p.March), 0o755); err != nil {
 		return fmt.Errorf("error creating logdir: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(p.level.logDir(p.March), p.Pkgbase+".log"), //nolint:gosec
-		[]byte(strings.ToValidUTF8(buildLog, "")), 0o644); err != nil {
+	// once more, for an address the server only got while the build was running
+	text := buildManager.addresses.Hide([]byte(strings.ToValidUTF8(buildLog, "")))
+	if err := os.WriteFile(filepath.Join(p.level.logDir(p.March), p.Pkgbase+".log"), text, 0o644); err != nil { //nolint:gosec
 		return fmt.Errorf("error writing to logdir: %w", err)
 	}
 

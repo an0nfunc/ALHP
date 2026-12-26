@@ -18,6 +18,7 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/buildlog"
 	"somegit.dev/ALHP/ALHP.GO/internal/makepkgconf"
+	"somegit.dev/ALHP/ALHP.GO/internal/ownaddr"
 	"somegit.dev/ALHP/ALHP.GO/internal/releaseset"
 	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
 	"somegit.dev/ALHP/ALHP.GO/internal/soname"
@@ -87,6 +88,7 @@ type BuildManager struct {
 	diskRetries       retryCounter
 	cycle             *cycleTracker
 	logs              buildlog.Logs
+	addresses         ownaddr.List
 	metrics           struct {
 		queueSize             *prometheus.GaugeVec
 		buildsKilled          *prometheus.CounterVec

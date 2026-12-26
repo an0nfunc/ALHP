@@ -20,24 +20,67 @@ const (
 	// finishedLogTTL is how long a finished build can still be read, so that
 	// whoever follows it gets to see how it ended.
 	finishedLogTTL = 2 * time.Minute
+
+	// maxHeld bounds what Output holds back. Longer than any address, even inside a
+	// host name.
+	maxHeld = 256
 )
 
 // Output holds what a build has written, readable while the build runs.
 type Output struct {
+	// Hide, if set, is applied to the output before it is stored.
+	Hide func([]byte) []byte
+
 	mu  sync.Mutex
 	buf bytes.Buffer
+	// held is the end of the output while it may be the start of an address.
+	held []byte
 }
 
 func (o *Output) Write(b []byte) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.buf.Write(b)
+	if o.Hide == nil {
+		return o.buf.Write(b)
+	}
+	text := append(o.held, b...) //nolint:gocritic
+	end := addressStart(text)
+	o.buf.Write(o.Hide(text[:end]))
+	o.held = bytes.Clone(text[end:])
+	return len(b), nil
 }
 
+// String returns the whole output. Only for finished builds, see release.
 func (o *Output) String() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.release()
 	return o.buf.String()
+}
+
+// release adds the held back text to the output. Only for when the build has stopped
+// writing, since an address could otherwise be split.
+func (o *Output) release() {
+	if len(o.held) > 0 {
+		o.buf.Write(o.Hide(o.held))
+		o.held = nil
+	}
+}
+
+// addressStart returns the start of an address that may be cut off at the end of text,
+// or len(text) if there is none. Public IPv4 and IPv6 addresses both start with a digit.
+func addressStart(text []byte) int {
+	start := len(text)
+	for i := len(text) - 1; i >= 0 && len(text)-i <= maxHeld; i-- {
+		switch c := text[i]; {
+		case '0' <= c && c <= '9':
+			start = i
+		case 'a' <= c && c <= 'f', 'A' <= c && c <= 'F', c == ':', c == '.', c == '-':
+		default:
+			return start
+		}
+	}
+	return start
 }
 
 // tail returns the last limit bytes and the offset they start at. It copies them,
@@ -97,6 +140,9 @@ func (l *Logs) Follow(key Key, out *Output, progress *sandbox.ProgressWriter) (f
 	l.logs[key] = running
 
 	return func(keep bool) {
+		out.mu.Lock()
+		out.release()
+		out.mu.Unlock()
 		last := read()
 		last.Done = true
 

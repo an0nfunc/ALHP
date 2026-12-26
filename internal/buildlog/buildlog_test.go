@@ -1,6 +1,7 @@
 package buildlog
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"somegit.dev/ALHP/ALHP.GO/internal/ownaddr"
 	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
@@ -59,6 +61,72 @@ func TestBuildOutputTail(t *testing.T) {
 	_, _ = out.Write(make([]byte, 1<<20))
 	if data, _ := out.tail(7); cap(data) > 1<<10 {
 		t.Fatalf("7 bytes hold on to %d", cap(data))
+	}
+}
+
+// However the output is cut into writes, nobody reads an address or the first half of
+// one, and nothing else changes.
+func TestOutputHidesAddresses(t *testing.T) {
+	t.Parallel()
+
+	const address, other = "2001:db8:12:3400:5054:ff:fe12:3456", "198.51.100.7"
+	const address4 = "203.0.113.47"
+	own := new(ownaddr.List)
+	own.Watch(t.Context(), func() []string { return []string{address, address4} })
+	text := "from [" + address + "]:443 to " + other + "\n.....\n\x1b[1;94m" + address4 + "\x1b[0m last " + address
+	want := strings.NewReplacer(address, ownaddr.Placeholder, address4, ownaddr.Placeholder).Replace(text)
+
+	for size := 1; size <= len(text); size++ {
+		out := &Output{Hide: own.Hide}
+		for rest := text; rest != ""; {
+			n := min(size, len(rest))
+			if written, err := out.Write([]byte(rest[:n])); written != n || err != nil {
+				t.Fatalf("Write() = %d, %v", written, err)
+			}
+			rest = rest[n:]
+			if data, _ := out.tail(1 << 10); !strings.HasPrefix(want, string(data)) {
+				t.Fatalf("writes of %d bytes: readers see %q", size, data)
+			}
+		}
+		if got := out.String(); got != want {
+			t.Fatalf("writes of %d bytes: got %q, want %q", size, got, want)
+		}
+	}
+}
+
+// Only what may be an address is held back, so that progress shows up at once.
+func TestOutputHoldsBackOnlyAddresses(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct{ text, want string }{
+		{"compiling", "compiling"},
+		{"tests/test_a.py .....", "tests/test_a.py ....."},
+		{"[ 45%]", "[ 45%]"},
+		{"listening on 198.51.", "listening on "},
+		{"from 2001:db8:", "from "},
+		{strings.Repeat("0", 2*maxHeld), strings.Repeat("0", maxHeld)},
+	} {
+		out := &Output{Hide: bytes.Clone}
+		_, _ = out.Write([]byte(tt.text))
+		if data, _ := out.tail(1 << 10); string(data) != tt.want {
+			t.Errorf("%q: readers see %q, want %q", tt.text, data, tt.want)
+		}
+	}
+}
+
+func TestFinishedLogHasHeldBackEnd(t *testing.T) {
+	t.Parallel()
+
+	logs, out := new(Logs), &Output{Hide: bytes.Clone}
+	progress := sandbox.NewProgressWriter(out)
+	finish := logs.Follow(testLogKey, out, progress)
+	_, _ = progress.Write([]byte("exit code 1"))
+	if _, s := readTestLog(t, logs, testLogKey); string(s.Data) != "exit code " {
+		t.Errorf("running: got %q", s.Data)
+	}
+	finish(true)
+	if _, s := readTestLog(t, logs, testLogKey); string(s.Data) != "exit code 1" {
+		t.Errorf("finished: got %q", s.Data)
 	}
 }
 

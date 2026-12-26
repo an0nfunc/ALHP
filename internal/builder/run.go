@@ -136,6 +136,7 @@ func Run(o Options) {
 	}
 
 	buildManager.setupMetrics(conf.Metrics.Port)
+	buildManager.addresses.Watch(ctx, func() []string { return conf.Build.ServerNames })
 
 	if networkIsolationEnabled() {
 		// refuse to start rather than silently build without isolation

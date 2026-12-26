@@ -59,6 +59,11 @@ build:
   # with nothing running, one build starts regardless.
   # default: 0, which disables this check
   min_free_space: "20gb"
+  # host names of this server. the public addresses they resolve to are replaced in build
+  # output, like those of its network interfaces. needed for an IPv4 address behind NAT,
+  # which no interface has.
+  # default: none
+  server_names: [ ]
   # kill a build that produces neither output nor meaningful CPU work for this long.
   # a build that is silent but busy (e.g. a long LTO link) is not affected.
   # accepts any time.ParseDuration string, "0" disables, default: 2h
