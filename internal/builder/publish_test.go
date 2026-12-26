@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 
@@ -120,5 +121,175 @@ func TestStateDisposition(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+const publishRepo = testkit.RepoExtra + "-" + testkit.MarchV3
+
+// withPublishDirs sets up the repo, work and debug directory of publishRepo and
+// returns where its packages are staged, published and where debug ones go.
+func withPublishDirs(t *testing.T) (waiting, repoDir, debugDir string) {
+	t.Helper()
+
+	withRepoConf(t, testkit.RepoExtra)
+	conf.March = []string{testkit.MarchV3}
+	conf.Basedir.Work, conf.Basedir.Debug = t.TempDir(), t.TempDir()
+	waiting = filepath.Join(conf.Basedir.Work, waitingDir, publishRepo)
+	repoDir = filepath.Join(conf.Basedir.Repo, publishRepo, "os", conf.Arch)
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return waiting, repoDir, filepath.Join(conf.Basedir.Debug, testkit.MarchV3)
+}
+
+func stateFile(t *testing.T, pkgbase string) {
+	t.Helper()
+
+	dir := filepath.Join(conf.Basedir.Work, stateDir, testkit.RepoExtra+"-"+conf.Arch)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, pkgbase), []byte(testkit.StateLine(pkgbase, "1.0-1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// not parallel: conf, db, buildManager and the keyring are shared
+func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
+	const (
+		good      = "nettle-1.0-1.1-x86_64.pkg.tar.zst"
+		goodDebug = "nettle-debug-1.0-1.1-x86_64.pkg.tar.zst"
+		split     = "foo-1.0-1.1-x86_64.pkg.tar.zst"
+		splitLib  = "foo-libs-1.0-1.1-x86_64.pkg.tar.zst"
+		splitDbg  = "foo-debug-1.0-1.1-x86_64.pkg.tar.zst"
+	)
+	rows := []*ent.DBPackage{
+		{ID: 1, Pkgbase: "nettle", Packages: []string{"nettle"}, Repository: testkit.RepoExtra, March: testkit.MarchV3},
+		{ID: 2, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase, "foo-libs"}, Repository: testkit.RepoExtra, March: testkit.MarchV3},
+	}
+	resign := func(t *testing.T, dir, file, pkginfo string) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(dir, file+".sig")); err != nil {
+			t.Fatal(err)
+		}
+		signedArchive(t, dir, file, pkginfo)
+	}
+	withSigningKey(t)
+
+	tests := []struct {
+		name string
+		// harm changes the staged files of foo
+		harm func(t *testing.T, dir string)
+		// refused: nothing of foo is published, and it is queued again
+		refused bool
+		// fault: the publish ends with an error and everything stays staged
+		fault bool
+	}{
+		{name: "everything valid", harm: func(*testing.T, string) {}},
+		{name: "invalid signature", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			breakSignature(t, filepath.Join(dir, splitLib))
+		}, refused: true},
+		{name: "missing signature", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			if err := os.Remove(filepath.Join(dir, splitLib+".sig")); err != nil {
+				t.Fatal(err)
+			}
+		}, refused: true},
+		{name: "invalid signature on the debug package", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			breakSignature(t, filepath.Join(dir, splitDbg))
+		}, refused: true},
+		{name: "other pkgbase", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			resign(t, dir, splitLib, "pkgname = foo-libs\npkgbase = bar\npkgver = 1.0-1.1\n")
+		}, refused: true},
+		{name: "other version", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			resign(t, dir, splitLib, "pkgname = foo-libs\npkgbase = foo\npkgver = 1.0-1.2\n")
+		}, refused: true},
+		{name: "repo-add would reject it", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			resign(t, dir, splitLib, "pkgbase = foo\n")
+		}, refused: true},
+		{name: "gpg not able to run", harm: func(t *testing.T, _ string) { t.Helper(); breakGPG(t) }, fault: true},
+	}
+	for _, tt := range tests { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			waiting, repoDir, debugDir := withPublishDirs(t)
+			fake, b := withFakeDB(t, rows...), withRepoManager(t)
+			stateFile(t, "nettle")
+			stateFile(t, testkit.Pkgbase)
+			signedPackage(t, waiting, good, "nettle")
+			signedPackage(t, waiting, goodDebug, "nettle", "xdata = pkgtype=debug")
+			signedPackage(t, waiting, split, testkit.Pkgbase)
+			signedPackage(t, waiting, splitLib, testkit.Pkgbase)
+			signedPackage(t, waiting, splitDbg, testkit.Pkgbase, "xdata = pkgtype=debug")
+			tt.harm(t, waiting)
+			for _, leftover := range []string{good + partSuffix, "gone-1-1-any.pkg.tar.zst" + partSuffix + ".sig"} {
+				if err := os.WriteFile(filepath.Join(repoDir, leftover), []byte("cut off"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := dirNames(t, waiting)
+
+			_, err := movePackagesLive(t.Context(), publishRepo)
+			if (err != nil) != tt.fault {
+				t.Fatalf("movePackagesLive() = %v, want error %t", err, tt.fault)
+			}
+
+			staged, published, debug := before, []string{}, []string{}
+			switch {
+			case tt.fault:
+			case tt.refused:
+				staged, published, debug = withSig(good), withSig(good), withSig(goodDebug)
+			default:
+				staged = withSig(good, split, splitLib)
+				published, debug = staged, withSig(goodDebug, splitDbg)
+			}
+			for _, dir := range []struct {
+				name, path string
+				want       []string
+			}{{"staged", waiting, staged}, {"published", repoDir, published}, {"debug", debugDir, debug}} {
+				if got := dirNames(t, dir.path); !slices.Equal(got, dir.want) {
+					t.Errorf("%s: got %v, want %v", dir.name, got, dir.want)
+				}
+			}
+			if got := len(fake.updated(`"tag_rev" = NULL`, "queued", testkit.Pkgbase)) == 1; got != tt.refused {
+				t.Errorf("foo queued again: %t, want %t (%v)", got, tt.refused, fake.updates)
+			}
+			if tt.fault {
+				return
+			}
+			added := make([]string, 0, len(published))
+			for _, pkg := range (<-b.repoAdd[publishRepo]).pkgs {
+				added = append(added, filepath.Base(pkg.PkgFiles[0]))
+			}
+			slices.Sort(added)
+			if !slices.Equal(withSig(added...), published) {
+				t.Errorf("queued %v for repo-add, published %v", added, published)
+			}
+		})
+	}
+}
+
+// A copy that cannot be written is a fault of the host.
+//
+// not parallel: the keyring is shared
+func TestPublishFilesCopyFails(t *testing.T) { //nolint:paralleltest
+	withSigningKey(t)
+	const first, second = "foo-1.0-1.1-x86_64.pkg.tar.zst", "foo-libs-1.0-1.1-x86_64.pkg.tar.zst"
+	staged, repoDir := t.TempDir(), t.TempDir()
+	dests := map[string]string{
+		signedPackage(t, staged, first, testkit.Pkgbase):  filepath.Join(repoDir, first),
+		signedPackage(t, staged, second, testkit.Pkgbase): filepath.Join(repoDir, "absent", second),
+	}
+
+	refusal, err := publishFiles(dests, testkit.Pkgbase)
+	if err == nil || refusal != "" {
+		t.Errorf("publishFiles() = %q, %v, want an error", refusal, err)
+	}
+	if got := dirNames(t, repoDir); len(got) != 0 {
+		t.Errorf("left %v in the repo", got)
 	}
 }

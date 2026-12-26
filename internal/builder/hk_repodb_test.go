@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
@@ -317,5 +318,61 @@ func TestReadMarchListing(t *testing.T) { //nolint:paralleltest
 		if names := listingNames(got[base]); !slices.Equal(names, tc.want) {
 			t.Errorf("%s: got %v, want %v", tc.name, names, tc.want)
 		}
+	}
+}
+
+// not parallel: conf, db, buildManager and the keyring are shared
+func TestRepoDBHKChecksFiles(t *testing.T) { //nolint:paralleltest
+	const (
+		oldFile = "foo-1.0-1.1-x86_64.pkg.tar.zst"
+		newFile = "foo-1.0-2.1-x86_64.pkg.tar.zst"
+		kept    = "nettle-1.0-1.1-x86_64.pkg.tar.zst"
+	)
+	withSigningKey(t)
+	row := &ent.DBPackage{
+		ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase}, Repository: testkit.RepoExtra, March: testkit.MarchV3,
+	}
+
+	tests := []struct {
+		name    string
+		rows    []*ent.DBPackage
+		pkgbase string
+		harm    func(t *testing.T, path string)
+		readd   bool
+	}{
+		{name: "valid", rows: []*ent.DBPackage{row}, pkgbase: testkit.Pkgbase, readd: true},
+		{name: "invalid signature", rows: []*ent.DBPackage{row}, pkgbase: testkit.Pkgbase, harm: breakSignature},
+		{name: "other pkgbase", rows: []*ent.DBPackage{row}, pkgbase: "bar"},
+		{name: "no row to check against", pkgbase: testkit.Pkgbase},
+		{name: "gpg not able to run", rows: []*ent.DBPackage{row}, pkgbase: testkit.Pkgbase,
+			harm: func(t *testing.T, _ string) { t.Helper(); breakGPG(t) }},
+	}
+	for _, tt := range tests { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			_, repoDir, _ := withPublishDirs(t)
+			withFakeDB(t, tt.rows...)
+			b := withRepoManager(t)
+			writeRepoDB(t, publishRepo, map[string]string{
+				"foo-1.0-1.1":    testkit.DescEntry(oldFile, testkit.Pkgbase, testkit.Pkgbase, "1.0-1.1"),
+				"nettle-1.0-1.1": testkit.DescEntry(kept, "nettle", "nettle", "1.0-1.1"),
+			})
+			path := signedPackage(t, repoDir, newFile, tt.pkgbase)
+			if tt.harm != nil {
+				tt.harm(t, path)
+			}
+
+			if err := repoDBHK(t.Context(), publishRepo, []string{path, filepath.Join(repoDir, kept)}); err != nil {
+				t.Fatal(err)
+			}
+			close(b.repoFix[publishRepo])
+			fix := <-b.repoFix[publishRepo]
+			var want repoDBFix
+			if tt.readd {
+				want = repoDBFix{readd: []string{path}, remove: []string{testkit.Pkgbase}}
+			}
+			if !slices.Equal(fix.readd, want.readd) || !slices.Equal(fix.remove, want.remove) {
+				t.Errorf("got %+v, want %+v", fix, want)
+			}
+		})
 	}
 }

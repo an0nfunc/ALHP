@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	log "github.com/sirupsen/logrus"
@@ -74,14 +76,9 @@ func dropSuperseded(ctx context.Context, fullRepo string, sets []releaseset.Set,
 		discardPackage(file)
 	}
 
-	repo, march := repodb.SplitRepo(fullRepo)
 	for _, base := range pkgbases {
 		log.Infof("[RS] %s->%s dropping staged build, Arch released past it: %s", fullRepo, base, releaseset.SetsOf(base, sets))
-		err := db.DBPackage.Update().Where(
-			dbpackage.Pkgbase(base), dbpackage.RepositoryEQ(repo), dbpackage.March(march),
-			dbpackage.StatusEQ(dbpackage.StatusBuilt),
-		).SetStatus(dbpackage.StatusQueued).ClearTagRev().Exec(ctx)
-		if err != nil {
+		if err := requeueStaged(ctx, fullRepo, base); err != nil {
 			log.Errorf("[RS] %s->%s error requeueing a dropped build: %v", fullRepo, base, err)
 		}
 	}
@@ -152,21 +149,134 @@ func discardPackage(file string) {
 	_ = os.Remove(file + ".sig")
 }
 
-// storeDebugPackage copies a debug artifact into the debug store, which is keyed by
-// march alone and holds packages that never get a db row of their own.
-func storeDebugPackage(pkg pkgfile.Package, march string) error {
-	if err := os.MkdirAll(filepath.Join(conf.Basedir.Debug, march), 0o755); err != nil {
-		return fmt.Errorf("unable to create folder for debug-packages: %w", err)
+// partSuffix marks a copy that is not checked yet. It goes last, since every scan
+// of a repo matches *.pkg.tar.zst.
+const partSuffix = ".part"
+
+// removeParts removes the copies an interrupted publish left in dir.
+func removeParts(dir string) error {
+	parts, err := filepath.Glob(filepath.Join(dir, "*.pkg.tar.zst"+partSuffix+"*"))
+	if err != nil {
+		return err
+	}
+	for _, part := range parts {
+		if err := os.Remove(part); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// stagedRow is what is staged of one row. It is published as a whole or not at
+// all.
+type stagedRow struct {
+	dbPkg *ent.DBPackage
+	state *upstream.StateInfo
+	files []string
+	// refusal is why nothing of it may be published, "" for none
+	refusal string
+}
+
+// stagedRows collects the staged files by the row they belong to.
+type stagedRows struct {
+	order []int
+	rows  map[int]*stagedRow
+	// debug holds the debug packages by pkgbase, after which makepkg names them
+	debug map[string][]string
+}
+
+func newStagedRows() *stagedRows {
+	return &stagedRows{rows: make(map[int]*stagedRow), debug: make(map[string][]string)}
+}
+
+func (s *stagedRows) add(dbPkg *ent.DBPackage, file string) *stagedRow {
+	row, ok := s.rows[dbPkg.ID]
+	if !ok {
+		row = &stagedRow{dbPkg: dbPkg}
+		s.rows[dbPkg.ID] = row
+		s.order = append(s.order, dbPkg.ID)
+	}
+	row.files = append(row.files, file)
+	return row
+}
+
+// takeDebug returns the debug packages of pkgbase and forgets them.
+func (s *stagedRows) takeDebug(pkgbase string) []string {
+	files := s.debug[pkgbase]
+	delete(s.debug, pkgbase)
+	return files
+}
+
+// publishFiles copies staged files and their signatures to dests, which maps each
+// file to its destination, and gives them their final names once every copy passed
+// the check. The signature goes first, so no package is ever visible without it.
+// refusal and err are those of checkSigned; with either set nothing got its final
+// name, unless a rename itself failed.
+func publishFiles(dests map[string]string, pkgbase string) (refusal string, err error) {
+	files := slices.Sorted(maps.Keys(dests))
+	defer func() {
+		for _, file := range files {
+			discardPackage(dests[file] + partSuffix)
+		}
+	}()
+
+	for _, file := range files {
+		part := dests[file] + partSuffix
+		if err := Copy(file, part); err != nil {
+			return "", err
+		}
+		// a missing signature is left to the check, which refuses the package
+		if err := Copy(file+".sig", part+".sig"); err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		refusal, err := checkSigned(pkgfile.Package(part), pkgbase)
+		if err != nil {
+			return "", err
+		}
+		if refusal != "" {
+			return filepath.Base(file) + ": " + refusal, nil
+		}
 	}
 
-	forPackage := strings.TrimSuffix(pkg.Name(), pkgfile.DebugSuffix)
-	log.Debugf("[MOVE] found debug package for package %s: %s", forPackage, pkg.Name())
-
-	dest := filepath.Join(conf.Basedir.Debug, march, filepath.Base(string(pkg)))
-	if _, err := os.Stat(dest); err == nil {
-		log.Warningf("[MOVE] overwrite existing debug infos for %s: %s", forPackage, dest)
+	for _, file := range files {
+		dest := dests[file]
+		if err := os.Rename(dest+partSuffix+".sig", dest+".sig"); err != nil {
+			return "", err
+		}
+		if err := os.Rename(dest+partSuffix, dest); err != nil {
+			return "", err
+		}
 	}
-	return Copy(string(pkg), dest)
+	return "", nil
+}
+
+// destinations maps files to their place in dir.
+func destinations(files []string, dir string) map[string]string {
+	dests := make(map[string]string, len(files))
+	for _, file := range files {
+		dests[file] = filepath.Join(dir, filepath.Base(file))
+	}
+	return dests
+}
+
+// requeueStaged queues the rows of pkgbase whose staged build was discarded.
+func requeueStaged(ctx context.Context, fullRepo, pkgbase string) error {
+	repo, march := repodb.SplitRepo(fullRepo)
+	return db.DBPackage.Update().Where(
+		dbpackage.Pkgbase(pkgbase), dbpackage.RepositoryEQ(repo), dbpackage.March(march),
+		dbpackage.StatusEQ(dbpackage.StatusBuilt),
+	).SetStatus(dbpackage.StatusQueued).ClearTagRev().Exec(ctx)
+}
+
+// refuseStaged discards the staged files of pkgbase and queues it again.
+func refuseStaged(ctx context.Context, fullRepo, pkgbase, refusal string, files []string) {
+	log.Errorf("[MOVE] %s->%s not publishing the build, queueing it again: %s", fullRepo, pkgbase, refusal)
+	for _, file := range files {
+		discardPackage(file)
+	}
+	if err := requeueStaged(ctx, fullRepo, pkgbase); err != nil {
+		log.Errorf("[MOVE] %s->%s error requeueing a refused build: %v", fullRepo, pkgbase, err)
+	}
 }
 
 // addable reports why repo-add would reject pkg on its own, nil when it would
@@ -217,8 +327,16 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 		return nil, err
 	}
 
-	toAdd := make([]*ProtoPackage, 0)
-	debugPkgs := 0
+	repoDir := filepath.Join(conf.Basedir.Repo, fullRepo, "os", conf.Arch)
+	debugDir := filepath.Join(conf.Basedir.Debug, march)
+	// the debug store is shared between repos, which are published one after another
+	for _, dir := range []string{repoDir, debugDir} {
+		if err := removeParts(dir); err != nil {
+			return nil, err
+		}
+	}
+
+	staged := newStagedRows()
 	// kept artifacts by why we could not publish them, so the gauge distinguishes a
 	// pkgname collision from a filesystem problem instead of pointing at the wrong one
 	kept := map[string]int{keptReasonUnresolved: 0, keptReasonState: 0}
@@ -247,11 +365,11 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			continue
 		}
 		if isDebug {
-			if err := storeDebugPackage(pkg, march); err != nil {
-				return nil, err
+			base := strings.TrimSuffix(pkg.Name(), pkgfile.DebugSuffix)
+			if _, err := os.Stat(filepath.Join(debugDir, filepath.Base(file))); err == nil {
+				log.Warningf("[MOVE] overwrite existing debug infos for %s: %s", base, filepath.Base(file))
 			}
-			debugPkgs++
-			discardPackage(file)
+			staged.debug[base] = append(staged.debug[base], file)
 			continue
 		}
 
@@ -262,6 +380,10 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			if ioFault(err) {
 				log.Warningf("[MOVE] cannot read %s, leaving in %s: %v", filepath.Base(file), waitingDir, err)
 				kept[keptReasonUnresolved]++
+				continue
+			}
+			if dbPkg, dErr := pkg.DBPackageIsolated(ctx, march, repo, db); dErr == nil {
+				staged.add(dbPkg, file).refusal = err.Error()
 				continue
 			}
 			log.Warningf("[MOVE] deleting %s, repo-add would reject it and its row is rebuilt once it counts as stuck: %v",
@@ -319,35 +441,13 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			continue
 		}
 
-		// a package published without its signature fails verification for
-		// everyone pulling it. The staged files stay until the repo worker finds
-		// the package listed.
-		dest := filepath.Join(conf.Basedir.Repo, fullRepo, "os", conf.Arch, filepath.Base(file))
-		if err := Copy(file, dest); err != nil {
-			return nil, err
-		}
-		if err := Copy(file+".sig", dest+".sig"); err != nil {
-			// roll the package back out of the repo dir. repoDBHK re-adds anything
-			// on disk the db does not list, and runs before the signature recheck
-			// that would catch it, so leaving it here publishes it unsigned
-			if rErr := os.Remove(dest); rErr != nil {
-				log.Errorf("[MOVE] unable to roll back unsigned %s, it will be published: %v", dest, rErr)
-			}
-			// a copy that failed mid-write leaves a truncated signature behind
-			_ = os.Remove(dest + ".sig")
-			return nil, err
-		}
-
-		toAdd = append(toAdd, &ProtoPackage{
-			DBPackage:  dbPkg,
-			PkgFiles:   []string{dest},
-			Version:    pkg.Version(),
-			March:      march,
-			State:      state,
-			stagedFile: file,
-		})
+		staged.add(dbPkg, file).state = state
 	}
 
+	toAdd, debugPkgs, err := publishStaged(ctx, fullRepo, staged, repoDir, debugDir)
+	if err != nil {
+		return nil, err
+	}
 	if len(toAdd) == 0 {
 		return nothingApplied(), nil
 	}
@@ -355,6 +455,69 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 	done := make(chan struct{})
 	buildManager.repoAdd[fullRepo] <- repoAddRequest{pkgs: toAdd, done: done}
 	return done, nil
+}
+
+// publishStaged puts the staged rows into repoDir and their debug packages into
+// debugDir, and returns what repo-add has to add. A refused row is discarded and
+// queued again. The first host fault ends it, with everything not refused still
+// staged: staged files stay until the repo worker finds the package listed.
+func publishStaged(ctx context.Context, fullRepo string, staged *stagedRows, repoDir, debugDir string,
+) (toAdd []*ProtoPackage, debugPkgs int, err error) {
+	if len(staged.debug) > 0 {
+		if err := os.MkdirAll(debugDir, 0o755); err != nil {
+			return nil, 0, fmt.Errorf("unable to create folder for debug-packages: %w", err)
+		}
+	}
+
+	_, march := repodb.SplitRepo(fullRepo)
+	for _, id := range staged.order {
+		row := staged.rows[id]
+		debug := staged.takeDebug(row.dbPkg.Pkgbase)
+		refusal := row.refusal
+		if refusal == "" {
+			dests := destinations(row.files, repoDir)
+			maps.Copy(dests, destinations(debug, debugDir))
+			if refusal, err = publishFiles(dests, row.dbPkg.Pkgbase); err != nil {
+				return nil, 0, err
+			}
+		}
+		if refusal != "" {
+			refuseStaged(ctx, fullRepo, row.dbPkg.Pkgbase, refusal, append(debug, row.files...))
+			continue
+		}
+
+		for _, file := range debug {
+			discardPackage(file)
+		}
+		debugPkgs += len(debug)
+		for _, file := range row.files {
+			toAdd = append(toAdd, &ProtoPackage{
+				DBPackage:  row.dbPkg,
+				PkgFiles:   []string{filepath.Join(repoDir, filepath.Base(file))},
+				Version:    pkgfile.Package(file).Version(),
+				March:      march,
+				State:      row.state,
+				stagedFile: file,
+			})
+		}
+	}
+
+	// debug packages whose row has nothing else to publish
+	for base, files := range staged.debug {
+		refusal, err := publishFiles(destinations(files, debugDir), base)
+		if err != nil {
+			return nil, 0, err
+		}
+		if refusal != "" {
+			refuseStaged(ctx, fullRepo, base, refusal, files)
+			continue
+		}
+		for _, file := range files {
+			discardPackage(file)
+		}
+		debugPkgs += len(files)
+	}
+	return toAdd, debugPkgs, nil
 }
 
 func Copy(srcPath, dstPath string) (err error) {

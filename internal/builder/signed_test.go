@@ -1,0 +1,211 @@
+package builder
+
+import (
+	"context"
+	"database/sql/driver"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	stdsql "database/sql"
+
+	"entgo.io/ent/dialect"
+	"entgo.io/ent/dialect/sql"
+	"github.com/prometheus/client_golang/prometheus"
+	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
+	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
+)
+
+// fakeDB answers every query with those of rows whose id or one of whose
+// packages is among its arguments, and records the updates instead of applying
+// them.
+type fakeDB struct {
+	rows []*ent.DBPackage
+
+	mu      sync.Mutex
+	updates []string
+}
+
+func (f *fakeDB) Exec(_ context.Context, query string, args, v any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updates = append(f.updates, fmt.Sprint(query, args))
+	if res, ok := v.(*sql.Result); ok {
+		*res = driver.RowsAffected(1)
+	}
+	return nil
+}
+
+func (f *fakeDB) Query(_ context.Context, _ string, args, v any) error {
+	list, _ := args.([]any)
+	found := slices.DeleteFunc(slices.Clone(f.rows), func(row *ent.DBPackage) bool {
+		return !slices.ContainsFunc(list, func(arg any) bool {
+			return arg == any(row.ID) || slices.Contains(row.Packages, strings.Trim(fmt.Sprint(arg), `"`))
+		})
+	})
+	*v.(*sql.Rows) = sql.Rows{ColumnScanner: &fakeRows{rows: found}}
+	return nil
+}
+
+func (f *fakeDB) Tx(context.Context) (dialect.Tx, error) { return dialect.NopTx(f), nil } //nolint:ireturn
+func (f *fakeDB) Close() error                           { return nil }
+func (f *fakeDB) Dialect() string                        { return dialect.Postgres }
+
+// updated returns the recorded updates that name every one of parts.
+func (f *fakeDB) updated(parts ...string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(f.updates), func(update string) bool {
+		return slices.ContainsFunc(parts, func(part string) bool { return !strings.Contains(update, part) })
+	})
+}
+
+type fakeRows struct {
+	rows []*ent.DBPackage
+	cur  *ent.DBPackage
+}
+
+func (*fakeRows) Close() error                               { return nil }
+func (*fakeRows) ColumnTypes() ([]*stdsql.ColumnType, error) { return nil, nil }
+func (*fakeRows) Err() error                                 { return nil }
+func (*fakeRows) NextResultSet() bool                        { return false }
+
+func (*fakeRows) Columns() ([]string, error) {
+	return []string{dbpackage.FieldID, dbpackage.FieldPkgbase, dbpackage.FieldRepository, dbpackage.FieldMarch}, nil
+}
+
+func (r *fakeRows) Next() bool {
+	if len(r.rows) == 0 {
+		return false
+	}
+	r.cur, r.rows = r.rows[0], r.rows[1:]
+	return true
+}
+
+func (r *fakeRows) Scan(dest ...any) error {
+	for i, value := range []any{int64(r.cur.ID), r.cur.Pkgbase, r.cur.Repository.String(), r.cur.March} {
+		if err := dest[i].(stdsql.Scanner).Scan(value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// withFakeDB makes db answer with rows. Callers must not run in parallel with
+// each other.
+func withFakeDB(t *testing.T, rows ...*ent.DBPackage) *fakeDB {
+	t.Helper()
+
+	prev, fake := db, &fakeDB{rows: rows}
+	db = ent.NewClient(ent.Driver(fake))
+	t.Cleanup(func() { db = prev })
+	return fake
+}
+
+// withRepoManager gives buildManager the channels and metrics of publishRepo.
+func withRepoManager(t *testing.T) *BuildManager {
+	t.Helper()
+
+	prev := buildManager
+	b := &BuildManager{
+		repoAdd:   map[string]chan repoAddRequest{publishRepo: make(chan repoAddRequest, 1)},
+		repoFix:   map[string]chan repoDBFix{publishRepo: make(chan repoDBFix, 1)},
+		repoPurge: map[string]chan []*ProtoPackage{publishRepo: make(chan []*ProtoPackage, 10)},
+		alpmMutex: new(sync.RWMutex),
+	}
+	b.metrics.waitingUnmovable = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "waiting", Help: "waiting"},
+		[]string{labelRepository, "reason"})
+	buildManager = b
+	t.Cleanup(func() { buildManager = prev })
+	return b
+}
+
+// withSigningKey loads a new throwaway key that is not gpg's default one. Callers
+// must not run in parallel with each other.
+func withSigningKey(t *testing.T) {
+	t.Helper()
+
+	testkit.Keyring(t)
+	testkit.NewKey(t, "default", "never")
+	if err := pkgfile.LoadSigningKeys([]string{testkit.NewKey(t, "alhp", "never")}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// signedPackage writes a package of pkgbase that matches its file name, and signs
+// it.
+func signedPackage(t *testing.T, dir, file, pkgbase string, lines ...string) string {
+	t.Helper()
+
+	pkg := pkgfile.Package(file)
+	return signedArchive(t, dir, file, "pkgname = "+pkg.Name()+"\npkgbase = "+pkgbase+"\npkgver = "+pkg.Version()+"\n"+
+		strings.Join(lines, "\n")+"\n")
+}
+
+// signedArchive writes a signed package with the given .PKGINFO.
+func signedArchive(t *testing.T, dir, file, pkginfo string) string {
+	t.Helper()
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, file)
+	testkit.WriteTestPackage(t, path, []testkit.TarMember{{Name: pkgfile.PkginfoName, Content: []byte(pkginfo)}})
+	if err := pkgfile.Sign(path, path+".sig"); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// breakSignature replaces the signature of path with that of other content.
+func breakSignature(t *testing.T, path string) {
+	t.Helper()
+
+	other := filepath.Join(t.TempDir(), "other")
+	if err := os.WriteFile(other, []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path + ".sig"); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := pkgfile.Sign(other, path+".sig"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// breakGPG points gpg at a keyring that does not exist, so no check can run.
+func breakGPG(t *testing.T) {
+	t.Helper()
+	t.Setenv("GNUPGHOME", filepath.Join(t.TempDir(), "absent"))
+}
+
+// dirNames lists the files in dir, which may be missing.
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+// withSig lists each file with its signature, sorted.
+func withSig(files ...string) []string {
+	names := make([]string, 0, 2*len(files))
+	for _, file := range files {
+		names = append(names, file, file+".sig")
+	}
+	slices.Sort(names)
+	return names
+}

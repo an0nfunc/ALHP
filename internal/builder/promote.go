@@ -51,11 +51,13 @@ type heldJudgement struct {
 	depBehind string
 	// sonames the stable repos no longer provide although the mirror is in step
 	stale []soname.Mismatch
+	// signatures and .PKGINFO could not be checked
+	checkErr error
 }
 
 // outcome returns what to do, with the drop reason or the stable row's wait
 // reason. A mirror that is behind is waited for, never taken for a mismatch.
-func (j heldJudgement) outcome() (what heldOutcome, reason string) {
+func (j *heldJudgement) outcome() (what heldOutcome, reason string) {
 	switch {
 	case !j.filesOK, !j.numberClear:
 		return heldDrop, dropReasonUnusable
@@ -65,6 +67,8 @@ func (j heldJudgement) outcome() (what heldOutcome, reason string) {
 		return heldWait, "waiting for " + j.depBehind
 	case len(j.stale) > 0:
 		return heldDrop, dropReasonSoname
+	case j.checkErr != nil:
+		return heldWait, "waiting for the signature check"
 	default:
 		return heldPromote, ""
 	}
@@ -297,8 +301,43 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 		j.syncErr = err
 		return j, nil, false
 	}
+	if len(j.stale) > 0 {
+		return j, nil, false
+	}
+
+	// last, since it reads every file in full
+	refusal, err := checkHeld(own, held.row.Pkgbase, held.row.LastVersionBuild)
+	if err != nil {
+		log.Errorf("[PB] %s->%s cannot check the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+		j.checkErr = err
+		return j, nil, false
+	}
+	if refusal != "" {
+		log.Errorf("[PB] %s->%s refusing the %s build: %s", pkg.FullRepo, pkg.Pkgbase, held.level, refusal)
+		j.filesOK = false
+		return j, nil, false
+	}
 	sonames, sonamesFiles = index.Baseline(scan)
 	return j, sonames, sonamesFiles
+}
+
+// checkHeld is checkSigned for every file of a held build, which also have to
+// be of the version the row recorded for it.
+func checkHeld(files []string, pkgbase, version string) (refusal string, err error) {
+	for _, file := range files {
+		pkg := pkgfile.Package(file)
+		if pkg.Version() != version {
+			return fmt.Sprintf("%s is not version %s", filepath.Base(file), version), nil
+		}
+		refusal, err := checkSigned(pkg, pkgbase)
+		if err != nil {
+			return "", err
+		}
+		if refusal != "" {
+			return filepath.Base(file) + ": " + refusal, nil
+		}
+	}
+	return "", nil
 }
 
 // takeHeld publishes a build a level holds for pkg's tag instead of building

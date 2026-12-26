@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jguer/go-alpm/v2"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
@@ -55,6 +56,8 @@ func TestHeldOutcome(t *testing.T) {
 		{"dependency behind", heldJudgement{filesOK: true, numberClear: true, depBehind: "libfoo==2-1"}, heldWait,
 			"waiting for libfoo==2-1"},
 		{"soname mismatch", heldJudgement{filesOK: true, numberClear: true, stale: mismatch}, heldDrop, dropReasonSoname},
+		{"signatures not checked", heldJudgement{filesOK: true, numberClear: true, checkErr: errors.New("no gpg")}, heldWait,
+			"waiting for the signature check"},
 		{"promote", heldJudgement{filesOK: true, numberClear: true}, heldPromote, ""},
 		{"files missing and mirror behind", heldJudgement{numberClear: true, depBehind: "libfoo==2-1"}, heldDrop, dropReasonUnusable},
 		{"mirror behind and soname mismatch", heldJudgement{filesOK: true, numberClear: true, depBehind: "libfoo==2-1", stale: mismatch},
@@ -314,5 +317,58 @@ func TestOrphanHeld(t *testing.T) {
 		if got := orphanHeld(tt.files, owned); !slices.Equal(got, tt.want) {
 			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
 		}
+	}
+}
+
+// not parallel: buildManager, alpmHandle and the keyring are shared
+func TestJudgeHeldChecksFiles(t *testing.T) { //nolint:paralleltest
+	withSigningKey(t)
+	withRepoManager(t)
+	h, err := alpm.Initialize(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := alpmHandle
+	alpmHandle = h
+	t.Cleanup(func() {
+		alpmHandle = prev
+		_ = h.Release()
+	})
+
+	tests := []struct {
+		name string
+		// version is what the row recorded
+		version string
+		pkgbase string
+		harm    func(t *testing.T, path string)
+		want    heldOutcome
+	}{
+		{name: "valid", version: testkit.VersionNew, pkgbase: heldBase, want: heldPromote},
+		{name: "invalid signature on the debug package", version: testkit.VersionNew, pkgbase: heldBase, harm: breakSignature, want: heldDrop},
+		{name: "other pkgbase", version: testkit.VersionNew, pkgbase: "bar", want: heldDrop},
+		{name: "other version", version: "1.0-2.2", pkgbase: heldBase, want: heldDrop},
+		{name: "gpg not able to run", version: testkit.VersionNew, pkgbase: heldBase,
+			harm: func(t *testing.T, _ string) { t.Helper(); breakGPG(t) }, want: heldWait},
+	}
+	for _, tt := range tests { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			own := []string{
+				signedPackage(t, dir, heldFile, tt.pkgbase),
+				signedPackage(t, dir, heldDbgFile, tt.pkgbase, "xdata = pkgtype=debug"),
+			}
+			if tt.harm != nil {
+				tt.harm(t, own[1])
+			}
+			held := heldRow{level: &level{name: levelTesting}, row: &ent.DBPackage{
+				Pkgbase: heldBase, Packages: []string{heldBase}, MaxVersionBase: "1.0-2", BuildNo: 1, LastVersionBuild: tt.version,
+			}}
+
+			j, _, _ := judgeHeld(&ProtoPackage{Pkgbase: heldBase, DBPackage: &ent.DBPackage{}}, held, own,
+				[]string{own[0] + ".sig", own[1] + ".sig"})
+			if got, reason := j.outcome(); got != tt.want {
+				t.Errorf("got outcome %d (%s), want %d", got, reason, tt.want)
+			}
+		})
 	}
 }

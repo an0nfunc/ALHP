@@ -11,6 +11,7 @@ import (
 
 	"github.com/Jguer/go-alpm/v2"
 	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
 )
@@ -93,10 +94,45 @@ func repoDBHK(ctx context.Context, fullRepo string, onDisk []string) error {
 		})
 	})
 
+	dropUnchecked(ctx, fullRepo, &fix)
+
 	if len(fix.readd) > 0 || len(fix.remove) > 0 {
 		buildManager.repoFix[fullRepo] <- fix
 	}
 	return nil
+}
+
+// dropUnchecked takes every re-add out of fix whose file fails the check a publish
+// makes, or cannot be checked, together with the removal paired with it, so the
+// database entry stays as it is.
+func dropUnchecked(ctx context.Context, fullRepo string, fix *repoDBFix) {
+	fix.readd = slices.DeleteFunc(fix.readd, func(path string) bool {
+		pkg := pkgfile.Package(path)
+		refusal, err := checkRepoFile(ctx, fullRepo, pkg)
+		if err == nil && refusal == "" {
+			return false
+		}
+		if err != nil {
+			log.Warningf("[HK/%s] not re-adding %s, unable to check it: %v", fullRepo, filepath.Base(path), err)
+		} else {
+			log.Errorf("[HK/%s] not re-adding %s: %s", fullRepo, filepath.Base(path), refusal)
+		}
+		fix.remove = slices.DeleteFunc(fix.remove, func(name string) bool { return name == pkg.Name() })
+		return true
+	})
+}
+
+// checkRepoFile is checkSigned against the row that owns pkg.
+func checkRepoFile(ctx context.Context, fullRepo string, pkg pkgfile.Package) (refusal string, err error) {
+	repo, march := repodb.SplitRepo(fullRepo)
+	row, err := pkg.DBPackageIsolated(ctx, march, repo, db)
+	if ent.IsNotSingular(err) {
+		row, err = pkgfile.ResolveOwner(ctx, pkg, march, repo, db)
+	}
+	if err != nil {
+		return "", err
+	}
+	return checkSigned(pkg, row.Pkgbase)
 }
 
 // diffRepoDB works out how to bring a repo db back in line with the packages on
@@ -174,10 +210,16 @@ const maxDBFixFraction = 10
 // answers an empty archive, and lists a zero-byte file as an empty archive.
 func readRepoListing(ctx context.Context, fullRepo string) ([]repodb.Entry, error) {
 	dbFile := repoDBPath(fullRepo)
-	stat, err := os.Stat(dbFile)
-	if os.IsNotExist(err) {
+	if _, err := os.Stat(dbFile); os.IsNotExist(err) {
 		return nil, nil
 	}
+	return readRepoArchive(ctx, dbFile, fullRepo)
+}
+
+// readRepoArchive lists the entries of the .db or .files archive at dbFile, which
+// both carry the desc files.
+func readRepoArchive(ctx context.Context, dbFile, fullRepo string) ([]repodb.Entry, error) {
+	stat, err := os.Stat(dbFile)
 	if err != nil {
 		return nil, err
 	}

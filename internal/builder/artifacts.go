@@ -64,15 +64,40 @@ func (p *ProtoPackage) checkBuiltPackage(pkg pkgfile.Package) error {
 		return errors.New("has a signature we did not make")
 	}
 
+	return checkPkginfo(pkg, p.Pkgbase)
+}
+
+// checkPkginfo refuses pkg unless its .PKGINFO names pkgbase and the pkgname and
+// version of its file name.
+func checkPkginfo(pkg pkgfile.Package, pkgbase string) error {
 	values, err := pkg.PkginfoValues("pkgname", "pkgbase", "pkgver")
 	if err != nil {
 		return err
 	}
-	for key, want := range map[string]string{"pkgname": pkg.Name(), "pkgbase": p.Pkgbase, "pkgver": p.Version} {
+	for key, want := range map[string]string{"pkgname": pkg.Name(), "pkgbase": pkgbase, "pkgver": pkg.Version()} {
 		if got := values[key]; !slices.Equal(got, []string{want}) {
 			return fmt.Errorf("%s in %s is %q, expected %q", key, pkgfile.PkginfoName, got, want)
 		}
 	}
 
 	return nil
+}
+
+// checkSigned returns why pkg must not be published as a package of pkgbase, ""
+// when it may. An error means the check could not run and says nothing about the
+// package.
+func checkSigned(pkg pkgfile.Package, pkgbase string) (refusal string, err error) {
+	valid, err := pkg.HasValidSignature()
+	if err != nil {
+		return "", err
+	}
+	if !valid {
+		return "no valid signature", nil
+	}
+	if err := checkPkginfo(pkg, pkgbase); ioFault(err) {
+		return "", err
+	} else if err != nil {
+		return err.Error(), nil //nolint:nilerr // it is the verdict
+	}
+	return "", nil
 }
