@@ -19,29 +19,33 @@ func Construct(pkgver, pkgrel, epoch string) string {
 	return epoch + ":" + pkgver + "-" + pkgrel
 }
 
-// DriftToMain reports whether a package must be built from the packaging repo's
-// main branch instead of the ref state.git pins.
+// Tag returns the name of the tag Arch's packaging repos give version. Git allows
+// neither ":" nor "~" in one.
+func Tag(version string) string {
+	return strings.NewReplacer(":", "-", "~", ".").Replace(version)
+}
+
+// Drifted reports whether a package must be built from the tag of the version
+// upstream publishes instead of the tag state.git pins.
 //
 // syncVer is what upstream actually publishes, stateVer what state.git records,
 // repoVer what we published ourselves (empty when we never built it). Drift is
 // state.git lagging upstream, so only syncVer against stateVer decides it:
 // comparing against repoVer instead would call every ordinary update drift, since
-// we are behind upstream by definition until we build it, and main carries tags
-// upstream staged for testing or staging but never released.
+// we are behind upstream by definition until we build it.
 //
 // repoVer gates the rebuild rather than defining drift. Once we have caught up
 // with upstream there is nothing left to chase, which is what stops a stale state
 // file from re-triggering a build every cycle.
-func DriftToMain(syncVer, stateVer, repoVer string) bool {
+func Drifted(syncVer, stateVer, repoVer string) bool {
 	if alpm.VerCmp(syncVer, stateVer) <= 0 {
 		return false
 	}
 	return repoVer == "" || alpm.VerCmp(syncVer, repoVer) > 0
 }
 
-// AheadOfUpstream reports whether ver is a version no upstream repo carries,
-// which is what a build from main looks like when it picked up a tag staged for
-// testing or staging.
+// AheadOfUpstream reports whether ver is a version no upstream repo carries, like
+// one that was only tagged for testing or staging.
 //
 // Being ahead of stateVer alone is a legitimate drift rebuild, and being ahead of
 // syncVer alone is just building before the mirror synced. Both together mean

@@ -490,7 +490,7 @@ func TestBuildQueueWaitsForDisk(t *testing.T) { //nolint:paralleltest
 			queue := make([]*ProtoPackage, len(tt.peaks))
 			for i, peak := range tt.peaks {
 				queue[i] = estimatePkg(fmt.Sprintf("p%d", i), testkit.MarchV3, datasize.GB, time.Hour)
-				queue[i].Version, queue[i].State = verOldRel1, &upstream.StateInfo{TagVer: verOldRel1}
+				queue[i].Version, queue[i].State = verOldRel1, &upstream.StateInfo{TagVer: verOldRel1, TagRev: testkit.Rev}
 				queue[i].DBPackage.MaxDisk = peak
 			}
 
@@ -526,7 +526,7 @@ func TestBuildQueueSurvivesLostSignal(t *testing.T) { //nolint:paralleltest
 		return errors.New("interrupted")
 	})
 	pkg := estimatePkg("a", testkit.MarchV3, datasize.GB, time.Hour)
-	pkg.Version, pkg.State = verOldRel1, &upstream.StateInfo{TagVer: verOldRel1}
+	pkg.Version, pkg.State = verOldRel1, &upstream.StateInfo{TagVer: verOldRel1, TagRev: testkit.Rev}
 
 	done := make(chan error, 1)
 	go func() {

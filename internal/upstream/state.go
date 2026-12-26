@@ -22,7 +22,8 @@ type StateInfo struct {
 	Pkgbase string
 	PkgVer  string
 	TagVer  string
-	TagRev  string
+	// TagRev is the id of the annotated tag object, not of the commit it points to
+	TagRev string
 }
 
 // StateFileMeta reads repo, sub-repo and arch from the directory a state file is

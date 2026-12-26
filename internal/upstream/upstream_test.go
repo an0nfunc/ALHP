@@ -12,12 +12,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sethvargo/go-retry"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
@@ -158,11 +161,13 @@ func TestTreeClonesOncePerKey(t *testing.T) {
 	var calls atomic.Int64
 	u := testUpstream(t, "https://example.invalid", testkit.FakeClone(&calls))
 
+	rev := testkit.TagRev(t, testkit.Tag)
+
 	var wg sync.WaitGroup
 	dirs := make([]string, 8)
 	for i := range dirs {
 		wg.Go(func() {
-			dir, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag)
+			dir, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag, rev)
 			if err != nil {
 				t.Errorf("tree: %v", err)
 			}
@@ -174,15 +179,27 @@ func TestTreeClonesOncePerKey(t *testing.T) {
 	if n := calls.Load(); n != 1 {
 		t.Errorf("%d concurrent callers on one key cloned %d times, want 1", len(dirs), n)
 	}
-	if want := filepath.Join(u.cacheDir, testkit.Pkgbase, testkit.Tag); slices.ContainsFunc(dirs, func(d string) bool { return d != want }) {
+	want := filepath.Join(u.cacheDir, testkit.Pkgbase, testkit.Tag+"@"+rev)
+	if slices.ContainsFunc(dirs, func(d string) bool { return d != want }) {
 		t.Errorf("tree dirs = %q, want all %q", dirs, want)
 	}
 
-	if _, err := u.Tree(t.Context(), testkit.Pkgbase, "main"); err != nil {
-		t.Fatalf("tree at another ref: %v", err)
+	if _, err := u.TagTree(t.Context(), testkit.Pkgbase, "2-1"); err != nil {
+		t.Fatalf("tree at another tag: %v", err)
 	}
 	if n := calls.Load(); n != 2 {
-		t.Errorf("another ref cloned %d times in total, want 2", n)
+		t.Errorf("another tag cloned %d times in total, want 2", n)
+	}
+
+	// the same tag at another revision must not get the checkout of the first
+	if _, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag, testkit.Rev); !errors.Is(err, ErrSourceUnavailable) {
+		t.Errorf("tree at another revision = %v, want ErrSourceUnavailable", err)
+	}
+	if n := calls.Load(); n != 3 {
+		t.Errorf("another revision cloned %d times in total, want 3", n)
+	}
+	if _, err := os.Stat(filepath.Join(dirs[0], "PKGBUILD")); err != nil {
+		t.Errorf("another revision removed the first checkout: %v", err)
 	}
 }
 
@@ -194,7 +211,7 @@ func TestTreeCachesFailure(t *testing.T) {
 	u.maxRetries = 0
 
 	for range 3 {
-		if _, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag); err == nil {
+		if _, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag, testkit.Rev); err == nil {
 			t.Fatal("tree succeeded on a failing clone")
 		}
 	}
@@ -209,10 +226,10 @@ func TestTreeRefusesInvalidMeta(t *testing.T) {
 	var calls atomic.Int64
 	u := testUpstream(t, "https://example.invalid", testkit.FakeClone(&calls))
 
-	for _, tc := range []struct{ pkgbase, ref string }{{"..", testkit.Tag}, {testkit.Pkgbase, "../../x"}, {testkit.Pkgbase, ""}} {
-		_, err := u.Tree(t.Context(), tc.pkgbase, tc.ref)
+	for _, tc := range []struct{ pkgbase, tag string }{{"..", testkit.Tag}, {testkit.Pkgbase, "../../x"}, {testkit.Pkgbase, ""}} {
+		_, err := u.Tree(t.Context(), tc.pkgbase, tc.tag, testkit.Rev)
 		if !errors.Is(err, ErrInvalidMeta) {
-			t.Errorf("tree(%q, %q) = %v, want ErrInvalidMeta", tc.pkgbase, tc.ref, err)
+			t.Errorf("tree(%q, %q) = %v, want ErrInvalidMeta", tc.pkgbase, tc.tag, err)
 		}
 	}
 	if n := calls.Load(); n != 0 {
@@ -378,7 +395,7 @@ func TestTreeAnsweredIsNotRetried(t *testing.T) {
 			u := testUpstream(t, "https://example.invalid", testkit.FailClone(&calls, msg))
 			u.failures.Store(maxUpstreamFailures - 1)
 
-			if _, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag); !errors.Is(err, ErrSourceUnavailable) {
+			if _, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag, testkit.Rev); !errors.Is(err, ErrSourceUnavailable) {
 				t.Errorf("tree = %v, want ErrSourceUnavailable", err)
 			}
 			if n := calls.Load(); n != 1 {
@@ -403,7 +420,7 @@ func TestTreeRetriesTransientFailure(t *testing.T) {
 		return succeed(ctx, url, ref, dir)
 	})
 
-	if _, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag); err != nil {
+	if _, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag, testkit.TagRev(t, testkit.Tag)); err != nil {
 		t.Fatalf("tree after two transient failures: %v", err)
 	}
 	if calls.Load() != 1 || failed.Load() != 2 {
@@ -424,14 +441,14 @@ func TestTreeBreakerStopsRetries(t *testing.T) {
 	u := testUpstream(t, statusServer(t, &status, &requests).URL, testkit.TransientClone(&calls))
 	u.maxRetries = 100
 
-	if _, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag); !errors.Is(err, ErrUpstreamUnavailable) {
+	if _, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag, testkit.Rev); !errors.Is(err, ErrUpstreamUnavailable) {
 		t.Errorf("tree = %v, want ErrUpstreamUnavailable", err)
 	}
 	if n := calls.Load(); n != maxUpstreamFailures {
 		t.Errorf("cloned %d times, want %d", n, maxUpstreamFailures)
 	}
 
-	if _, err := u.Tree(t.Context(), "other", testkit.Tag); !errors.Is(err, ErrUpstreamUnavailable) {
+	if _, err := u.Tree(t.Context(), "other", testkit.Tag, testkit.Rev); !errors.Is(err, ErrUpstreamUnavailable) {
 		t.Errorf("tree of another package = %v, want ErrUpstreamUnavailable", err)
 	}
 	if _, err := u.FetchSrcinfo(t.Context(), "other", testkit.Tag); !errors.Is(err, ErrUpstreamUnavailable) {
@@ -490,7 +507,7 @@ func TestTreeErrorContract(t *testing.T) {
 			u := testUpstream(t, "https://example.invalid", testkit.TransientClone(new(atomic.Int64)))
 			tc.setup(u)
 
-			_, err := u.Tree(t.Context(), tc.pkgbase, testkit.Tag)
+			_, err := u.Tree(t.Context(), tc.pkgbase, testkit.Tag, testkit.Rev)
 			for _, want := range tc.want {
 				if !errors.Is(err, want) {
 					t.Errorf("tree = %v, want it to wrap %v", err, want)
@@ -540,10 +557,10 @@ func TestRefusalOpensBreaker(t *testing.T) {
 			var calls atomic.Int64
 			u := testUpstream(t, "https://example.invalid", testkit.FailClone(&calls, refusedMessages[i]))
 
-			if _, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag); !errors.Is(err, ErrSourceUnavailable) {
+			if _, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag, testkit.Rev); !errors.Is(err, ErrSourceUnavailable) {
 				t.Errorf("tree = %v, want ErrSourceUnavailable", err)
 			}
-			if _, err := u.Tree(t.Context(), "other", testkit.Tag); !errors.Is(err, ErrUpstreamUnavailable) {
+			if _, err := u.Tree(t.Context(), "other", testkit.Tag, testkit.Rev); !errors.Is(err, ErrUpstreamUnavailable) {
 				t.Errorf("tree after a refusal = %v, want ErrUpstreamUnavailable", err)
 			}
 			if n := calls.Load(); n != 1 {
@@ -744,7 +761,7 @@ func TestCloneSlotsCapConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 10 {
 		wg.Go(func() {
-			if _, err := u.Tree(t.Context(), testkit.Pkgbase, strconv.Itoa(i)); err != nil {
+			if _, err := u.TagTree(t.Context(), testkit.Pkgbase, strconv.Itoa(i)); err != nil {
 				t.Errorf("tree: %v", err)
 			}
 		})
@@ -768,7 +785,7 @@ func TestCloneSlotRechecksBreaker(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag)
+		_, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag, testkit.Rev)
 		done <- err
 	}()
 	// long enough for Tree to pass its first breaker check and park on the slot
@@ -784,21 +801,26 @@ func TestCloneSlotRechecksBreaker(t *testing.T) {
 	}
 }
 
-// not parallel: testkit.IsolateGit sets the environment
-func TestTreeClonesTagWithGit(t *testing.T) { //nolint:paralleltest
-	testkit.IsolateGit(t)
+// taggedPkgRepo creates the repository of testkit.Pkgbase with an annotated
+// testkit.Tag and a later commit on main. It returns the base URL, the id of the
+// tag and a function that runs git in the repository.
+// Callers must call testkit.IsolateGit first.
+func taggedPkgRepo(t *testing.T) (baseURL, rev string, git func(args ...string) string) {
+	t.Helper()
 
 	base := t.TempDir()
 	repo := filepath.Join(base, gitlabProject(testkit.Pkgbase)+".git")
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	git := func(args ...string) {
+	git = func(args ...string) string {
 		t.Helper()
 		args = append([]string{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid"}, args...)
-		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+		out, err := exec.Command("git", args...).CombinedOutput()
+		if err != nil {
 			t.Fatalf("git %q: %v: %s", args, err, out)
 		}
+		return strings.TrimSpace(string(out))
 	}
 	write := func(content string) {
 		t.Helper()
@@ -810,26 +832,108 @@ func TestTreeClonesTagWithGit(t *testing.T) { //nolint:paralleltest
 	write("pkgver=1\n")
 	git("add", "PKGBUILD")
 	git("commit", "-q", "-m", "1")
-	git("tag", testkit.Tag)
+	git("tag", "-a", "-m", "1", testkit.Tag)
 	write("pkgver=2\n")
 	git("commit", "-q", "-am", "2")
 
-	u := testUpstream(t, "file://"+base, gitClone)
+	return "file://" + base, git("rev-parse", "refs/tags/"+testkit.Tag), git
+}
 
-	dir, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag)
+// not parallel: testkit.IsolateGit sets the environment
+func TestTreeClonesTagWithGit(t *testing.T) { //nolint:paralleltest
+	testkit.IsolateGit(t)
+
+	base, rev, git := taggedPkgRepo(t)
+	u := testUpstream(t, base, gitClone)
+	hook := logtest.NewGlobal()
+
+	pinned, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag, rev)
 	if err != nil {
 		t.Fatalf("tree: %v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(dir, "PKGBUILD")); err != nil || string(got) != "pkgver=1\n" {
-		t.Errorf("PKGBUILD at %s = %q, %v; want the tagged one", testkit.Tag, got, err)
+	byTag, err := u.TagTree(t.Context(), testkit.Pkgbase, testkit.Tag)
+	if err != nil {
+		t.Fatalf("tag tree: %v", err)
+	}
+	for _, dir := range []string{pinned, byTag} {
+		if got, err := os.ReadFile(filepath.Join(dir, "PKGBUILD")); err != nil || string(got) != "pkgver=1\n" {
+			t.Errorf("PKGBUILD at %s = %q, %v; want the tagged one", testkit.Tag, got, err)
+		}
+	}
+	// nothing else records what a tag without a known revision was
+	commit := git("rev-parse", testkit.Tag+"^{commit}")
+	if !slices.ContainsFunc(hook.AllEntries(), func(e *log.Entry) bool { return strings.Contains(e.Message, commit) }) {
+		t.Errorf("commit %s was not logged", commit)
 	}
 
 	// git's own wording for a missing tag, which reGitlabAnswered has to match
-	if _, err := u.Tree(t.Context(), testkit.Pkgbase, "9-9"); !errors.Is(err, ErrSourceUnavailable) {
+	if _, err := u.TagTree(t.Context(), testkit.Pkgbase, "9-9"); !errors.Is(err, ErrSourceUnavailable) {
 		t.Errorf("tree at a missing tag = %v, want ErrSourceUnavailable", err)
 	}
 	if n := u.failures.Load(); n != 0 {
 		t.Errorf("a missing tag counted as %d failures, want 0", n)
+	}
+}
+
+// TestTreeRefusesOtherSource covers a repository that no longer has what Arch
+// released under the tag. That is a delay, but no failure of gitlab.
+// not parallel: testkit.IsolateGit sets the environment
+func TestTreeRefusesOtherSource(t *testing.T) { //nolint:paralleltest
+	for _, tc := range []struct { //nolint:paralleltest
+		name   string
+		change []string
+		// byTag is whether a caller without a revision is refused as well
+		byTag bool
+	}{
+		{"tag moved", []string{"tag", "-f", "-a", "-m", "2", testkit.Tag}, false},
+		{"tag replaced by a lightweight one", []string{"tag", "-f", testkit.Tag, testkit.Tag + "^{commit}"}, false},
+		{"branch of the same name", []string{"branch", testkit.Tag, "main"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testkit.IsolateGit(t)
+
+			base, rev, git := taggedPkgRepo(t)
+			git(tc.change...)
+
+			var calls atomic.Int64
+			u := testUpstream(t, base, func(ctx context.Context, url, ref, dir string) error {
+				calls.Add(1)
+				return gitClone(ctx, url, ref, dir)
+			})
+
+			if _, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag, rev); !errors.Is(err, ErrSourceUnavailable) {
+				t.Errorf("tree = %v, want ErrSourceUnavailable", err)
+			}
+			if n := calls.Load(); n != 1 {
+				t.Errorf("cloned %d times, want 1", n)
+			}
+			if n := u.failures.Load(); n != 0 || u.open.Load() {
+				t.Errorf("failures = %d, open = %t; want 0, false", n, u.open.Load())
+			}
+			if _, err := u.TagTree(t.Context(), testkit.Pkgbase, testkit.Tag); errors.Is(err, ErrSourceUnavailable) != tc.byTag {
+				t.Errorf("tag tree = %v, want it refused: %t", err, tc.byTag)
+			}
+		})
+	}
+}
+
+// TestTreeRefusesMalformedRevision covers a state file without a usable revision:
+// nothing is cloned, and it is a delay, since it says nothing about the package.
+func TestTreeRefusesMalformedRevision(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int64
+	u := testUpstream(t, "https://example.invalid", testkit.FakeClone(&calls))
+
+	valid := testkit.TagRev(t, testkit.Tag)
+	for _, rev := range []string{"", valid[:39], valid + "0", "g" + valid[1:], "main"} {
+		_, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag, rev)
+		if !errors.Is(err, ErrSourceUnavailable) || errors.Is(err, ErrInvalidMeta) {
+			t.Errorf("tree at revision %q = %v, want ErrSourceUnavailable", rev, err)
+		}
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("a malformed revision reached the clone %d times", n)
 	}
 }
 
@@ -874,7 +978,7 @@ func TestTreeHungServerTimesOut(t *testing.T) { //nolint:paralleltest
 	u.attemptTimeout = 200 * time.Millisecond
 
 	start := time.Now()
-	_, err = u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag)
+	_, err = u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag, testkit.Rev)
 	elapsed := time.Since(start)
 
 	if !errors.Is(err, ErrSourceUnavailable) || !errors.Is(err, context.DeadlineExceeded) {

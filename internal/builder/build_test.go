@@ -409,9 +409,10 @@ func TestSetupBuildDirCopiesCachedTree(t *testing.T) { //nolint:paralleltest
 	var calls atomic.Int64
 	u := clonedBy(t, testkit.FakeClone(&calls))
 
+	state := &upstream.StateInfo{TagVer: testkit.Tag, TagRev: testkit.TagRev(t, testkit.Tag)}
 	setup := func(march string) string {
 		t.Helper()
-		p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Version: testkit.Tag, March: march, State: &upstream.StateInfo{TagVer: testkit.Tag}}
+		p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Version: testkit.Tag, March: march, State: state}
 		dir, err := p.setupBuildDir(t.Context(), u)
 		if err != nil {
 			t.Fatalf("setupBuildDir(%s): %v", march, err)
@@ -431,7 +432,7 @@ func TestSetupBuildDirCopiesCachedTree(t *testing.T) { //nolint:paralleltest
 		t.Fatal(err)
 	}
 
-	cache, err := u.Tree(t.Context(), testkit.Pkgbase, testkit.Tag)
+	cache, err := u.Tree(t.Context(), testkit.Pkgbase, state.TagVer, state.TagRev)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,7 +462,10 @@ func TestSetupBuildDirHostFault(t *testing.T) { //nolint:paralleltest
 	}
 
 	u := clonedBy(t, testkit.FakeClone(new(atomic.Int64)))
-	p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Version: testkit.Tag, March: testkit.MarchV3, State: &upstream.StateInfo{TagVer: testkit.Tag}}
+	p := &ProtoPackage{
+		Pkgbase: testkit.Pkgbase, Version: testkit.Tag, March: testkit.MarchV3,
+		State: &upstream.StateInfo{TagVer: testkit.Tag, TagRev: testkit.TagRev(t, testkit.Tag)},
+	}
 	_, err := p.setupBuildDir(t.Context(), u)
 
 	if !errors.Is(err, ErrorNotEligible) || errors.Is(err, upstream.ErrSourceUnavailable) {
@@ -479,7 +483,10 @@ func TestSetupBuildDirLeavesNothingOnFetchFailure(t *testing.T) { //nolint:paral
 
 	u := clonedBy(t, testkit.TransientClone(new(atomic.Int64)))
 
-	p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Version: testkit.Tag, March: testkit.MarchV3, State: &upstream.StateInfo{TagVer: testkit.Tag}}
+	p := &ProtoPackage{
+		Pkgbase: testkit.Pkgbase, Version: testkit.Tag, March: testkit.MarchV3,
+		State: &upstream.StateInfo{TagVer: testkit.Tag, TagRev: testkit.TagRev(t, testkit.Tag)},
+	}
 	_, err := p.setupBuildDir(t.Context(), u)
 	if got := classifySetupErr(t.Context(), err); got != setupSourceDelayed {
 		t.Errorf("classifySetupErr(%v) = %d, want setupSourceDelayed", err, got)

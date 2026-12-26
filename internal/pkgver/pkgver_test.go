@@ -7,8 +7,8 @@ import "testing"
 // 32.2.1-3, and building from main published a package whose dependency no
 // released repo carried.
 const (
-	// verReleased is what upstream published; verStaged is the tag sitting on
-	// main for a repo upstream has not promoted yet.
+	// verReleased is what upstream published; verStaged is the tag of a version
+	// upstream has not promoted yet.
 	verReleased = "32.2.1-3"
 	verStaged   = "32.2.1-4"
 	// verStateStale is a version state.git still records after upstream moved
@@ -17,7 +17,22 @@ const (
 	verSyncAhead  = "3.6.7-1"
 )
 
-func TestDriftToMain(t *testing.T) {
+func TestTag(t *testing.T) {
+	t.Parallel()
+
+	for version, want := range map[string]string{
+		"3.6.7-1":           "3.6.7-1",
+		"1:32.2.1-3":        "1-32.2.1-3",
+		"2:1.0~rc1-1.1":     "2-1.0.rc1-1.1",
+		"41.0+r69+ga9a5b-1": "41.0+r69+ga9a5b-1",
+	} {
+		if got := Tag(version); got != want {
+			t.Errorf("Tag(%q) = %q, want %q", version, got, want)
+		}
+	}
+}
+
+func TestDrifted(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
@@ -27,11 +42,10 @@ func TestDriftToMain(t *testing.T) {
 		repoVer  string
 		want     bool
 	}{
-		// state.git is current: main may hold tags upstream has not released,
-		// so the pinned tag is the only safe ref.
+		// state.git is current: the pinned tag is what upstream publishes.
 		{"state-current-never-built", verReleased, verReleased, "", false},
 		{"state-current-ordinary-update", verReleased, verReleased, "32.1.2-7.1", false},
-		// state.git lags what upstream published: main is where the truth is.
+		// state.git lags what upstream published.
 		{"state-stale-never-built", verSyncAhead, verStateStale, "", true},
 		{"state-stale-behind-upstream", verSyncAhead, verStateStale, "3.6.5-1.1", true},
 		// state.git still stale, but we already published what upstream has:
@@ -46,8 +60,8 @@ func TestDriftToMain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := DriftToMain(tc.syncVer, tc.stateVer, tc.repoVer); got != tc.want {
-				t.Errorf("DriftToMain(%q, %q, %q) = %v, want %v",
+			if got := Drifted(tc.syncVer, tc.stateVer, tc.repoVer); got != tc.want {
+				t.Errorf("Drifted(%q, %q, %q) = %v, want %v",
 					tc.syncVer, tc.stateVer, tc.repoVer, got, tc.want)
 			}
 		})
@@ -64,7 +78,7 @@ func TestAheadOfUpstream(t *testing.T) {
 		syncVer  string
 		want     bool
 	}{
-		// main carried a tag staged but never released: no repo has it.
+		// a tag staged but never released: no repo has it.
 		{"staged-tag", verStaged, verReleased, verReleased, true},
 		// legitimate drift rebuild: state.git lags, the mirror does carry it.
 		{"drift-rebuild-matches-mirror", verSyncAhead, verStateStale, verSyncAhead, false},

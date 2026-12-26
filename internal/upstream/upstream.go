@@ -82,6 +82,8 @@ var (
 	// ErrUpstreamUnavailable is what every request gets once the breaker is open.
 	ErrUpstreamUnavailable = errors.New("gitlab stopped answering, not asking again this cycle")
 	errRateLimited         = errors.New("rate limited")
+	// reTagRev matches a git object id the way git rev-parse prints it.
+	reTagRev = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	// reGitlabAnswered matches clone failures that are gitlab's answer about the
 	// package rather than a failure to get one: a missing tag or branch, or a
 	// missing project, which gitlab answers with a 401 and git turns into a
@@ -99,7 +101,7 @@ var (
 // Client is one build cycle's view of gitlab.archlinux.org. genQueue asks for a
 // .SRCINFO and buildQueue for a checkout once per march, and every march of a
 // pkgbase wants the same (pkgbase, ref), so each is fetched once and shared. A
-// new one per cycle is what keeps a cached main from going stale.
+// new one per cycle is what lets a tag missing in one cycle be found in the next.
 type Client struct {
 	baseURL  string
 	client   *http.Client
@@ -400,13 +402,33 @@ func withMaxDuration(limit time.Duration, next retry.Backoff) retry.Backoff {
 	}
 }
 
-// Tree returns a checkout of pkgbase at ref under the cache dir. Callers copy it
-// before building, since builds edit the PKGBUILD in place.
-func (u *Client) Tree(ctx context.Context, pkgbase, ref string) (string, error) {
-	if err := checkPkgRef(pkgbase, ref); err != nil {
+// Tree returns a checkout of pkgbase at tag under the cache dir, and only if the
+// tag still is the object rev. Callers copy it before building, since builds edit
+// the PKGBUILD in place.
+func (u *Client) Tree(ctx context.Context, pkgbase, tag, rev string) (string, error) {
+	// a delay like any other revision the tag does not have, and also what keeps a
+	// missing one from turning the check off
+	if !reTagRev.MatchString(rev) {
+		return "", fmt.Errorf("%w: %s: revision %q of tag %s is not 40 hex digits", ErrSourceUnavailable, pkgbase, rev, tag)
+	}
+
+	return u.tree(ctx, pkgbase, tag, rev)
+}
+
+// TagTree is Tree for a tag whose revision isn't recorded anywhere. It logs the
+// commit instead.
+func (u *Client) TagTree(ctx context.Context, pkgbase, tag string) (string, error) {
+	return u.tree(ctx, pkgbase, tag, "")
+}
+
+func (u *Client) tree(ctx context.Context, pkgbase, tag, rev string) (string, error) {
+	if err := checkPkgRef(pkgbase, tag); err != nil {
 		return "", err
 	}
 
+	// the revision is part of the key and the directory, so a tag that moved within
+	// the cycle neither gets the other revision's checkout nor replaces it
+	ref := tag + "@" + rev
 	return u.cached(u.trees, upstreamKey(pkgbase, ref), func() (string, error) {
 		dir := filepath.Join(u.cacheDir, pkgbase, ref)
 		url := fmt.Sprintf("%s/%s.git", u.baseURL, gitlabProject(pkgbase))
@@ -437,7 +459,7 @@ func (u *Client) Tree(ctx context.Context, pkgbase, ref string) (string, error) 
 
 			attemptCtx, cancel := context.WithTimeout(ctx, u.attemptTimeout)
 			defer cancel()
-			err := u.Clone(attemptCtx, url, ref, dir)
+			err := u.Clone(attemptCtx, url, tag, dir)
 			if err != nil && reGitlabRefused.MatchString(err.Error()) {
 				u.trip("gitlab refused a clone: " + err.Error())
 				return err
@@ -451,11 +473,45 @@ func (u *Client) Tree(ctx context.Context, pkgbase, ref string) (string, error) 
 			return retry.RetryableError(err)
 		})
 		if err != nil {
-			return "", fmt.Errorf("%w: cloning %s at %s: %w", ErrSourceUnavailable, pkgbase, ref, err)
+			return "", fmt.Errorf("%w: cloning %s at %s: %w", ErrSourceUnavailable, pkgbase, tag, err)
+		}
+
+		// after the retries and the breaker: gitlab did answer, and cloning again
+		// would bring the same tag
+		commit, err := checkTag(ctx, dir, tag, rev)
+		if err != nil {
+			return "", fmt.Errorf("%w: %s: %w", ErrSourceUnavailable, pkgbase, err)
+		}
+		if rev == "" {
+			log.Infof("%s: tag %s is commit %s", pkgbase, tag, commit)
 		}
 
 		return dir, nil
 	})
+}
+
+// checkTag returns the commit checked out in dir if that is what tag points to
+// and, with a rev, if the tag object is rev. For a branch of the same name git
+// clone checks out the branch, and a shallow clone then lacks the tag.
+func checkTag(ctx context.Context, dir, tag, rev string) (string, error) {
+	ref := "refs/tags/" + tag
+	res, err := GitCommand(ctx, "", "--git-dir="+filepath.Join(dir, ".git"),
+		"rev-parse", ref, ref+"^{commit}", "HEAD").Output()
+	if err != nil {
+		return "", fmt.Errorf("tag %s is missing from the clone: %w", tag, err)
+	}
+	ids := strings.Fields(string(res))
+	if len(ids) != 3 {
+		return "", fmt.Errorf("unexpected git rev-parse output for tag %s: %q", tag, res)
+	}
+	if rev != "" && ids[0] != rev {
+		return "", fmt.Errorf("tag %s is %s, expected %s", tag, ids[0], rev)
+	}
+	if ids[1] != ids[2] {
+		return "", fmt.Errorf("checked out %s, but tag %s is commit %s", ids[2], tag, ids[1])
+	}
+
+	return ids[2], nil
 }
 
 // gitClone is upstream's clone outside of tests.

@@ -216,7 +216,7 @@ func TestBuildQueueKeepsEstimate(t *testing.T) { //nolint:paralleltest
 
 	tooBig := estimatePkg("a", testkit.MarchV3, 60*datasize.GB, time.Hour)
 	pkg := estimatePkg("b", testkit.MarchV3, datasize.GB, time.Hour)
-	pkg.Version, pkg.State = verOldRel1, &upstream.StateInfo{TagVer: verOldRel1}
+	pkg.Version, pkg.State = verOldRel1, &upstream.StateInfo{TagVer: verOldRel1, TagRev: testkit.Rev}
 	if err := b.buildQueue(ctx, []*ProtoPackage{tooBig, pkg}, up, time.Time{}); err != nil {
 		t.Fatal(err)
 	}

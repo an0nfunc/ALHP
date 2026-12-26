@@ -2,13 +2,16 @@ package builder
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Morganamilo/go-srcinfo"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
@@ -135,28 +138,90 @@ package() {
 }
 `
 
-func TestCloneBranch(t *testing.T) {
+// TestSourceRefs covers which sources a package is built from: the recorded
+// revision, or the tag of upstream's version when state.git lags behind it.
+func TestSourceRefs(t *testing.T) {
 	t.Parallel()
 
+	rev := testkit.TagRev(t, "3.3-4")
 	for _, tc := range []struct {
-		name      string
-		useLatest bool
-		tagVer    string
-		want      string
+		name     string
+		drift    string
+		tagRev   string
+		wantTag  string
+		wantRef  string
+		wantFail bool
 	}{
-		{"state-tag-default", false, "3.3-4", "3.3-4"},
-		{"main-when-drift", true, "3.3-4", "main"},
-		{"main-ignores-empty-tag", true, "", "main"},
+		{"pinned", "", rev, "3.3-4", rev, false},
+		{"pinned to another revision", "", testkit.Rev, "3.3-4", testkit.Rev, true},
+		{"drift", "1:3.4~rc1-1", testkit.Rev, "1-3.4.rc1-1", "1-3.4.rc1-1", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			var cloned string
+			clone := testkit.FakeClone(new(atomic.Int64))
+			up := clonedBy(t, func(ctx context.Context, url, ref, dir string) error {
+				cloned = ref
+				return clone(ctx, url, ref, dir)
+			})
 			p := &ProtoPackage{
-				UseLatest: tc.useLatest,
-				State:     &upstream.StateInfo{TagVer: tc.tagVer},
+				Pkgbase:      testkit.Pkgbase,
+				DriftVersion: tc.drift,
+				State:        &upstream.StateInfo{TagVer: "3.3-4", TagRev: tc.tagRev},
 			}
-			if got := p.cloneBranch(); got != tc.want {
-				t.Errorf("cloneBranch() = %q, want %q", got, tc.want)
+
+			_, err := p.checkout(t.Context(), up)
+			if errors.Is(err, upstream.ErrSourceUnavailable) != tc.wantFail || (err != nil) != tc.wantFail {
+				t.Errorf("checkout = %v, want ErrSourceUnavailable: %t", err, tc.wantFail)
+			}
+			if cloned != tc.wantTag {
+				t.Errorf("cloned %q, want %q", cloned, tc.wantTag)
+			}
+			if got := p.srcinfoRef(); got != tc.wantRef {
+				t.Errorf("srcinfoRef() = %q, want %q", got, tc.wantRef)
+			}
+		})
+	}
+}
+
+// TestUnreleased covers a drift build whose tag has another version than
+// upstream's repo, also when the .SRCINFO fetched for the queue does not say so.
+func TestUnreleased(t *testing.T) {
+	t.Parallel()
+
+	const released, other = "7.3.6.arch1-2", "7.3.6.arch1-1"
+	for _, tc := range []struct {
+		name  string
+		drift string
+		want  bool
+	}{
+		{"drift to the version of the checkout", released, false},
+		{"drift to a newer version", "7.3.6.arch1-3", true},
+		{"drift to an older version", other, true},
+		{"pinned", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pkgbuild := filepath.Join(t.TempDir(), "PKGBUILD")
+			if err := os.WriteFile(pkgbuild, []byte(PkgbuildTestKernel), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p := &ProtoPackage{Pkgbase: "linux", Pkgbuild: pkgbuild, DriftVersion: tc.drift}
+			if tc.drift != "" {
+				ver, rel, _ := strings.Cut(tc.drift, "-")
+				p.Srcinfo = &srcinfo.Srcinfo{PackageBase: srcinfo.PackageBase{Pkgver: ver, Pkgrel: rel}}
+			}
+
+			if err := p.readVersion(t.Context()); err != nil {
+				t.Fatalf("readVersion: %v", err)
+			}
+			if p.Version != released {
+				t.Errorf("Version = %q, want the %q of the checkout", p.Version, released)
+			}
+			if got := p.unreleased(); got != tc.want {
+				t.Errorf("unreleased() = %t, want %t", got, tc.want)
 			}
 		})
 	}

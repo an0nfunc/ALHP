@@ -24,8 +24,6 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
-const upstreamDefaultGitBranch = "main"
-
 // srcinfoDepends lists every dependency the PKGBUILD declares, across the
 // pkgbase and all split packages, with duplicates removed. Used to decide which
 // sonames are supposed to be resolved through the repos.
@@ -49,8 +47,8 @@ func (p *ProtoPackage) srcinfoDepends() []string {
 
 func (p *ProtoPackage) setupBuildDir(ctx context.Context, up *upstream.Client) (string, error) {
 	// Guarded at the sink, not only where Version is assigned: there are three
-	// assignment sites and genQueue's runs before build()'s check, so a UseLatest
-	// package reaches here with a version straight from an HTTP-fetched .SRCINFO.
+	// assignment sites and genQueue's runs before build()'s check, so a drift build
+	// reaches here with a version straight from the sync database.
 	// This is where it becomes a path that root-run helpers are handed.
 	if err := upstream.CheckMetaName("pkgbase", p.Pkgbase); err != nil {
 		return "", err
@@ -61,7 +59,7 @@ func (p *ProtoPackage) setupBuildDir(ctx context.Context, up *upstream.Client) (
 
 	// fetched before anything local is touched, so a failure leaves no empty
 	// tree behind
-	src, err := up.Tree(ctx, p.Pkgbase, p.cloneBranch())
+	src, err := p.checkout(ctx, up)
 	if err != nil {
 		return "", err
 	}
@@ -282,15 +280,42 @@ func absentKeys(ctx context.Context, keys []string) []string {
 	return absent
 }
 
-// cloneBranch returns the git ref to use when cloning the upstream
-// packaging repo. The default ref is the tag recorded in state.git;
-// UseLatest overrides that to track the package repo's main branch
-// (used when state.git lags real upstream).
-func (p *ProtoPackage) cloneBranch() string {
-	if p.UseLatest {
-		return upstreamDefaultGitBranch
+// checkout returns the sources of the tag state.git records, at the revision it
+// records. A drift build gets the tag of upstream's version, for which no
+// revision is recorded; unreleased checks what that tag contains.
+func (p *ProtoPackage) checkout(ctx context.Context, up *upstream.Client) (string, error) {
+	if p.DriftVersion != "" {
+		return up.TagTree(ctx, p.Pkgbase, pkgver.Tag(p.DriftVersion))
 	}
-	return p.State.TagVer
+	return up.Tree(ctx, p.Pkgbase, p.State.TagVer, p.State.TagRev)
+}
+
+// srcinfoRef returns the git ref to fetch the .SRCINFO at.
+func (p *ProtoPackage) srcinfoRef() string {
+	if p.DriftVersion != "" {
+		return pkgver.Tag(p.DriftVersion)
+	}
+	return p.State.TagRev
+}
+
+// readVersion sets Version to what the checkout builds. genQueue's .SRCINFO was
+// fetched apart from the checkout, so a drift build, which no revision ties to
+// its tag, reads the version from the PKGBUILD again.
+func (p *ProtoPackage) readVersion(ctx context.Context) error {
+	if p.DriftVersion != "" {
+		p.Srcinfo = nil
+	}
+	if err := p.genSrcinfo(ctx); err != nil {
+		return err
+	}
+	p.Version = pkgver.Construct(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
+	return nil
+}
+
+// unreleased reports whether a drift build's checkout has another version than
+// upstream's repo.
+func (p *ProtoPackage) unreleased() bool {
+	return p.DriftVersion != "" && p.Version != p.DriftVersion
 }
 
 // printSrcinfoTimeout bounds a --printsrcinfo run. makepkg sources the PKGBUILD

@@ -35,9 +35,8 @@ const (
 	SkipReasonSonameMismatch = "soname mismatch: "
 	// noSkipReason clears any skip reason when recording a failed build.
 	noSkipReason = ""
-	// SkipReasonUnreleased marks a UseLatest build whose PKGBUILD is newer than
-	// anything upstream has in the repo, i.e. main carried a tag staged for
-	// testing or staging. Publishing it would ship a package Arch has not
+	// SkipReasonUnreleased marks a drift build whose PKGBUILD has another version
+	// than the upstream repo. Publishing it would ship a package Arch has not
 	// released, with dependencies no released package satisfies.
 	SkipReasonUnreleased = "ahead of upstream repo"
 	// SkipReasonStalled, SkipReasonSilent and SkipReasonTimeout mark builds ALHP
@@ -80,10 +79,10 @@ type ProtoPackage struct {
 	// SyncPkg is the alpm package resolved by isAvailable; cached so
 	// later checks (drift, arch-any-move) don't re-do FindSatisfier.
 	SyncPkg alpm.IPackage
-	// UseLatest causes SRCINFO/PKGBUILD to be fetched from
-	// upstreamDefaultGitBranch (main) instead of state.TagVer/state.TagRev.
-	// Set when upstream Arch ships a rebuild that state.git did not record.
-	UseLatest bool
+	// DriftVersion is the version upstream Arch ships when state.git did not
+	// record it, empty otherwise. SRCINFO/PKGBUILD then come from the tag of that
+	// version instead of state.TagVer/state.TagRev.
+	DriftVersion string
 	// maxRSS is DBPackage.MaxRss snapshotted when the package was admitted to
 	// BuildManager.building, written and read under buildingLock. The scheduler
 	// needs the peak of every in-flight build, but build() reassigns DBPackage as

@@ -208,14 +208,14 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream.Client, l *l
 			buildManager.repoPurge[pkg.FullRepo] <- []*ProtoPackage{pkg}
 			return nil
 		}
-		if pkgver.DriftToMain(pkg.SyncPkg.Version(), state.PkgVer, pkg.DBPackage.RepoVersion) {
-			log.Infof("[QG] %s->%s upstream version drift detected (state: %s < upstream: %s, repo: %q), building from %s",
-				pkg.FullRepo, pkg.Pkgbase, state.PkgVer, pkg.SyncPkg.Version(), pkg.DBPackage.RepoVersion, upstreamDefaultGitBranch)
-			pkg.UseLatest = true
+		if pkgver.Drifted(pkg.SyncPkg.Version(), state.PkgVer, pkg.DBPackage.RepoVersion) {
+			pkg.DriftVersion = pkg.SyncPkg.Version()
+			log.Infof("[QG] %s->%s upstream version drift detected (state: %s < upstream: %s, repo: %q), building from tag %s",
+				pkg.FullRepo, pkg.Pkgbase, state.PkgVer, pkg.DriftVersion, pkg.DBPackage.RepoVersion, pkgver.Tag(pkg.DriftVersion))
 		}
 	}
 
-	if !pkg.UseLatest && pkg.DBPackage.TagRev != nil && *pkg.DBPackage.TagRev == state.TagRev {
+	if pkg.DriftVersion == "" && pkg.DBPackage.TagRev != nil && *pkg.DBPackage.TagRev == state.TagRev {
 		return nil
 	}
 
@@ -228,16 +228,12 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream.Client, l *l
 		}
 		pkg.Version = pkg.SyncPkg.Version()
 	} else {
-		srcRef := state.TagRev
-		if pkg.UseLatest {
-			srcRef = upstreamDefaultGitBranch
+		if pkg.DriftVersion != "" {
+			pkg.Version = pkg.DriftVersion
 		}
-		srcInfo, err := up.FetchSrcinfo(ctx, pkg.DBPackage.Pkgbase, srcRef)
+		srcInfo, err := up.FetchSrcinfo(ctx, pkg.DBPackage.Pkgbase, pkg.srcinfoRef())
 		if err == nil {
 			pkg.Srcinfo = srcInfo
-			if pkg.UseLatest {
-				pkg.Version = pkgver.Construct(srcInfo.Pkgver, srcInfo.Pkgrel, srcInfo.Epoch)
-			}
 		}
 	}
 
@@ -246,7 +242,7 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream.Client, l *l
 	}
 
 	// after isEligible, which stops a package whose published version is ahead
-	if l.stable() && len(levels) > 0 && !pkg.UseLatest && pkg.DBPackage.Status != dbpackage.StatusSkipped &&
+	if l.stable() && len(levels) > 0 && pkg.DriftVersion == "" && pkg.DBPackage.Status != dbpackage.StatusSkipped &&
 		b.takeHeld(ctx, pkg) {
 		return nil
 	}

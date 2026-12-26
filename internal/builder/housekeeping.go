@@ -384,9 +384,9 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 				continue
 			}
 
-			// A drift rebuild that built from main and picked up a tag upstream
-			// staged but never released. Purge it and rebuild from the pinned
-			// tag; leaving it published ships a package no mirror carries.
+			// A version upstream has not released, or took back. Purge it and
+			// rebuild from the pinned tag; leaving it published ships a package
+			// no mirror carries.
 			//
 			// This assumes conf.Blacklist.Repo excludes the sub-repos, as the
 			// shipped config does. genQueue would otherwise queue testing and
@@ -416,7 +416,7 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 
 			// Only reset when state.git has moved ahead of us. If dbPkg is
 			// already at-or-above state.PkgVer the mismatch is from a drift
-			// rebuild (built from main while state.git stayed stale) and we
+			// rebuild (built from the mirror's tag, ahead of state.git) and we
 			// must not bounce it back to queued — that produces a build loop.
 			if dbPkg.TagRev != nil && state.TagRev == *dbPkg.TagRev &&
 				state.PkgVer != dbPkg.Version &&

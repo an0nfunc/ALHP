@@ -44,7 +44,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 		switch classifySetupErr(ctx, err) {
 		case setupInvalidMeta:
 			// reachable before build()'s own check below, because genQueue assigns
-			// Version from an HTTP-fetched .SRCINFO for UseLatest packages
+			// Version from the sync database for drift builds
 			log.Warningf("[P] skipping %s->%s: %v", p.FullRepo, p.Pkgbase, err)
 			p.DBPackage = p.DBPackage.Update().SetStatus(dbpackage.StatusSkipped).
 				SetSkipReason("invalid version").SetTagRev(p.State.TagRev).SaveX(ctx)
@@ -73,7 +73,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 		}
 	}()
 
-	err = p.genSrcinfo(ctx)
+	err = p.readVersion(ctx)
 	if err != nil {
 		// A deadline or a shutdown says the host ran out of time, not that the
 		// package is broken, and the plain error below reaches the purge. Without
@@ -85,14 +85,12 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 
 		return time.Since(start), fmt.Errorf("error generating srcinfo: %w", err)
 	}
-	p.Version = pkgver.Construct(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
-	// the .SRCINFO this came from is fetched over HTTP and is not linted by makepkg;
+	// the .SRCINFO this came from is upstream's text and is not linted by makepkg;
 	// the version becomes a directory name that helpers running as root are handed
 	if err := upstream.CheckMetaName("version", p.Version); err != nil {
 		// ErrorNotEligible so a bad new upstream version does not delete the good
 		// published build. TagRev is pinned like every other terminal skip, though
-		// note genQueue's re-pick guard is skipped for UseLatest packages, which is
-		// exactly the case whose version came from upstream unvalidated.
+		// note genQueue's re-pick guard is skipped for drift builds.
 		log.Warningf("[P] skipping %s->%s: %v", p.FullRepo, p.Pkgbase, err)
 		p.DBPackage = p.DBPackage.Update().SetStatus(dbpackage.StatusSkipped).
 			SetSkipReason("invalid version").SetTagRev(p.State.TagRev).SaveX(ctx)
@@ -100,16 +98,15 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 		return time.Since(start), ErrorNotEligible
 	}
 
-	// Refuse to publish what only main has. Upstream tags a rebuild for staging
-	// or testing long before releasing it, so a build from main can resolve
-	// against packages only staging carries and hand users a dependency they
-	// cannot install. Guarded on UseLatest: from the pinned tag, being ahead of
-	// the mirror is just state.git having moved before the mirror synced.
-	if p.UseLatest && p.SyncPkg != nil && pkgver.AheadOfUpstream(p.Version, p.State.PkgVer, p.SyncPkg.Version()) {
-		log.Infof("[P] skipping %s->%s->%s: %s has not released it yet (upstream repo: %s)",
-			p.FullRepo, p.Pkgbase, p.Version, upstreamDefaultGitBranch, p.SyncPkg.Version())
-		// Delayed, not skipped: this resolves itself once upstream promotes the
-		// tag, and housekeeping purges the published build of any package left
+	// Refuse to publish what upstream has not released. Without a recorded revision
+	// the version is all that ties a drift build's tag to the package in upstream's
+	// repo. A pinned build may differ from the mirror, which is just state.git
+	// having moved before the mirror synced.
+	if p.unreleased() {
+		log.Infof("[P] skipping %s->%s->%s: tag %s is not the released version (upstream repo: %s)",
+			p.FullRepo, p.Pkgbase, p.Version, pkgver.Tag(p.DriftVersion), p.DriftVersion)
+		// Delayed, not skipped: this resolves itself once state.git or the mirror
+		// catches up, and housekeeping purges the published build of any package left
 		// skipped. Purging here would take down the good older build over a
 		// version upstream has not released.
 		// TagRev is left alone because terminal outcomes pin it and delays do
@@ -673,8 +670,8 @@ func classifySetupErr(ctx context.Context, err error) setupOutcome {
 // filename can exist yet, and the mark only rises, so a base can trip the reset
 // at most once. Everything else continues a counter that only moves forward,
 // which is what covers upstream walking a version back and then forward again: a
-// drift build from main publishes 1.0-2.1, housekeeping purges it because
-// upstream never released -2, and upstream then releases -2 for real.
+// build publishes 1.0-2.1, housekeeping purges it because upstream no longer
+// has -2, and upstream then releases -2 for real.
 //
 // Bases rather than versions, because increasePkgRel replaces the trailing
 // pkgrel component instead of appending to it, so upstream pkgrel 1 and 1.1 both
