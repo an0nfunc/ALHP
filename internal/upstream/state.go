@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Morganamilo/go-srcinfo"
@@ -36,7 +37,8 @@ func StateFileMeta(stateFile string) (repo string, subRepo *string, arch string,
 	dir := filepath.Base(filepath.Dir(stateFile))
 	parts := strings.Split(dir, "-")
 	arch = parts[len(parts)-1]
-	if len(parts) < 2 || len(parts) > 3 || arch != "x86_64" && arch != "any" {
+	known := len(parts) == 2 || len(parts) == 3 && slices.Contains([]string{"testing", "staging", "unstable"}, parts[1])
+	if !known || arch != "x86_64" && arch != "any" {
 		return "", nil, "", fmt.Errorf("unknown kind of state directory %q", dir)
 	}
 	if len(parts) == 3 {
