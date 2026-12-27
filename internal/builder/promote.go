@@ -102,13 +102,8 @@ func heldFiles(dirFiles []string, pkgbase string) (own, unreadable []string) {
 // heldComplete reports whether own has a file for every pkgname in names and a
 // signature in sigs for every file, the debug package included.
 func heldComplete(own, sigs, names []string) bool {
-	if len(names) == 0 {
+	if len(names) == 0 || len(missingNames(own, names)) > 0 {
 		return false
-	}
-	for _, name := range names {
-		if !slices.ContainsFunc(own, func(file string) bool { return pkgfile.Package(file).Name() == name }) {
-			return false
-		}
 	}
 	for _, file := range own {
 		if !slices.Contains(sigs, file+".sig") {

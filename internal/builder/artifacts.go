@@ -12,9 +12,9 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 )
 
-// builtPackages returns the packages the build left in dir. The build can write
-// anything there, and everything returned gets signed, so each of them has to be a
-// package of this pkgbase at the version being built.
+// builtPackages returns the packages the build left in dir, one for every pkgname
+// at least. The build can write anything there, and everything returned gets signed,
+// so each of them has to be a package of this pkgbase at the version being built.
 //
 // A package file of any other name or version is left out rather than refused:
 // makepkg downloads sources into the same directory, and a source can be one.
@@ -24,7 +24,8 @@ func (p *ProtoPackage) builtPackages(dir string) ([]string, error) {
 		return nil, fmt.Errorf("error scanning builddir for artifacts: %w", err)
 	}
 
-	names := append(packages2slice(p.Srcinfo.Packages), p.Pkgbase+pkgfile.DebugSuffix)
+	pkgnames := packages2slice(p.Srcinfo.Packages)
+	names := append(slices.Clone(pkgnames), p.Pkgbase+pkgfile.DebugSuffix)
 	built := make([]string, 0, len(files))
 	var skipped []string
 	for _, file := range files {
@@ -46,8 +47,18 @@ func (p *ProtoPackage) builtPackages(dir string) ([]string, error) {
 		}
 		return nil, errors.New("no build-artifacts found")
 	}
+	if missing := missingNames(built, pkgnames); len(missing) > 0 {
+		return nil, fmt.Errorf("no package built for %s", strings.Join(missing, ", "))
+	}
 
 	return built, nil
+}
+
+// missingNames returns the names that none of files is a package of.
+func missingNames(files, names []string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(name string) bool {
+		return slices.ContainsFunc(files, func(file string) bool { return pkgfile.Package(file).Name() == name })
+	})
 }
 
 // checkBuiltPackage refuses pkg unless its .PKGINFO, which is what repo-add reads,

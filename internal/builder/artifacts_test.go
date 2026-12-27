@@ -31,7 +31,7 @@ func TestBuiltPackages(t *testing.T) {
 	info := func(name, pkgbase, version string) string {
 		return "pkgname = " + name + "\npkgbase = " + pkgbase + "\npkgver = " + version + "\n"
 	}
-	good := info(base, base, version)
+	good, goodDocs := info(base, base, version), info(docs, base, version)
 
 	tests := []struct {
 		name string
@@ -48,22 +48,27 @@ func TestBuiltPackages(t *testing.T) {
 	}{
 		{name: "split and debug packages", packages: map[string]string{
 			baseFile:  good,
-			docsFile:  info(docs, base, version),
+			docsFile:  goodDocs,
 			debugFile: info(base+"-debug", base, version),
 		}, want: []string{baseFile, debugFile, docsFile}},
 		{name: "package of another pkgbase left out",
-			packages: map[string]string{baseFile: good, otherFile: info(other, other, version)}, want: []string{baseFile}},
+			packages: map[string]string{baseFile: good, docsFile: goodDocs, otherFile: info(other, other, version)},
+			want:     []string{baseFile, docsFile}},
 		{name: "other version left out",
-			packages: map[string]string{baseFile: good, olderFile: info(base, base, older)}, want: []string{baseFile}},
+			packages: map[string]string{baseFile: good, docsFile: goodDocs, olderFile: info(base, base, older)},
+			want:     []string{baseFile, docsFile}},
+		{name: "split package missing", packages: map[string]string{baseFile: good, debugFile: info(base+"-debug", base, version)},
+			reason: "no package built for " + docs},
 		{name: "nothing built"},
 		{name: "only unexpected packages", packages: map[string]string{otherFile: info(other, other, version)}, reason: otherFile},
-		{name: "not a regular file", links: []string{baseFile}},
-		{name: "signature already there", packages: map[string]string{baseFile: good}, plain: []string{baseFile + ".sig"}},
-		{name: "pkgname differs from the file name", packages: map[string]string{baseFile: info(other, base, version)}},
-		{name: "pkgbase differs", packages: map[string]string{baseFile: info(base, other, version)}},
-		{name: "version differs from the file name", packages: map[string]string{baseFile: info(base, base, older)}},
-		{name: "pkgname given twice", packages: map[string]string{baseFile: good + "pkgname=" + other + "\n"}},
-		{name: "not a package", plain: []string{baseFile}},
+		{name: "not a regular file", packages: map[string]string{docsFile: goodDocs}, links: []string{baseFile}},
+		{name: "signature already there", packages: map[string]string{baseFile: good, docsFile: goodDocs},
+			plain: []string{baseFile + ".sig"}},
+		{name: "pkgname differs from the file name", packages: map[string]string{baseFile: info(other, base, version), docsFile: goodDocs}},
+		{name: "pkgbase differs", packages: map[string]string{baseFile: info(base, other, version), docsFile: goodDocs}},
+		{name: "version differs from the file name", packages: map[string]string{baseFile: info(base, base, older), docsFile: goodDocs}},
+		{name: "pkgname given twice", packages: map[string]string{baseFile: good + "pkgname=" + other + "\n", docsFile: goodDocs}},
+		{name: "not a package", packages: map[string]string{docsFile: goodDocs}, plain: []string{baseFile}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
