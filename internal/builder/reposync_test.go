@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Morganamilo/go-srcinfo"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
@@ -149,6 +150,65 @@ func TestSettleAdded(t *testing.T) {
 	}
 }
 
+// repo-add keeps an entry of the same version, and clients refuse a file of another
+// size than the entry says.
+func TestSettleAddedSize(t *testing.T) {
+	t.Parallel()
+
+	const content = "package"
+	file := filepath.Join(t.TempDir(), "linux-1.0-2.1-x86_64.pkg.tar.zst")
+	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entry := inRepo(testkit.Linux, testkit.Linux, testkit.VersionNew, publishRepo)
+	for size, want := range map[int64]addOutcome{int64(len(content)): addListed, int64(len(content)) + 1: addMissing} {
+		entry.Size = size
+		if got := settleAdded([]repodb.Entry{entry}, file); got != want {
+			t.Errorf("size %d: settleAdded() = %d, want %d", size, got, want)
+		}
+	}
+}
+
+// Of a row, either everything stays staged or nothing, since the next publish
+// refuses a part of it.
+//
+// not parallel: conf, db, the keyring and PATH are shared
+func TestAddStagedKeepsRowTogether(t *testing.T) { //nolint:paralleltest
+	const lib, libFile = "foo-libs", "foo-libs-1.0-1.1-x86_64.pkg.tar.zst"
+	withSigningKey(t)
+	// repo-add lists the file of foo only
+	listed, _ := withRepoTools(t)
+	shadowTool(t, "repo-add", "exit 1")
+	repoDir, waiting := filepath.Dir(listed), filepath.Join(conf.Basedir.Work, waitingDir, publishRepo)
+	buildManager.metrics.publishFailed = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "failed", Help: "failed"},
+		[]string{labelRepository})
+	row := &ent.DBPackage{ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase, lib}}
+	fake := withFakeDB(t, row)
+	var req repoAddRequest
+	req.done = make(chan struct{})
+	for _, file := range []string{filepath.Base(listed), libFile} {
+		req.pkgs = append(req.pkgs, &ProtoPackage{
+			DBPackage: row, Version: "1.0-1.1", March: testkit.MarchV3, stagedFile: signedPackage(t, waiting, file, testkit.Pkgbase),
+			PkgFiles: []string{filepath.Join(repoDir, file)},
+		})
+	}
+	signedPackage(t, repoDir, libFile, testkit.Pkgbase)
+
+	buildManager.addStaged(t.Context(), publishRepo, req)
+	if got, want := dirNames(t, waiting), withSig(filepath.Base(listed), libFile); !slices.Equal(got, want) {
+		t.Errorf("staged %v, want %v", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, libFile)); !os.IsNotExist(err) {
+		t.Errorf("left the file that is not listed in the repo: %v", err)
+	}
+	if _, err := os.Stat(listed); err != nil {
+		t.Errorf("removed the listed file: %v", err)
+	}
+	if len(fake.updates) != 0 {
+		t.Errorf("changed the row: %v", fake.updates)
+	}
+}
+
 func TestRowsListed(t *testing.T) {
 	t.Parallel()
 
@@ -201,7 +261,11 @@ func TestRowsListed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got := slices.Sorted(maps.Keys(rowsListed(tc.listing, tc.pkgs)))
+			outcomes := make(map[string]addOutcome)
+			for _, pkg := range tc.pkgs {
+				outcomes[pkg.PkgFiles[0]] = settleAdded(tc.listing, pkg.PkgFiles[0])
+			}
+			got := slices.Sorted(maps.Keys(rowsListed(outcomes, tc.pkgs)))
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}

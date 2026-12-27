@@ -16,6 +16,7 @@ import (
 
 	"github.com/Jguer/go-alpm/v2"
 	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/ent/predicate"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
@@ -587,8 +588,8 @@ func filesOf(entries, names []string) []string {
 // addStaged runs repo-add on the files of req and settles each by whether the
 // database lists it afterwards, since repo-add skips some files with exit
 // status 0 and adds nothing when one file fails. A superseded file is dropped;
-// any other file not listed is taken back out of the repo and stays staged, so
-// the next publish retries it.
+// any other file not listed is taken back out of the repo, and its whole row stays
+// staged for the next publish, which refuses a row that is not complete.
 func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoAddRequest) {
 	var toAdd []string
 	for _, pkg := range req.pkgs {
@@ -609,17 +610,30 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 		return
 	}
 
-	allListed := true
+	// settled before any file is deleted, since the size of the file counts
+	outcomes := make(map[string]addOutcome, len(toAdd))
+	waiting := make(map[*ent.DBPackage]struct{})
 	for _, pkg := range req.pkgs {
 		for _, file := range pkg.PkgFiles {
-			switch settleAdded(listing, file) {
+			outcomes[file] = settleAdded(listing, file)
+			if outcomes[file] == addMissing {
+				waiting[pkg.DBPackage] = struct{}{}
+			}
+		}
+	}
+
+	allListed := true
+	for _, pkg := range req.pkgs {
+		if _, waits := waiting[pkg.DBPackage]; !waits {
+			discardStaged(pkg)
+		}
+		for _, file := range pkg.PkgFiles {
+			switch outcomes[file] {
 			case addListed:
-				discardStaged(pkg)
 			case addSuperseded:
 				allListed = false
 				log.Warningf("[%s] dropping %s, the database lists %s at the same or a newer version",
 					fullRepo, filepath.Base(file), pkgfile.Package(file).Name())
-				discardStaged(pkg)
 				discardPackage(file)
 			case addMissing:
 				allListed = false
@@ -630,7 +644,7 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 		}
 	}
 
-	rows := rowsListed(listing, req.pkgs)
+	rows := rowsListed(outcomes, req.pkgs)
 	for _, pkg := range req.pkgs {
 		if pkg.DBPackage == nil {
 			continue
@@ -681,13 +695,14 @@ func discardStaged(pkg *ProtoPackage) {
 type addOutcome int
 
 const (
-	// addListed: the database lists this file
+	// addListed: the database lists this file, at the size it has
 	addListed addOutcome = iota
 	// addSuperseded: not listed, and its pkgname is listed at the same or a
 	// newer version. repo-add skips such a file with exit status 0, -p below a newer
 	// version and -n at the same one, so it can never be added.
 	addSuperseded
-	// addMissing: not listed for any other reason
+	// addMissing: not listed for any other reason. Also an entry of another size:
+	// repo-add keeps one of the same version, and clients refuse the file then
 	addMissing
 )
 
@@ -698,6 +713,10 @@ func settleAdded(listing []repodb.Entry, repoFile string) addOutcome {
 	outcome := addMissing
 	for _, p := range listing {
 		if p.Filename == filepath.Base(repoFile) {
+			// a size that cannot be read is no reason to take a listed file away
+			if stat, err := os.Stat(repoFile); err == nil && stat.Size() != p.Size {
+				return addMissing
+			}
 			return addListed
 		}
 		if p.Name == name && alpm.VerCmp(p.Version, version) >= 0 {
@@ -710,7 +729,7 @@ func settleAdded(listing []repodb.Entry, repoFile string) addOutcome {
 // rowsListed returns the rows, by DBPackage.ID, whose files of this batch are
 // all listed. A split package can leave one file out of the database, and its
 // row must then not claim the version.
-func rowsListed(listing []repodb.Entry, pkgs []*ProtoPackage) map[int]struct{} {
+func rowsListed(outcomes map[string]addOutcome, pkgs []*ProtoPackage) map[int]struct{} {
 	complete := make(map[int]bool)
 	for _, pkg := range pkgs {
 		if pkg.DBPackage == nil {
@@ -721,7 +740,7 @@ func rowsListed(listing []repodb.Entry, pkgs []*ProtoPackage) map[int]struct{} {
 			complete[id] = true
 		}
 		for _, file := range pkg.PkgFiles {
-			if settleAdded(listing, file) != addListed {
+			if outcomes[file] != addListed {
 				complete[id] = false
 			}
 		}

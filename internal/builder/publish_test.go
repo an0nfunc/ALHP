@@ -421,6 +421,84 @@ func TestMovePackagesLiveDebugOnly(t *testing.T) { //nolint:paralleltest
 	}
 }
 
+// Mirrors and clients keep a published file for good, so its name must never get
+// other content.
+//
+// not parallel: conf and the keyring are shared
+func TestPublishFilesExisting(t *testing.T) { //nolint:paralleltest
+	withSigningKey(t)
+	const (
+		file  = "foo-1.0-1.1-x86_64.pkg.tar.zst"
+		debug = "foo-debug-1.0-1.1-x86_64.pkg.tar.zst"
+	)
+	for _, tt := range []struct {
+		name, file string
+		// change turns the staged content into the published one
+		change  func(content []byte) []byte
+		refused bool
+	}{
+		{name: "same content", file: file, change: func(content []byte) []byte { return content }},
+		{name: "other size", file: file, change: func(content []byte) []byte { return append(content, 0) }, refused: true},
+		{name: "same size", file: file, change: func(content []byte) []byte { content[len(content)-1] ^= 1; return content }, refused: true},
+		{name: "debug package", file: debug, change: func(content []byte) []byte { return append(content, 0) }},
+	} { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			waiting, dir, debugDir := withPublishDirs(t)
+			if tt.file == debug {
+				dir = debugDir
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			staged := signedPackage(t, waiting, tt.file, testkit.Pkgbase)
+			content, err := os.ReadFile(staged)
+			if err != nil {
+				t.Fatal(err)
+			}
+			published := tt.change(slices.Clone(content))
+			if err := os.WriteFile(filepath.Join(dir, tt.file), published, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			refusal, err := publishFiles(destinations([]string{staged}, dir), testkit.Pkgbase, testkit.MarchV3)
+			if err != nil || (refusal != "") != tt.refused {
+				t.Errorf("publishFiles() = %q, %v, want refused %t", refusal, err, tt.refused)
+			}
+			want := content
+			if tt.refused {
+				want = published
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, tt.file)); err != nil || !slices.Equal(got, want) {
+				t.Errorf("wrong content in place, %v", err)
+			}
+		})
+	}
+}
+
+// One published file that cannot be read must not end the publish of its repo.
+//
+// not parallel: conf and the keyring are shared
+func TestPublishFilesExistingUnreadable(t *testing.T) { //nolint:paralleltest
+	if os.Geteuid() == 0 {
+		t.Skip("root can read every file")
+	}
+	withSigningKey(t)
+	waiting, dir, _ := withPublishDirs(t)
+	staged := signedPackage(t, waiting, "foo-1.0-1.1-x86_64.pkg.tar.zst", testkit.Pkgbase)
+	content, err := os.ReadFile(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, filepath.Base(staged)), content, 0o000); err != nil {
+		t.Fatal(err)
+	}
+
+	refusal, err := publishFiles(destinations([]string{staged}, dir), testkit.Pkgbase, testkit.MarchV3)
+	if refusal != "" || !errors.Is(err, pkgfile.ErrNoVerdict) {
+		t.Errorf("publishFiles() = %q, %v, want no verdict", refusal, err)
+	}
+}
+
 // A copy that cannot be written is a fault of the host.
 //
 // not parallel: the keyring is shared

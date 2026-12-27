@@ -1,6 +1,7 @@
 package builder
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -231,6 +232,9 @@ func (s *stagedRows) add(dbPkg *ent.DBPackage, file string) *stagedRow {
 // publishFiles copies staged files and their signatures to dests, which maps each
 // file to its destination, and gives them their final names once every copy passed
 // the check. The signature goes first, so no package is ever visible without it.
+// A package is refused if other content is published under its name, which mirrors
+// and clients keep for good. The rebuild gets a name of its own. Debug packages are
+// in no database, so they are replaced.
 // refusal and err are those of checkSigned; with either set nothing got its final
 // name, unless a rename itself failed.
 func publishFiles(dests map[string]string, pkgbase, march string) (refusal string, err error) {
@@ -257,6 +261,18 @@ func publishFiles(dests map[string]string, pkgbase, march string) (refusal strin
 		if refusal != "" {
 			return filepath.Base(file) + ": " + refusal, nil
 		}
+		if filepath.Dir(dests[file]) == debugStore(march) {
+			continue
+		}
+		same, err := sameContent(part, dests[file])
+		switch {
+		case os.IsNotExist(err):
+		case err != nil:
+			// only this package has to wait for a published file that cannot be read
+			return "", fmt.Errorf("comparing %s with the published file: %w: %w", filepath.Base(file), pkgfile.ErrNoVerdict, err)
+		case !same:
+			return filepath.Base(file) + ": published with other content", nil
+		}
 	}
 
 	for _, file := range files {
@@ -269,6 +285,54 @@ func publishFiles(dests map[string]string, pkgbase, march string) (refusal strin
 		}
 	}
 	return "", nil
+}
+
+// debugStore is where the debug packages of march go, of every repo.
+func debugStore(march string) string {
+	return filepath.Join(conf.Basedir.Debug, march)
+}
+
+// sameContent reports whether the files a and b hold the same bytes.
+func sameContent(a, b string) (bool, error) {
+	fa, err := os.Open(a)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = fa.Close() }()
+	fb, err := os.Open(b)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = fb.Close() }()
+
+	statA, err := fa.Stat()
+	if err != nil {
+		return false, err
+	}
+	statB, err := fb.Stat()
+	if err != nil {
+		return false, err
+	}
+	if statA.Size() != statB.Size() {
+		return false, nil
+	}
+
+	const chunk = 1 << 20
+	bufA, bufB := make([]byte, chunk), make([]byte, chunk)
+	for left := statA.Size(); left > 0; {
+		n := min(left, chunk)
+		if _, err := io.ReadFull(fa, bufA[:n]); err != nil {
+			return false, err
+		}
+		if _, err := io.ReadFull(fb, bufB[:n]); err != nil {
+			return false, err
+		}
+		if !bytes.Equal(bufA[:n], bufB[:n]) {
+			return false, nil
+		}
+		left -= n
+	}
+	return true, nil
 }
 
 // destinations maps files to their place in dir.
@@ -354,7 +418,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 	}
 
 	repoDir := filepath.Join(conf.Basedir.Repo, fullRepo, "os", conf.Arch)
-	debugDir := filepath.Join(conf.Basedir.Debug, march)
+	debugDir := debugStore(march)
 	// the debug store is shared between repos, which are published one after another
 	for _, dir := range []string{repoDir, debugDir} {
 		if err := removeParts(dir); err != nil {
