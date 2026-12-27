@@ -460,32 +460,68 @@ func TestHeldDirHKUnreadable(t *testing.T) { //nolint:paralleltest
 	if os.Geteuid() == 0 {
 		t.Skip("root can read every file")
 	}
+	const (
+		split      = "foo-tools-1.0-2.1-x86_64.pkg.tar.zst"
+		incomplete = testkit.Provider + "-1.0-1.1-x86_64.pkg.tar.zst"
+		orphan     = testkit.Consumer + "-1.0-1.1-x86_64.pkg.tar.zst"
+	)
 	withPublishDirs(t)
-	l := &level{name: levelTesting}
+	b := withRepoManager(t)
+	b.metrics.prebuildDropped = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "dropped_total", Help: "drops"},
+		[]string{"level", "why"})
+	fake := withFakeDB(t,
+		&ent.DBPackage{ID: 1, Pkgbase: heldBase, Packages: []string{heldBase, "foo-tools"},
+			Repository: testkit.RepoExtra, March: testkit.MarchV3},
+		// not signed, so its build is dropped
+		&ent.DBPackage{ID: 2, Pkgbase: testkit.Provider, Packages: []string{testkit.Provider},
+			Repository: testkit.RepoExtra, March: testkit.MarchV3})
+	rows := []*ent.DBPackage{dbRow(t, 1), dbRow(t, 2)}
+	l := &level{name: levelTesting, entClient: db}
 	dir := l.targetDir(publishRepo)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	orphan := testkit.StagedPackage(t, dir, "nettle-1.0-1.1-x86_64.pkg.tar.zst", "nettle")
-	other := testkit.StagedPackage(t, dir, heldFile, heldBase)
-	if err := os.Chmod(other, 0); err != nil {
+	testkit.StagedPackage(t, dir, incomplete, testkit.Provider)
+	testkit.StagedPackage(t, dir, orphan, testkit.Consumer)
+	testkit.StagedPackage(t, dir, split, heldBase)
+	unread := testkit.StagedPackage(t, dir, heldFile, heldBase)
+	for _, file := range []string{unread, filepath.Join(dir, split)} {
+		if err := os.WriteFile(file+".sig", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(unread, 0); err != nil {
 		t.Fatal(err)
 	}
 
+	if err := heldDirHK(t.Context(), l, publishRepo, rows); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := dirNames(t, dir), withSig(heldFile, split); !slices.Equal(got, want) {
+		t.Errorf("left %q, want %q", got, want)
+	}
+	if got := fake.updated("[queued 2]"); len(got) != 1 {
+		t.Errorf("the other row was not judged: %v", fake.updates)
+	}
+	if got := slices.DeleteFunc(slices.Clone(fake.updates), func(u string) bool { return !strings.HasSuffix(u, " 1]") }); len(got) != 0 {
+		t.Errorf("the row of the unreadable file was judged: %v", got)
+	}
+
+	// without a row of its own it stays as well, until it can be read
 	if err := heldDirHK(t.Context(), l, publishRepo, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := dirNames(t, dir); len(got) != 2 {
-		t.Errorf("left %q, want both files", got)
+	if got, want := dirNames(t, dir), withSig(heldFile); !slices.Equal(got, want) {
+		t.Errorf("left %q, want %q", got, want)
 	}
-	if err := os.Chmod(other, 0o600); err != nil {
+	if err := os.Chmod(unread, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := heldDirHK(t.Context(), l, publishRepo, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := dirNames(t, dir); len(got) != 0 {
-		t.Errorf("left %q and %s, want the orphans gone", got, orphan)
+		t.Errorf("left %q, want the orphans gone", got)
 	}
 }
 

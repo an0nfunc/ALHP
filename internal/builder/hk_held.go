@@ -78,15 +78,21 @@ func heldDirHK(ctx context.Context, l *level, fullRepo string, rows []*ent.DBPac
 	}
 	// one read per file: ownFiles per row would decompress every file once per row
 	byBase := make(map[string][]string)
+	// the package names of the files that can't be read
+	var unreadable []string
+	owned := make(map[string]struct{})
 	for _, file := range files {
 		if strings.HasSuffix(file, ".sig") {
 			continue
 		}
 		base, err := pkgfile.Package(file).Pkgbase()
 		if noVerdict(err) {
-			// it may belong to any row, and what no row accounts for is deleted below
-			log.Errorf("[PB] %s leaving the held builds alone, one can't be read: %v", fullRepo, err)
-			return nil
+			// says nothing about the build, so neither it nor the row it may belong to is
+			// judged in this pass
+			log.Errorf("[PB] %s leaving a held package alone, it can't be read: %v", fullRepo, err)
+			unreadable = append(unreadable, pkgfile.Package(file).Name())
+			owned[file], owned[file+".sig"] = struct{}{}, struct{}{}
+			continue
 		}
 		if err == nil {
 			byBase[base] = append(byBase[base], file)
@@ -95,6 +101,9 @@ func heldDirHK(ctx context.Context, l *level, fullRepo string, rows []*ent.DBPac
 
 	var kept []*ent.DBPackage
 	for _, row := range rows {
+		if slices.ContainsFunc(unreadable, func(name string) bool { return slices.Contains(row.Packages, name) }) {
+			continue
+		}
 		h := heldState{
 			stableStateTag: stateTag(row.Repository.String()+"-"+conf.Arch, row.Pkgbase),
 			stableRowTag:   stableRowTag(ctx, row),
@@ -128,7 +137,6 @@ func heldDirHK(ctx context.Context, l *level, fullRepo string, rows []*ent.DBPac
 	}
 
 	// every row's files, also those just dropped: they are gone and no orphans
-	owned := make(map[string]struct{})
 	for _, row := range rows {
 		for _, file := range byBase[row.Pkgbase] {
 			owned[file], owned[file+".sig"] = struct{}{}, struct{}{}
