@@ -323,6 +323,11 @@ func ioFault(err error) bool {
 	return errors.As(err, &pathErr)
 }
 
+// noVerdict reports whether err leaves open if the package is good.
+func noVerdict(err error) bool {
+	return ioFault(err) || errors.Is(err, pkgfile.ErrUnknownKey)
+}
+
 // nothingApplied is the applied channel of a call that queued nothing.
 func nothingApplied() <-chan struct{} {
 	c := make(chan struct{})

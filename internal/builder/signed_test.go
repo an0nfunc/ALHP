@@ -154,8 +154,8 @@ func signedPackage(t *testing.T, dir, file, pkgbase string, lines ...string) str
 	t.Helper()
 
 	pkg := pkgfile.Package(file)
-	return signedArchive(t, dir, file, "pkgname = "+pkg.Name()+"\npkgbase = "+pkgbase+"\npkgver = "+pkg.Version()+"\n"+
-		strings.Join(lines, "\n")+"\n")
+	lines = append([]string{"pkgname = " + pkg.Name(), "pkgbase = " + pkgbase, "pkgver = " + pkg.Version()}, lines...)
+	return signedArchive(t, dir, file, strings.Join(lines, "\n")+"\n")
 }
 
 // signedArchive writes a signed package with the given .PKGINFO.

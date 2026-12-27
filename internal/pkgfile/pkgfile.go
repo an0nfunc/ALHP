@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -114,6 +115,9 @@ const PkginfoName = ".PKGINFO"
 // walk a whole package to find that out.
 const maxPkginfoMembers = 8
 
+// maxPkginfoSize is far above any .PKGINFO makepkg writes.
+const maxPkginfoSize = 16 << 20
+
 // errNoPkgbase reports an archive that carries no usable pkgbase. makepkg emits
 // pkgbase unconditionally and defaults it to the first pkgname, so this means a
 // corrupt or foreign archive rather than a package we could guess a base for.
@@ -123,19 +127,87 @@ var errNoPkgbase = errors.New("no pkgbase in " + PkginfoName)
 // which means a corrupt or foreign archive rather than a package of ours.
 var errNoPkginfo = errors.New("no " + PkginfoName + " in archive")
 
+// ErrUnknownKey reports a .PKGINFO key that is not in pkginfoKeys. An update of
+// makepkg can bring one, so it does not make a package bad.
+var ErrUnknownKey = errors.New("unknown key")
+
+// pkginfoKeys are the keys makepkg writes.
+var pkginfoKeys = []string{
+	"pkgname", "pkgbase", "xdata", "pkgver", "pkgdesc", "url", "builddate", "packager", "size", "arch",
+	"license", "replaces", "group", "conflict", "provides", "backup",
+	"depend", "optdepend", "makedepend", "checkdepend",
+}
+
 // PkginfoValues reads the values of the named .PKGINFO keys, each in file order.
 // A key with no entries is absent from the result, which callers distinguish from
 // an unreadable archive by the error. Several keys per call because the archive is
 // decompressed to read them and doing that once per key is the whole cost.
+func (pkg Package) PkginfoValues(keys ...string) (map[string][]string, error) {
+	values := make(map[string][]string, len(keys))
+	err := pkg.readPkginfo(func(r io.Reader) error {
+		// .PKGINFO is a handful of "key = value" lines; bufio.Scanner's default
+		// 64KB line cap is well above anything makepkg writes.
+		scanner := bufio.NewScanner(r)
+		for scanner.Scan() {
+			// spaces around the = are optional, as they are to repo-add
+			key, value, ok := strings.Cut(scanner.Text(), "=")
+			key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+			if ok && value != "" && slices.Contains(keys, key) {
+				values[key] = append(values[key], value)
+			}
+		}
+		return scanner.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+// StrictPkginfo reads all of .PKGINFO and refuses what makepkg does not write.
+// repo-add also takes a line without a =, lets the last line of a key win and sets
+// a variable of its own for any key, so it could read another package than we do.
+func (pkg Package) StrictPkginfo() (map[string][]string, error) {
+	values := make(map[string][]string, len(pkginfoKeys))
+	err := pkg.readPkginfo(func(r io.Reader) error {
+		content, err := io.ReadAll(io.LimitReader(r, maxPkginfoSize+1))
+		if err != nil {
+			return err
+		}
+		if len(content) > maxPkginfoSize {
+			return errors.New("too large")
+		}
+		for line := range strings.SplitSeq(strings.TrimSuffix(string(content), "\n"), "\n") {
+			if strings.HasPrefix(line, "#") {
+				continue
+			}
+			key, value, ok := strings.Cut(line, " = ")
+			if !ok {
+				return fmt.Errorf("line %q is not a key and a value", line)
+			}
+			if !slices.Contains(pkginfoKeys, key) {
+				return fmt.Errorf("%w %q", ErrUnknownKey, key)
+			}
+			values[key] = append(values[key], value)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+// readPkginfo calls read with the content of the package's .PKGINFO.
 //
 // The bounded walk is the point: an archive whose .PKGINFO is not in the first
 // few members is not one of ours, and scanning on would decompress a whole
 // package to learn that.
-func (pkg Package) PkginfoValues(keys ...string) (map[string][]string, error) {
-	path := string(pkg)
-	f, err := os.Open(path)
+func (pkg Package) readPkginfo(read func(r io.Reader) error) error {
+	file := string(pkg)
+	f, err := os.Open(file)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() {
 		_ = f.Close()
@@ -143,7 +215,7 @@ func (pkg Package) PkginfoValues(keys ...string) (map[string][]string, error) {
 
 	zr, err := zstd.NewReader(f)
 	if err != nil {
-		return nil, fmt.Errorf("error opening %s: %w", path, err)
+		return fmt.Errorf("error opening %s: %w", file, err)
 	}
 	defer zr.Close()
 
@@ -154,32 +226,23 @@ func (pkg Package) PkginfoValues(keys ...string) (map[string][]string, error) {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("error reading %s: %w", path, err)
+			return fmt.Errorf("error reading %s: %w", file, err)
 		}
 		if hdr.Name != PkginfoName {
+			// bsdtar gives repo-add these for .PKGINFO as well
+			if name := path.Clean(hdr.Name); name == PkginfoName || strings.HasPrefix(name, PkginfoName+"/") {
+				return fmt.Errorf("%s: unexpected member %q", file, hdr.Name)
+			}
 			continue
 		}
 
-		// .PKGINFO is a handful of "key = value" lines; bufio.Scanner's default
-		// 64KB line cap is well above anything makepkg writes.
-		values := make(map[string][]string, len(keys))
-		scanner := bufio.NewScanner(tr)
-		for scanner.Scan() {
-			line := scanner.Text()
-			// spaces around the = are optional, as they are to repo-add
-			key, value, ok := strings.Cut(line, "=")
-			key, value = strings.TrimSpace(key), strings.TrimSpace(value)
-			if ok && value != "" && slices.Contains(keys, key) {
-				values[key] = append(values[key], value)
-			}
+		if err := read(tr); err != nil {
+			return fmt.Errorf("error reading %s from %s: %w", PkginfoName, file, err)
 		}
-		if err := scanner.Err(); err != nil {
-			return nil, fmt.Errorf("error reading %s from %s: %w", PkginfoName, path, err)
-		}
-		return values, nil
+		return nil
 	}
 
-	return nil, fmt.Errorf("%s: %w", path, errNoPkginfo)
+	return fmt.Errorf("%s: %w", file, errNoPkginfo)
 }
 
 // Pkgbase reads pkgbase out of the package's .PKGINFO. Unlike Name(), which is

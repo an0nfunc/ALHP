@@ -70,7 +70,7 @@ func (p *ProtoPackage) checkBuiltPackage(pkg pkgfile.Package) error {
 // checkPkginfo refuses pkg unless its .PKGINFO names pkgbase and the pkgname and
 // version of its file name.
 func checkPkginfo(pkg pkgfile.Package, pkgbase string) error {
-	values, err := pkg.PkginfoValues("pkgname", "pkgbase", "pkgver")
+	values, err := pkg.StrictPkginfo()
 	if err != nil {
 		return err
 	}
@@ -94,7 +94,7 @@ func checkSigned(pkg pkgfile.Package, pkgbase string) (refusal string, err error
 	if !valid {
 		return "no valid signature", nil
 	}
-	if err := checkPkginfo(pkg, pkgbase); ioFault(err) {
+	if err := checkPkginfo(pkg, pkgbase); noVerdict(err) {
 		return "", err
 	} else if err != nil {
 		return err.Error(), nil //nolint:nilerr // it is the verdict

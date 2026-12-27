@@ -387,7 +387,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 
 	artifactDir := filepath.Dir(p.Pkgbuild)
 	pkgFiles, err := p.builtPackages(artifactDir)
-	if ioFault(err) {
+	if noVerdict(err) {
 		return time.Since(start), p.requeueAfter(ctx, err)
 	}
 	if err != nil {
