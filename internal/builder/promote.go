@@ -133,35 +133,43 @@ func heldComplete(own, sigs, names []string) bool {
 	return true
 }
 
-// heldDepends lists the depend and makedepend entries the runtime packages in
-// files declare, by name. makepkg records a library with its soname version
+// heldDepends lists the depend entries the runtime packages in files declare, by name,
+// and in all the makedepend entries too. makepkg records a library with its soname version
 // (libfoo.so=2-64), which the stable repos would not resolve while they still
 // carry version 1, and the library would then drop out of the soname check
 // instead of failing it.
-func heldDepends(files []string) ([]string, error) {
-	var deps []string
+func heldDepends(files []string) (depends, all []string, err error) {
 	for _, file := range files {
 		pkg := pkgfile.Package(file)
 		isDebug, err := pkg.IsDebug()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if isDebug {
 			continue
 		}
 		values, err := pkg.PkginfoValues("depend", "makedepend")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		for _, dep := range append(values["depend"], values["makedepend"]...) {
-			if i := strings.IndexAny(dep, "<>="); i >= 0 {
-				dep = dep[:i]
-			}
-			deps = append(deps, dep)
-		}
+		depends = append(depends, values["depend"]...)
+		all = append(all, values["makedepend"]...)
 	}
-	slices.Sort(deps)
-	return slices.Compact(deps), nil
+	all = append(all, depends...)
+	return depNames(depends), depNames(all), nil
+}
+
+// depNames returns the names in deps without their versions, sorted.
+func depNames(deps []string) []string {
+	names := make([]string, 0, len(deps))
+	for _, dep := range deps {
+		if i := strings.IndexAny(dep, "<>="); i >= 0 {
+			dep = dep[:i]
+		}
+		names = append(names, dep)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
 }
 
 // takeover is what the stable row receives from a held build.
@@ -262,7 +270,7 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 		isDebug, err := pkgfile.Package(file).IsDebug()
 		return err == nil && isDebug
 	})
-	deps, err := heldDepends(runtime)
+	depends, deps, err := heldDepends(runtime)
 	if noVerdict(err) {
 		j.checkErr = err
 		return j
@@ -321,7 +329,7 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 		return j
 	}
 	buildManager.alpmMutex.Lock()
-	name, err := newerThanStable(installed, deps, index.Providers(scan), alpmHandle)
+	name, err := newerThanStable(installed, depends, index.Providers(scan), alpmHandle)
 	buildManager.alpmMutex.Unlock()
 	if err != nil {
 		j.syncErr = err
@@ -351,9 +359,9 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 
 // newerThanStable returns a dependency of a held build that was installed in its
 // chroot at a newer version than h's sync DBs have, or that they do not have at all,
-// "" for none. deps are the declared ones, libs the packages it is linked against. The
-// chroots install from Arch's repos only, so the versions compare as they are.
-// Callers hold alpmMutex.
+// "" for none. deps are the declared ones, libs the packages it is linked against. Make
+// dependencies do not count, since its users never need them. The chroots install from
+// Arch's repos only, so the versions compare as they are. Callers hold alpmMutex.
 func newerThanStable(installed map[string]string, deps, libs []string, h *alpm.Handle) (string, error) {
 	dbs, err := h.SyncDBs()
 	if err != nil {

@@ -172,25 +172,27 @@ func TestHeldDepends(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		files   []string
-		want    []string
-		wantErr bool
+		name  string
+		files []string
+		// want are all of them, wantRun those without the make dependencies
+		want, wantRun []string
+		wantErr       bool
 	}{
-		{"one package", []string{single}, []string{"cmake", testkit.Glibc}, false},
-		{"split packages, versions stripped", []string{single, lib}, []string{"cmake", testkit.Glibc, "libbar.so", "zlib"}, false},
-		{"no depends", []string{bare}, nil, false},
-		{"debug package not read", []string{single, dbg}, []string{"cmake", testkit.Glibc}, false},
-		{"unreadable", []string{single, bad}, nil, true},
+		{"one package", []string{single}, []string{"cmake", testkit.Glibc}, []string{testkit.Glibc}, false},
+		{"split packages, versions stripped", []string{single, lib}, []string{"cmake", testkit.Glibc, "libbar.so", "zlib"},
+			[]string{testkit.Glibc, "libbar.so", "zlib"}, false},
+		{"no depends", []string{bare}, nil, nil, false},
+		{"debug package not read", []string{single, dbg}, []string{"cmake", testkit.Glibc}, []string{testkit.Glibc}, false},
+		{"unreadable", []string{single, bad}, nil, nil, true},
 	}
 	for _, tt := range tests {
-		got, err := heldDepends(tt.files)
+		run, got, err := heldDepends(tt.files)
 		if (err != nil) != tt.wantErr {
 			t.Errorf("%s: err = %v", tt.name, err)
 			continue
 		}
-		if !slices.Equal(got, tt.want) {
-			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		if !slices.Equal(got, tt.want) || !slices.Equal(run, tt.wantRun) {
+			t.Errorf("%s: got %q and %q, want %q and %q", tt.name, run, got, tt.wantRun, tt.want)
 		}
 	}
 }
@@ -517,6 +519,7 @@ func TestJudgeHeldNewerDependency(t *testing.T) { //nolint:paralleltest
 		{name: "stable is newer", depends: "depend = bar\n", installed: "installed = bar-0.9-1-x86_64\n"},
 		{name: "declared dependency newer", depends: "depend = bar>=1\n", installed: "installed = bar-1.0-2-x86_64\n",
 			want: heldDrop, reason: dropReasonDependency},
+		{name: "build tool newer", depends: "makedepend = bar\n", installed: "installed = bar-1.0-2-x86_64\n"},
 		{name: "library newer, not declared", installed: "installed = glibc-1.1-1-x86_64\n", want: heldDrop, reason: dropReasonDependency},
 		{name: "library released, mirror behind", installed: "installed = glibc-1.1-1-x86_64\n", state: "1.1-1",
 			want: heldWait, reason: "waiting for glibc==1.1-1"},
