@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	treecopy "github.com/otiai10/copy"
 	log "github.com/sirupsen/logrus"
+	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/buildlog"
 	"somegit.dev/ALHP/ALHP.GO/internal/kernelrelease"
@@ -401,102 +402,10 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 		return time.Since(start), err
 	}
 
-	copyFiles := make([]string, 0, 2*len(pkgFiles))
-	for _, file := range pkgFiles {
-		if err := pkgfile.Sign(file, file+".sig"); err != nil {
-			return time.Since(start), p.requeueAfter(ctx, err)
-		}
-		copyFiles = append(copyFiles, file, file+".sig")
-	}
-
-	staged, err := stageArtifacts(copyFiles, p.level.targetDir(p.FullRepo))
+	p.PkgFiles = pkgFiles
+	sonames, sonamesFiles, err := p.checkArtifacts(ctx, start, priorSkipReason)
 	if err != nil {
-		return time.Since(start), p.requeueAfter(ctx, err)
-	}
-	p.PkgFiles = append(p.PkgFiles, staged...)
-
-	// the build itself succeeded, so any log from an earlier failure is stale.
-	// Removed before the soname check below, which can return early: leaving it
-	// behind lets logHK requeue the package and undo that check's escalation.
-	if _, err := os.Stat(filepath.Join(p.level.logDir(p.March), p.Pkgbase+".log")); err == nil {
-		err := os.Remove(filepath.Join(p.level.logDir(p.March), p.Pkgbase+".log"))
-		if err != nil {
-			// the caller purges the published version, so a staged build left
-			// here would be published by the next cycle as if it had succeeded
-			if dErr := p.discardArtifacts(); dErr != nil {
-				log.Errorf("[P] %s->%s error discarding artifacts: %v", p.FullRepo, p.Pkgbase, dErr)
-			}
-			return time.Since(start), fmt.Errorf("error removing log: %w", err)
-		}
-	}
-
-	// Never publish an artifact that links a soname the repos no longer carry.
-	// The mirror's own dependency closure can be transiently unsatisfiable at
-	// the ABI level, and version comparison cannot see it: depends carry plain
-	// pkgnames, so nothing upstream says which soname a build needs.
-	//
-	// The previous baseline is kept unless a new one is computed, so a transient
-	// read error cannot disarm the housekeeping check for this package. Its
-	// marker stays with it, or a marked baseline would be relabelled.
-	sonames, sonamesFiles := p.DBPackage.Sonames, p.DBPackage.SonamesFiles
-	if scan, sErr := soname.ScanPackages(p.runtimePkgFiles()); sErr != nil {
-		log.Warningf("[P] %s->%s error reading sonames: %v", p.FullRepo, p.Pkgbase, sErr)
-	} else {
-		// A plain error, so the queue purges the published kernel and users fall
-		// back to Arch's. Only the reason is stored as the log, since logHK
-		// requeues a failed build whose log matches a transient-error pattern.
-		if drift := kernelrelease.Unpinned(scan.KernelReleases, pkgver.PkgRel(p.Version)); len(drift) > 0 {
-			reason := fmt.Sprintf("kernel release %s carries our build number, prebuilt modules cannot load on it",
-				strings.Join(drift, ", "))
-			log.Warningf("[P] discarding %s->%s->%s: %s", p.FullRepo, p.Pkgbase, p.Version, reason)
-			if err := p.discardArtifacts(); err != nil {
-				return time.Since(start), fmt.Errorf("error discarding artifacts: %w", err)
-			}
-			if err := p.recordFailedBuild(ctx, start, reason+"\n", SkipReasonKernelRelease); err != nil {
-				return time.Since(start), err
-			}
-			return time.Since(start), errors.New(reason)
-		}
-
-		buildManager.alpmMutex.Lock()
-		index := p.level.provided()
-		stale, staleErr := soname.StaleAgainstDeps(scan, p.srcinfoDepends(), p.level.handle(), index)
-		buildManager.alpmMutex.Unlock()
-
-		switch {
-		case staleErr != nil:
-			log.Warningf("[P] %s->%s error resolving sonames: %v", p.FullRepo, p.Pkgbase, staleErr)
-		case len(stale) > 0:
-			reason := SkipReasonSonameMismatch + soname.MismatchStrings(stale)
-			log.Warningf("[P] discarding %s->%s->%s: %s", p.FullRepo, p.Pkgbase, p.Version, reason)
-			if err := p.discardArtifacts(); err != nil {
-				return time.Since(start), fmt.Errorf("error discarding artifacts: %w", err)
-			}
-
-			// normally the library is mid-transition and the next cycle's chroot
-			// refresh resolves it, so delay and retry. If a rebuild already
-			// failed to resolve it, stop: retrying costs a full compile per
-			// cycle, and failed both surfaces it and lets housekeeping purge
-			// whatever stale version is still published.
-			status := dbpackage.StatusDelayed
-			if strings.HasPrefix(priorSkipReason, SkipReasonSonameMismatch) {
-				log.Warningf("[P] %s->%s rebuild did not resolve soname mismatch, marking failed",
-					p.FullRepo, p.Pkgbase)
-				status = dbpackage.StatusFailed
-			}
-			p.DBPackage.Update().SetStatus(status).SetSkipReason(reason).ExecX(ctx)
-			return time.Since(start), ErrorNotEligible
-		default:
-			sonames, sonamesFiles = index.Baseline(scan)
-		}
-	}
-
-	// after the soname gate, so a discarded artifact is not inspected, and before
-	// the row is marked built. Reports without discarding: a surviving bound means
-	// the artifact is what ALHP ships today, so withholding it would cost users a
-	// package to fix nothing
-	if n := p.checkArtifactBounds(); n > 0 {
-		buildManager.metrics.defeatedBoundEntries.WithLabelValues(p.metricRepo(), "artifact").Add(float64(n))
+		return time.Since(start), err
 	}
 
 	updatePkg := p.DBPackage.Update().
@@ -519,16 +428,117 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 		updatePkg.SetLto(dbpackage.LtoEnabled)
 	}
 
-	updatePkg.ExecX(ctx)
+	err = p.stageBuild(ctx, updatePkg)
+	return time.Since(start), err
+}
 
-	return time.Since(start), nil
+// stageBuild signs PkgFiles, writes row and stages the packages, in that order: the
+// publish takes a staged build only if its row says so, and a row without a staged
+// build is queued again by housekeeping. The row is written after a shutdown too, as
+// the build is done.
+func (p *ProtoPackage) stageBuild(ctx context.Context, row *ent.DBPackageUpdateOne) error {
+	copyFiles := make([]string, 0, 2*len(p.PkgFiles))
+	for _, file := range p.PkgFiles {
+		if err := pkgfile.Sign(file, file+".sig"); err != nil {
+			return p.requeueAfter(ctx, err)
+		}
+		copyFiles = append(copyFiles, file, file+".sig")
+	}
+	if err := row.Exec(context.WithoutCancel(ctx)); err != nil {
+		return p.requeueAfter(ctx, fmt.Errorf("error recording the build: %w", err))
+	}
+	staged, err := stageArtifacts(copyFiles, p.level.targetDir(p.FullRepo))
+	if err != nil {
+		return p.requeueAfter(ctx, err)
+	}
+	p.PkgFiles = staged
+	return nil
+}
+
+// checkArtifacts decides whether PkgFiles, the packages in the build directory, may be
+// published, and returns the sonames to record for them. Nothing is staged before it
+// is through, or a stop in between would leave a refused build for the next publish.
+func (p *ProtoPackage) checkArtifacts(ctx context.Context, start time.Time, priorSkipReason string,
+) (sonames []string, sonamesFiles bool, err error) {
+	// the build itself succeeded, so any log from an earlier failure is stale. Left
+	// behind, it lets logHK requeue the package and undo the escalation of the soname
+	// check below.
+	if err := os.Remove(filepath.Join(p.level.logDir(p.March), p.Pkgbase+".log")); err != nil && !os.IsNotExist(err) {
+		return nil, false, p.requeueAfter(ctx, fmt.Errorf("error removing log: %w", err))
+	}
+
+	// Never publish an artifact that links a soname the repos no longer carry.
+	// The mirror's own dependency closure can be transiently unsatisfiable at
+	// the ABI level, and version comparison cannot see it: depends carry plain
+	// pkgnames, so nothing upstream says which soname a build needs.
+	//
+	// The previous baseline is kept unless a new one is computed, so a transient
+	// read error cannot disarm the housekeeping check for this package. Its
+	// marker stays with it, or a marked baseline would be relabelled.
+	sonames, sonamesFiles = p.DBPackage.Sonames, p.DBPackage.SonamesFiles
+	if scan, sErr := soname.ScanPackages(p.runtimePkgFiles()); sErr != nil {
+		log.Warningf("[P] %s->%s error reading sonames: %v", p.FullRepo, p.Pkgbase, sErr)
+	} else {
+		// A plain error, so the queue purges the published kernel and users fall
+		// back to Arch's. Only the reason is stored as the log, since logHK
+		// requeues a failed build whose log matches a transient-error pattern.
+		if drift := kernelrelease.Unpinned(scan.KernelReleases, pkgver.PkgRel(p.Version)); len(drift) > 0 {
+			reason := fmt.Sprintf("kernel release %s carries our build number, prebuilt modules cannot load on it",
+				strings.Join(drift, ", "))
+			log.Warningf("[P] discarding %s->%s->%s: %s", p.FullRepo, p.Pkgbase, p.Version, reason)
+			if err := p.recordFailedBuild(ctx, start, reason+"\n", SkipReasonKernelRelease); err != nil {
+				return nil, false, err
+			}
+			return nil, false, errors.New(reason)
+		}
+
+		buildManager.alpmMutex.Lock()
+		index := p.level.provided()
+		stale, staleErr := soname.StaleAgainstDeps(scan, p.srcinfoDepends(), p.level.handle(), index)
+		buildManager.alpmMutex.Unlock()
+
+		switch {
+		case staleErr != nil:
+			log.Warningf("[P] %s->%s error resolving sonames: %v", p.FullRepo, p.Pkgbase, staleErr)
+		case len(stale) > 0:
+			reason := SkipReasonSonameMismatch + soname.MismatchStrings(stale)
+			log.Warningf("[P] discarding %s->%s->%s: %s", p.FullRepo, p.Pkgbase, p.Version, reason)
+			// normally the library is mid-transition and the next cycle's chroot
+			// refresh resolves it, so delay and retry. If a rebuild already
+			// failed to resolve it, stop: retrying costs a full compile per
+			// cycle, and failed both surfaces it and lets housekeeping purge
+			// whatever stale version is still published.
+			status := dbpackage.StatusDelayed
+			if strings.HasPrefix(priorSkipReason, SkipReasonSonameMismatch) {
+				log.Warningf("[P] %s->%s rebuild did not resolve soname mismatch, marking failed",
+					p.FullRepo, p.Pkgbase)
+				status = dbpackage.StatusFailed
+			}
+			p.DBPackage.Update().SetStatus(status).SetSkipReason(reason).ExecX(ctx)
+			return nil, false, ErrorNotEligible
+		default:
+			sonames, sonamesFiles = index.Baseline(scan)
+		}
+	}
+
+	// after the soname gate, so a discarded artifact is not inspected, and before
+	// the row is marked built. Reports without discarding: a surviving bound means
+	// the artifact is what ALHP ships today, so withholding it would cost users a
+	// package to fix nothing
+	if n := p.checkArtifactBounds(); n > 0 {
+		buildManager.metrics.defeatedBoundEntries.WithLabelValues(p.metricRepo(), "artifact").Add(float64(n))
+	}
+
+	return sonames, sonamesFiles, nil
 }
 
 // requeueAfter queues the package again after a step that only fails because of the
-// server, such as a full disk. ErrorNotEligible keeps the published build.
+// server, such as a full disk. ErrorNotEligible keeps the published build. The tag is
+// cleared because stageBuild may have stored it, and the queue passes over a package
+// whose tag is that of the state.
 func (p *ProtoPackage) requeueAfter(ctx context.Context, cause error) error {
 	log.Errorf("[P] %s->%s->%s will be built again: %v", p.metricRepo(), p.Pkgbase, p.Version, cause)
-	if err := p.DBPackage.Update().SetStatus(dbpackage.StatusQueued).Exec(ctx); err != nil {
+	if err := p.DBPackage.Update().SetStatus(dbpackage.StatusQueued).ClearTagRev().Exec(context.WithoutCancel(ctx)); err != nil {
 		log.Errorf("[P] %s->%s error queueing it again: %v", p.metricRepo(), p.Pkgbase, err)
 	}
 	return fmt.Errorf("%w: %w", ErrorNotEligible, cause)
@@ -566,22 +576,6 @@ func (p *ProtoPackage) recordFailedBuild(ctx context.Context, start time.Time, b
 	}
 
 	updatePkg.ExecX(ctx)
-	return nil
-}
-
-// discardArtifacts removes the built packages from the holding dir so
-// movePackagesLive cannot publish them, and clears PkgFiles so IsBuilt no
-// longer reports the package as built.
-func (p *ProtoPackage) discardArtifacts() error {
-	for _, file := range p.PkgFiles {
-		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if err := os.Remove(file + ".sig"); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
-	p.PkgFiles = nil
 	return nil
 }
 

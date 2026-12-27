@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,11 +33,19 @@ type fakeDB struct {
 
 	mu      sync.Mutex
 	updates []string
+	// fail makes an update that contains it fail, "" for none
+	fail string
 }
 
-func (f *fakeDB) Exec(_ context.Context, query string, args, v any) error {
+func (f *fakeDB) Exec(ctx context.Context, query string, args, v any) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.fail != "" && strings.Contains(fmt.Sprint(query, args), f.fail) {
+		return errors.New("database gone")
+	}
 	f.updates = append(f.updates, fmt.Sprint(query, args))
 	if res, ok := v.(*sql.Result); ok {
 		*res = driver.RowsAffected(1)
@@ -79,7 +88,8 @@ func (*fakeRows) Err() error                                 { return nil }
 func (*fakeRows) NextResultSet() bool                        { return false }
 
 func (*fakeRows) Columns() ([]string, error) {
-	return []string{dbpackage.FieldID, dbpackage.FieldPkgbase, dbpackage.FieldRepository, dbpackage.FieldMarch, dbpackage.FieldPackages}, nil
+	return []string{dbpackage.FieldID, dbpackage.FieldPkgbase, dbpackage.FieldRepository, dbpackage.FieldMarch, dbpackage.FieldPackages,
+		dbpackage.FieldStatus, dbpackage.FieldLastVersionBuild, dbpackage.FieldLto}, nil
 }
 
 func (r *fakeRows) Next() bool {
@@ -95,7 +105,8 @@ func (r *fakeRows) Scan(dest ...any) error {
 	if err != nil {
 		return err
 	}
-	for i, value := range []any{int64(r.cur.ID), r.cur.Pkgbase, r.cur.Repository.String(), r.cur.March, packages} {
+	for i, value := range []any{int64(r.cur.ID), r.cur.Pkgbase, r.cur.Repository.String(), r.cur.March, packages,
+		string(r.cur.Status), r.cur.LastVersionBuild, string(r.cur.Lto)} {
 		if raw, ok := dest[i].(*[]byte); ok {
 			*raw = packages
 			continue

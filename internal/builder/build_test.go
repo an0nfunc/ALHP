@@ -11,9 +11,11 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/Morganamilo/go-srcinfo"
 	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
 	"somegit.dev/ALHP/ALHP.GO/internal/sandbox"
@@ -319,6 +321,126 @@ func TestStageArtifacts(t *testing.T) {
 		}
 		if _, err := stageArtifacts(sources(t, ""), filepath.Join(parent, waitingDir)); err == nil {
 			t.Error("no error for a holding dir below a regular file")
+		}
+	})
+}
+
+// The publish takes a staged build only if its row says built, so the row is written
+// before anything is staged.
+//
+// not parallel: conf, db and the keyring are shared
+func TestStageBuild(t *testing.T) { //nolint:paralleltest
+	const file = "foo-1.0-1.1-x86_64.pkg.tar.zst"
+	withSigningKey(t)
+	for _, tt := range []struct {
+		name string
+		// fail is part of the update that fails
+		fail string
+		// stop: the build was over when a shutdown came
+		stop bool
+		// blocked: the waiting directory cannot be written
+		blocked bool
+		staged  bool
+	}{
+		{name: "staged", staged: true},
+		{name: "shutdown", stop: true, staged: true},
+		{name: "row not written", fail: "1.0-1.1"},
+		{name: "not staged", blocked: true},
+	} { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			waiting, _, _ := withPublishDirs(t)
+			withRepoManager(t)
+			fake := withFakeDB(t, &ent.DBPackage{ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase}})
+			row, err := db.DBPackage.Get(t.Context(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fake.fail = tt.fail
+			if tt.blocked {
+				if err := os.WriteFile(filepath.Dir(waiting), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.stop {
+				cancel()
+			}
+			built := filepath.Join(t.TempDir(), file)
+			testkit.WriteTestPackage(t, built, []testkit.TarMember{{Name: pkgfile.PkginfoName, Content: testkit.PkgInfo("foo", "foo")}})
+			p := &ProtoPackage{Pkgbase: testkit.Pkgbase, FullRepo: publishRepo, DBPackage: row, PkgFiles: []string{built}}
+
+			err = p.stageBuild(ctx, row.Update().SetStatus(dbpackage.StatusBuilt).SetLastVersionBuild("1.0-1.1").SetTagRev("tag"))
+			if tt.staged != (err == nil) || err != nil && !errors.Is(err, ErrorNotEligible) {
+				t.Errorf("stageBuild() = %v, want staged %t", err, tt.staged)
+			}
+			var want []string
+			if tt.staged {
+				want = withSig(file)
+			}
+			if !tt.blocked {
+				if got := dirNames(t, waiting); !slices.Equal(got, want) {
+					t.Errorf("staged %v, want %v", got, want)
+				}
+			}
+			if got := len(fake.updated(string(dbpackage.StatusBuilt), "1.0-1.1")) == 1; got != (tt.fail == "") {
+				t.Errorf("row written: %t (%v)", got, fake.updates)
+			}
+			// with the tag of the state, the queue would pass over it
+			if got := len(fake.updated(string(dbpackage.StatusQueued), `"tag_rev" = NULL`)) == 1; got == tt.staged {
+				t.Errorf("queued again: %t (%v)", got, fake.updates)
+			}
+		})
+	}
+}
+
+// not parallel: conf, db and buildManager are shared
+func TestCheckArtifacts(t *testing.T) { //nolint:paralleltest
+	setup := func(t *testing.T, member string) (p *ProtoPackage, fake *fakeDB, logFile string) {
+		t.Helper()
+		withPublishDirs(t)
+		withRepoManager(t)
+		fake = withFakeDB(t, &ent.DBPackage{ID: 1, Pkgbase: testkit.Linux, Packages: []string{testkit.Linux}})
+		row, err := db.DBPackage.Get(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(t.TempDir(), "linux-7.3.6.arch1-2.1-x86_64.pkg.tar.zst")
+		testkit.WriteTestPackage(t, file, []testkit.TarMember{
+			{Name: pkgfile.PkginfoName, Content: testkit.PkgInfo(testkit.Linux, testkit.Linux)}, {Name: member, Content: []byte("image")}})
+		p = &ProtoPackage{Pkgbase: testkit.Linux, FullRepo: publishRepo, March: testkit.MarchV3, Version: "7.3.6.arch1-2.1",
+			DBPackage: row, State: &upstream.StateInfo{TagRev: "tag"}, PkgFiles: []string{file}}
+		logFile = filepath.Join(p.level.logDir(p.March), p.Pkgbase+".log")
+		return p, fake, logFile
+	}
+
+	t.Run("kernel release refused", func(t *testing.T) { //nolint:paralleltest
+		p, fake, logFile := setup(t, "usr/lib/modules/7.3.6-arch1-2.1/vmlinuz")
+		_, _, err := p.checkArtifacts(t.Context(), time.Now(), "")
+		if err == nil || errors.Is(err, ErrorNotEligible) {
+			t.Errorf("checkArtifacts() = %v, want a refusal", err)
+		}
+		if got := dirNames(t, p.level.targetDir(p.FullRepo)); len(got) != 0 {
+			t.Errorf("staged %v", got)
+		}
+		if len(fake.updated(string(dbpackage.StatusFailed), SkipReasonKernelRelease)) != 1 {
+			t.Errorf("not recorded as failed: %v", fake.updates)
+		}
+		if _, err := os.Stat(logFile); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("stale log not removable", func(t *testing.T) { //nolint:paralleltest
+		p, fake, logFile := setup(t, "usr/bin/foo")
+		// a directory with something in it
+		if err := os.MkdirAll(filepath.Join(logFile, "x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := p.checkArtifacts(t.Context(), time.Now(), ""); !errors.Is(err, ErrorNotEligible) {
+			t.Errorf("%v would withdraw the published version", err)
+		}
+		if len(fake.updated(string(dbpackage.StatusQueued))) != 1 {
+			t.Errorf("not queued again: %v", fake.updates)
 		}
 	})
 }
