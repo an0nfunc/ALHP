@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"somegit.dev/ALHP/ALHP.GO/ent"
@@ -21,11 +23,14 @@ const (
 	fileNix = "nix-2.35.1-2.1-x86_64.pkg.tar.zst"
 )
 
-func diskState(files ...string) (diskFiles map[string]struct{}, diskByName map[string]string) {
-	diskFiles = make(map[string]struct{}, len(files))
+// listedSize is the size of every listed package in the cases below.
+const listedSize = 1024
+
+func diskState(files ...string) (diskFiles map[string]int64, diskByName map[string]string) {
+	diskFiles = make(map[string]int64, len(files))
 	diskByName = make(map[string]string, len(files))
 	for _, f := range files {
-		diskFiles[f] = struct{}{}
+		diskFiles[f] = listedSize
 		diskByName[pkgfile.Package(f).Name()] = f
 	}
 	return diskFiles, diskByName
@@ -44,6 +49,8 @@ func TestDiffRepoDB(t *testing.T) {
 		// directory. A removal paired with a re-add must never appear here:
 		// re-checking it would strip the pairing and re-break the repair.
 		wantOrphans []string
+		// sizes are those of files that differ from the listed one
+		sizes map[string]int64
 	}{
 		{
 			name:   "db agrees with disk",
@@ -110,6 +117,20 @@ func TestDiffRepoDB(t *testing.T) {
 			wantRemove:  []string{"foo"},
 			wantOrphans: nil,
 		},
+		{
+			name:       "db lists another size than the file has",
+			listed:     map[string]string{pkgNix: fileNix, "other": testkit.OtherFile},
+			files:      []string{fileNix, testkit.OtherFile},
+			sizes:      map[string]int64{fileNix: listedSize + 1},
+			wantReadd:  []string{fileNix},
+			wantRemove: []string{pkgNix},
+		},
+		{
+			name:   "size of the file unknown",
+			listed: map[string]string{pkgNix: fileNix},
+			files:  []string{fileNix},
+			sizes:  map[string]int64{fileNix: sizeUnknown},
+		},
 	}
 
 	for _, tt := range tests {
@@ -117,7 +138,12 @@ func TestDiffRepoDB(t *testing.T) {
 			t.Parallel()
 
 			diskFiles, diskByName := diskState(tt.files...)
-			fix, orphans := diffRepoDB("extra-x86-64-v3", tt.listed, diskFiles, diskByName)
+			maps.Copy(diskFiles, tt.sizes)
+			listed := make(map[string]repodb.Entry, len(tt.listed))
+			for name, file := range tt.listed {
+				listed[name] = repodb.Entry{Name: name, Filename: file, Size: listedSize}
+			}
+			fix, orphans := diffRepoDB("extra-x86-64-v3", listed, diskFiles, diskByName)
 
 			sorted := func(in []string) []string {
 				out := slices.Clone(in)
@@ -371,6 +397,55 @@ func TestRepoDBHKChecksFiles(t *testing.T) { //nolint:paralleltest
 			}
 			if !slices.Equal(fix.readd, want.readd) || !slices.Equal(fix.remove, want.remove) {
 				t.Errorf("got %+v, want %+v", fix, want)
+			}
+		})
+	}
+}
+
+// An entry with the right file name but another size is replaced, unless the file is
+// the one that is wrong.
+//
+// not parallel: conf, db, buildManager and the keyring are shared
+func TestRepoDBHKComparesSizes(t *testing.T) { //nolint:paralleltest
+	const file = "foo-1.0-1.1-x86_64.pkg.tar.zst"
+	withSigningKey(t)
+
+	tests := []struct {
+		name string
+		// grow is added to the size the database lists
+		grow  int64
+		harm  func(t *testing.T, path string)
+		readd bool
+	}{
+		{name: "same size"},
+		{name: "other size", grow: 1, readd: true},
+		{name: "other size, file invalid", grow: 1, harm: breakSignature},
+	}
+	for _, tt := range tests { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			_, repoDir, _ := withPublishDirs(t)
+			withFakeDB(t, &ent.DBPackage{
+				ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase}, Repository: testkit.RepoExtra, March: testkit.MarchV3,
+			})
+			b := withRepoManager(t)
+			path := signedPackage(t, repoDir, file, testkit.Pkgbase)
+			if tt.harm != nil {
+				tt.harm(t, path)
+			}
+			desc := strings.Replace(testkit.DescEntry(file, testkit.Pkgbase, testkit.Pkgbase, "1.0-1.1"),
+				"%CSIZE%\n1024", "%CSIZE%\n"+strconv.FormatInt(fileSize(path)+tt.grow, 10), 1)
+			writeRepoDB(t, publishRepo, map[string]string{"foo-1.0-1.1": desc})
+
+			if err := repoDBHK(t.Context(), publishRepo, []string{path}); err != nil {
+				t.Fatal(err)
+			}
+			close(b.repoFix[publishRepo])
+			fix := <-b.repoFix[publishRepo]
+			if got := slices.Equal(fix.readd, []string{path}) && slices.Equal(fix.remove, []string{testkit.Pkgbase}); got != tt.readd {
+				t.Errorf("got %+v, want it replaced: %t", fix, tt.readd)
+			}
+			if !tt.readd && len(fix.readd)+len(fix.remove) > 0 {
+				t.Errorf("got %+v, want no change", fix)
 			}
 		})
 	}

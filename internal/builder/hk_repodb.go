@@ -23,17 +23,20 @@ import (
 // about (invisible to clients) passes every existing check.
 func repoDBHK(ctx context.Context, fullRepo string, onDisk []string) error {
 	repoDir := filepath.Join(conf.Basedir.Repo, fullRepo, "os", conf.Arch)
-	dbFile := repoDBPath(fullRepo)
-	if _, err := os.Stat(dbFile); err != nil {
+	if _, err := os.Stat(repoDBPath(fullRepo)); err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
 
-	listed, err := repodb.Files(ctx, dbFile)
+	entries, err := readRepoListing(ctx, fullRepo)
 	if err != nil {
 		return err
+	}
+	listed := make(map[string]repodb.Entry, len(entries))
+	for _, entry := range entries {
+		listed[entry.Name] = entry
 	}
 	if len(listed) == 0 && len(onDisk) == 0 {
 		return nil
@@ -46,13 +49,13 @@ func repoDBHK(ctx context.Context, fullRepo string, onDisk []string) error {
 		return nil
 	}
 
-	diskFiles := make(map[string]struct{}, len(onDisk))
+	diskFiles := make(map[string]int64, len(onDisk))
 	diskByName := make(map[string]string, len(onDisk))
 	for _, path := range onDisk {
 		if filepath.Dir(path) != repoDir {
 			continue
 		}
-		diskFiles[filepath.Base(path)] = struct{}{}
+		diskFiles[filepath.Base(path)] = fileSize(path)
 		name := pkgfile.Package(path).Name()
 		// paccache can leave more than one version behind, keep the newest
 		if prev, ok := diskByName[name]; !ok ||
@@ -102,6 +105,19 @@ func repoDBHK(ctx context.Context, fullRepo string, onDisk []string) error {
 	return nil
 }
 
+// sizeUnknown stands for the size of a file that could not be read. It matches every
+// entry, since that says nothing about the entry.
+const sizeUnknown = -1
+
+func fileSize(path string) int64 {
+	stat, err := os.Stat(path)
+	if err != nil {
+		log.Warningf("[HK] unable to read the size of %s: %v", path, err)
+		return sizeUnknown
+	}
+	return stat.Size()
+}
+
 // dropUnchecked takes every re-add out of fix whose file fails the check a publish
 // makes, or cannot be checked, together with the removal paired with it, so the
 // database entry stays as it is.
@@ -139,11 +155,14 @@ func checkRepoFile(ctx context.Context, fullRepo string, pkg pkgfile.Package) (r
 // disk. Split out from repoDBHK so the decision logic is testable without a
 // repo, a db or the worker channels.
 //
+// An entry with another size than its file is about other content, which pacman
+// refuses to install, so it counts as listing another file.
+//
 // orphans are the removals justified by no package file existing for that
 // pkgname, as opposed to the ones paired with a re-add. Only those are worth
 // re-checking against the directory, since a file appearing is what would
 // invalidate them.
-func diffRepoDB(fullRepo string, listed map[string]string, diskFiles map[string]struct{},
+func diffRepoDB(fullRepo string, listed map[string]repodb.Entry, diskFiles map[string]int64,
 	diskByName map[string]string,
 ) (fix repoDBFix, orphans []string) {
 	// a re-add whose pkgname the db already lists has to be paired with a
@@ -163,25 +182,29 @@ func diffRepoDB(fullRepo string, listed map[string]string, diskFiles map[string]
 		}
 	}
 
-	for name, filename := range listed {
-		if _, ok := diskFiles[filename]; ok {
-			continue
+	for name, entry := range listed {
+		filename, fault := entry.Filename, "missing"
+		if size, ok := diskFiles[filename]; ok {
+			if size == sizeUnknown || size == entry.Size {
+				continue
+			}
+			fault = fmt.Sprintf("another size (%d, not %d) of", entry.Size, size)
 		}
 		path, ok := diskByName[name]
 		if !ok {
-			log.Infof("[HK] %s->%s db lists missing %s with no package on disk, dropping entry",
-				fullRepo, name, filename)
+			log.Infof("[HK] %s->%s db lists %s %s with no package on disk, dropping entry",
+				fullRepo, name, fault, filename)
 			fix.remove = append(fix.remove, name)
 			orphans = append(orphans, name)
 			continue
 		}
-		log.Infof("[HK] %s->%s db lists missing %s, re-adding %s", fullRepo, name,
-			filename, filepath.Base(path))
+		log.Infof("[HK] %s->%s db lists %s %s, re-adding %s", fullRepo, name,
+			fault, filename, filepath.Base(path))
 		readd(name, path)
 	}
 
 	for name, path := range diskByName {
-		filename, ok := listed[name]
+		entry, ok := listed[name]
 		if !ok {
 			log.Infof("[HK] %s->%s on disk but absent from db, adding %s", fullRepo, name,
 				filepath.Base(path))
@@ -190,9 +213,9 @@ func diffRepoDB(fullRepo string, listed map[string]string, diskFiles map[string]
 		}
 		// the db lists an older version whose file still exists, which a
 		// partially applied repo-add leaves behind
-		if alpm.VerCmp(pkgfile.Package(path).Version(), pkgfile.Package(filename).Version()) > 0 {
+		if alpm.VerCmp(pkgfile.Package(path).Version(), pkgfile.Package(entry.Filename).Version()) > 0 {
 			log.Infof("[HK] %s->%s db lists %s but %s is newer, re-adding", fullRepo, name,
-				filename, filepath.Base(path))
+				entry.Filename, filepath.Base(path))
 			readd(name, path)
 		}
 	}
@@ -205,9 +228,9 @@ const maxDBFixFraction = 10
 
 // readRepoListing lists the entries of a repo database. A database that does
 // not exist yet lists nothing, but one that exists and cannot be read is an
-// error, so a corrupt database never passes for an empty one. repodb.Files'
-// rule cannot tell the two apart: bsdtar answers a corrupt file the way it
-// answers an empty archive, and lists a zero-byte file as an empty archive.
+// error, so a corrupt database never passes for an empty one. Extracting alone
+// cannot tell the two apart: bsdtar answers a corrupt file the way it answers an
+// empty archive, and lists a zero-byte file as an empty archive.
 func readRepoListing(ctx context.Context, fullRepo string) ([]repodb.Entry, error) {
 	dbFile := repoDBPath(fullRepo)
 	if _, err := os.Stat(dbFile); os.IsNotExist(err) {
