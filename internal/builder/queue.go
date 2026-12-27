@@ -51,12 +51,17 @@ func (b *BuildManager) genQueue(ctx context.Context, up *upstream.Client) ([]*Pr
 	// at the end rather than per package per cycle: the condition is real and worth
 	// tracking, but it is permanent until state.git drops the file
 	unresolved := make(map[string]int)
+	unknownDirs := make(map[string]struct{})
 	for i, stateFile := range stateFiles {
 		b.cycle.progress(i+1, len(stateFiles))
 
 		repo, subRepo, arch, err := upstream.StateFileMeta(stateFile)
 		if err != nil {
-			log.Warningf("[QG] error generating statefile metadata %s: %v", stateFile, err)
+			dir := filepath.Dir(stateFile)
+			if _, known := unknownDirs[dir]; !known {
+				unknownDirs[dir] = struct{}{}
+				log.Warningf("[QG] skipping %s: %v", dir, err)
+			}
 			continue
 		}
 
@@ -64,15 +69,9 @@ func (b *BuildManager) genQueue(ctx context.Context, up *upstream.Client) ([]*Pr
 			continue
 		}
 
-		rawState, err := os.ReadFile(stateFile)
+		state, err := upstream.ReadState(stateFile)
 		if err != nil {
-			log.Warningf("[QG] cannot read statefile %s: %v", stateFile, err)
-			continue
-		}
-
-		state, err := upstream.ParseState(string(rawState))
-		if err != nil {
-			log.Warningf("[QG] cannot parse statefile %s: %v", stateFile, err)
+			log.Warningf("[QG] cannot read state file: %v", err)
 			continue
 		}
 		if releaseset.BelowTarget(state.Pkgbase, state.PkgVer, sets) {
@@ -300,14 +299,9 @@ func (b *BuildManager) genLevelQueue(ctx context.Context, up *upstream.Client, u
 					log.Infof("[PB] pre-build queue cut off at %d items, the rest waits for the next slice", len(queue))
 					return queue, nil
 				}
-				rawState, err := os.ReadFile(stateFile)
+				state, err := upstream.ReadState(stateFile)
 				if err != nil {
-					log.Warningf("[PB] cannot read statefile %s: %v", stateFile, err)
-					continue
-				}
-				state, err := upstream.ParseState(string(rawState))
-				if err != nil {
-					log.Warningf("[PB] cannot parse statefile %s: %v", stateFile, err)
+					log.Warningf("[PB] cannot read state file: %v", err)
 					continue
 				}
 				for _, march := range conf.March {

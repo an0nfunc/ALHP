@@ -3,6 +3,7 @@ package upstream
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -27,22 +28,36 @@ type StateInfo struct {
 }
 
 // StateFileMeta reads repo, sub-repo and arch from the directory a state file is
-// in, like extra-testing-x86_64.
+// in, like extra-testing-x86_64. Any other form is refused, since a directory of a
+// new kind would otherwise be built as the stable repo.
 func StateFileMeta(stateFile string) (repo string, subRepo *string, arch string, err error) {
-	nameSplit := strings.Split(filepath.Base(filepath.Dir(stateFile)), "-")
-	if len(nameSplit) < 2 {
-		err = errors.New("error getting metainfo")
-		return
+	dir := filepath.Base(filepath.Dir(stateFile))
+	parts := strings.Split(dir, "-")
+	arch = parts[len(parts)-1]
+	if len(parts) < 2 || len(parts) > 3 || arch != "x86_64" && arch != "any" {
+		return "", nil, "", fmt.Errorf("unknown kind of state directory %q", dir)
 	}
+	if len(parts) == 3 {
+		subRepo = &parts[1]
+	}
+	return parts[0], subRepo, arch, nil
+}
 
-	repo = nameSplit[0]
-	if len(nameSplit) == 3 {
-		subRepo = &nameSplit[1]
-		arch = nameSplit[2]
-	} else {
-		arch = nameSplit[1]
+// ReadState reads the state file at path, which is named after its pkgbase. For a
+// file that does not exist os.IsNotExist holds for the error.
+func ReadState(path string) (*StateInfo, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
-	return
+	state, err := ParseState(string(raw))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if state.Pkgbase != filepath.Base(path) {
+		return nil, fmt.Errorf("%s is about pkgbase %s", path, state.Pkgbase)
+	}
+	return state, nil
 }
 
 // CheckMetaName rejects package metadata that must never reach a filesystem path

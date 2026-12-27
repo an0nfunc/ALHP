@@ -615,11 +615,7 @@ func backfillSonames(ctx context.Context, pkg *ProtoPackage, syncPkg alpm.IPacka
 const sonameBackfillPerRepo = 50
 
 func readState(dir, pkgbase string) (*upstream.StateInfo, error) {
-	raw, err := os.ReadFile(filepath.Join(conf.Basedir.Work, stateDir, dir, pkgbase))
-	if err != nil {
-		return nil, err
-	}
-	return upstream.ParseState(string(raw))
+	return upstream.ReadState(filepath.Join(conf.Basedir.Work, stateDir, dir, pkgbase))
 }
 
 // stateTag is the tag recorded by the state file of pkgbase under dir, ""

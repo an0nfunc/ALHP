@@ -457,7 +457,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			}
 		}
 
-		rawState, err := os.ReadFile(filepath.Join(conf.Basedir.Work, stateDir, dbPkg.Repository.String()+"-"+conf.Arch, dbPkg.Pkgbase))
+		state, err := readState(dbPkg.Repository.String()+"-"+conf.Arch, dbPkg.Pkgbase)
 		if err != nil {
 			if stateDisposition(err) == dispDelete {
 				log.Warningf("[MOVE] state not found for %s->%s, dropping package: %v", fullRepo, dbPkg.Pkgbase, err)
@@ -465,16 +465,6 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 				continue
 			}
 			log.Warningf("[MOVE] state unreadable for %s->%s, leaving in %s: %v",
-				fullRepo, dbPkg.Pkgbase, waitingDir, err)
-			staged.keep(pkg, keptReasonState)
-			continue
-		}
-
-		state, err := upstream.ParseState(string(rawState))
-		if err != nil {
-			// unlike a missing state file, an unparsable one says nothing about
-			// whether the package still exists upstream, so it never deletes
-			log.Warningf("[MOVE] error parsing state file for %s->%s, leaving in %s: %v",
 				fullRepo, dbPkg.Pkgbase, waitingDir, err)
 			staged.keep(pkg, keptReasonState)
 			continue

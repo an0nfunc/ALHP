@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -144,13 +143,9 @@ func (p *ProtoPackage) GitVersion(h *alpm.Handle) (string, error) {
 			filepath.Join(conf.Basedir.Work, stateDir, "**/"+p.Pkgbase), stateFiles)
 	}
 
-	rawState, err := os.ReadFile(fStateFiles[0])
+	state, err := upstream.ReadState(fStateFiles[0])
 	if err != nil {
-		return "", fmt.Errorf("error reading statefile %s: %w", fStateFiles[0], err)
-	}
-	state, err := upstream.ParseState(string(rawState))
-	if err != nil {
-		return "", fmt.Errorf("error parsing statefile: %w", err)
+		return "", fmt.Errorf("error reading state file: %w", err)
 	}
 
 	return state.PkgVer, nil
