@@ -3,7 +3,6 @@ package pkgfile
 
 import (
 	"archive/tar"
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -118,8 +117,8 @@ const buildinfoName = ".BUILDINFO"
 // walk a whole package to find that out.
 const maxPkginfoMembers = 8
 
-// maxPkginfoSize is far above any .PKGINFO makepkg writes.
-const maxPkginfoSize = 16 << 20
+// maxMemberSize is far above any metadata makepkg writes.
+const maxMemberSize = 16 << 20
 
 // errNoPkgbase reports an archive that carries no usable pkgbase. makepkg emits
 // pkgbase unconditionally and defaults it to the first pkgname, so this means a
@@ -167,23 +166,18 @@ func (pkg Package) Installed() (map[string]string, error) {
 
 // memberValues is PkginfoValues for the metadata member called name.
 func (pkg Package) memberValues(name string, keys ...string) (map[string][]string, error) {
-	values := make(map[string][]string, len(keys))
-	err := pkg.readMember(name, func(r io.Reader) error {
-		// a handful of "key = value" lines; bufio.Scanner's default
-		// 64KB line cap is well above anything makepkg writes.
-		scanner := bufio.NewScanner(r)
-		for scanner.Scan() {
-			// spaces around the = are optional, as they are to repo-add
-			key, value, ok := strings.Cut(scanner.Text(), "=")
-			key, value = strings.TrimSpace(key), strings.TrimSpace(value)
-			if ok && value != "" && slices.Contains(keys, key) {
-				values[key] = append(values[key], value)
-			}
-		}
-		return scanner.Err()
-	})
+	content, err := pkg.readMember(name)
 	if err != nil {
 		return nil, err
+	}
+	values := make(map[string][]string, len(keys))
+	for line := range strings.SplitSeq(string(content), "\n") {
+		// spaces around the = are optional, as they are to repo-add
+		key, value, ok := strings.Cut(line, "=")
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		if ok && value != "" && slices.Contains(keys, key) {
+			values[key] = append(values[key], value)
+		}
 	}
 	return values, nil
 }
@@ -192,43 +186,35 @@ func (pkg Package) memberValues(name string, keys ...string) (map[string][]strin
 // repo-add also takes a line without a =, lets the last line of a key win and sets
 // a variable of its own for any key, so it could read another package than we do.
 func (pkg Package) StrictPkginfo() (map[string][]string, error) {
-	values := make(map[string][]string, len(pkginfoKeys))
-	err := pkg.readMember(PkginfoName, func(r io.Reader) error {
-		content, err := io.ReadAll(io.LimitReader(r, maxPkginfoSize+1))
-		if err != nil {
-			return err
-		}
-		if len(content) > maxPkginfoSize {
-			return errors.New("too large")
-		}
-		for line := range strings.SplitSeq(strings.TrimSuffix(string(content), "\n"), "\n") {
-			if strings.HasPrefix(line, "#") {
-				continue
-			}
-			key, value, ok := strings.Cut(line, " = ")
-			if !ok {
-				return fmt.Errorf("line %q is not a key and a value", line)
-			}
-			if !slices.Contains(pkginfoKeys, key) {
-				return fmt.Errorf("%w: unknown key %q", ErrNoVerdict, key)
-			}
-			values[key] = append(values[key], value)
-		}
-		return nil
-	})
+	content, err := pkg.readMember(PkginfoName)
 	if err != nil {
 		return nil, err
+	}
+
+	values := make(map[string][]string, len(pkginfoKeys))
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(content), "\n"), "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, " = ")
+		if !ok {
+			return nil, fmt.Errorf("line %q in %s is not a key and a value", line, PkginfoName)
+		}
+		if !slices.Contains(pkginfoKeys, key) {
+			return nil, fmt.Errorf("%w: unknown key %q in %s", ErrNoVerdict, key, PkginfoName)
+		}
+		values[key] = append(values[key], value)
 	}
 	return values, nil
 }
 
-// readMember calls read with the content of the package's metadata member name, which
-// has to be among the first maxPkginfoMembers.
-func (pkg Package) readMember(name string, read func(r io.Reader) error) error {
+// readMember returns the content of the package's metadata member name, which has to
+// be among the first maxPkginfoMembers and not above maxMemberSize.
+func (pkg Package) readMember(name string) ([]byte, error) {
 	file := string(pkg)
 	f, err := os.Open(file)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		_ = f.Close()
@@ -236,7 +222,7 @@ func (pkg Package) readMember(name string, read func(r io.Reader) error) error {
 
 	zr, err := zstd.NewReader(f)
 	if err != nil {
-		return fmt.Errorf("error opening %s: %w", file, err)
+		return nil, fmt.Errorf("error opening %s: %w", file, err)
 	}
 	defer zr.Close()
 
@@ -247,23 +233,27 @@ func (pkg Package) readMember(name string, read func(r io.Reader) error) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("error reading %s: %w", file, err)
+			return nil, fmt.Errorf("error reading %s: %w", file, err)
 		}
 		if hdr.Name != name {
 			// bsdtar gives repo-add these for .PKGINFO as well
 			if clean := path.Clean(hdr.Name); clean == name || strings.HasPrefix(clean, name+"/") {
-				return fmt.Errorf("%s: unexpected member %q", file, hdr.Name)
+				return nil, fmt.Errorf("%s: unexpected member %q", file, hdr.Name)
 			}
 			continue
 		}
 
-		if err := read(tr); err != nil {
-			return fmt.Errorf("error reading %s from %s: %w", name, file, err)
+		content, err := io.ReadAll(io.LimitReader(tr, maxMemberSize+1))
+		if err != nil {
+			return nil, fmt.Errorf("error reading %s from %s: %w", name, file, err)
 		}
-		return nil
+		if len(content) > maxMemberSize {
+			return nil, fmt.Errorf("%s: %s is too large", file, name)
+		}
+		return content, nil
 	}
 
-	return fmt.Errorf("%s: %s not in archive", file, name)
+	return nil, fmt.Errorf("%s: %s not in archive", file, name)
 }
 
 // Pkgbase reads pkgbase out of the package's .PKGINFO. Unlike Name(), which is
