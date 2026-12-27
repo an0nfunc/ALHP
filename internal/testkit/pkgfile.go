@@ -34,7 +34,7 @@ func DescEntry(filename, name, base, version string) string {
 	if base != "" {
 		out += "%BASE%\n" + base + "\n\n"
 	}
-	return out + "%VERSION%\n" + version + "\n\n%DEPENDS%\nglibc\n\n"
+	return out + "%VERSION%\n" + version + "\n\n%CSIZE%\n1024\n\n%DEPENDS%\nglibc\n\n"
 }
 
 func PkgInfo(pkgname, pkgbase string) []byte {

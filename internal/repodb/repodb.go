@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
@@ -23,6 +24,7 @@ const (
 	dbDescName     = "%NAME%"
 	dbDescBase     = "%BASE%"
 	dbDescVersion  = "%VERSION%"
+	dbDescSize     = "%CSIZE%"
 )
 
 // Files maps pkgname to the %FILENAME% the repo db advertises for it.
@@ -103,6 +105,9 @@ func Parse(out, fullRepo string) []Entry {
 			cur.Base = lines[i+1]
 		case dbDescVersion:
 			cur.Version = lines[i+1]
+		case dbDescSize:
+			// left at 0 if it is no number, which no package file has
+			cur.Size, _ = strconv.ParseInt(lines[i+1], 10, 64)
 		}
 	}
 	flush()
@@ -113,6 +118,8 @@ func Parse(out, fullRepo string) []Entry {
 // Entry is one entry of a repo database.
 type Entry struct {
 	Name, Base, Version, Filename, FullRepo string
+	// Size is that of the package file in bytes
+	Size int64
 }
 
 // Listing maps a pkgbase to its packages listed in any repo of one march.

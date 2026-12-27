@@ -41,12 +41,12 @@ func TestParseRepoDBListing(t *testing.T) {
 
 	want := []Entry{
 		{Name: "qt6-base", Base: "qt6-base", Version: "6.10.1-1.1",
-			Filename: "qt6-base-6.10.1-1.1-x86_64.pkg.tar.zst", FullRepo: fullRepo},
+			Filename: "qt6-base-6.10.1-1.1-x86_64.pkg.tar.zst", FullRepo: fullRepo, Size: 1024},
 		{Name: "qt6-xcb-private-headers", Base: "qt6-base", Version: "6.10.1-1.1",
-			Filename: "qt6-xcb-private-headers-6.10.1-1.1-x86_64.pkg.tar.zst", FullRepo: fullRepo},
-		{Name: "other", Base: "other", Version: "1.0-1.1", Filename: testkit.OtherFile, FullRepo: fullRepo},
+			Filename: "qt6-xcb-private-headers-6.10.1-1.1-x86_64.pkg.tar.zst", FullRepo: fullRepo, Size: 1024},
+		{Name: "other", Base: "other", Version: "1.0-1.1", Filename: testkit.OtherFile, FullRepo: fullRepo, Size: 1024},
 		{Name: "ldc", Base: "ldc", Version: "3:1.42.0-1.1",
-			Filename: "ldc-3:1.42.0-1.1-x86_64.pkg.tar.zst", FullRepo: fullRepo},
+			Filename: "ldc-3:1.42.0-1.1-x86_64.pkg.tar.zst", FullRepo: fullRepo, Size: 1024},
 	}
 	if got := Parse(out, fullRepo); !slices.Equal(got, want) {
 		t.Errorf("got %+v\nwant %+v", got, want)
