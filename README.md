@@ -172,7 +172,8 @@ flowchart LR
 
 ALHP builds new package versions from Arch's packaging sources, once per level, in a clean chroot. Finished packages
 are signed, and published at the end of each build cycle. Some are built ahead while they are still in Arch's testing
-or staging repos, and held back until Arch releases them.
+or staging repos, and held back until Arch releases them. One made against newer versions of its dependencies than Arch
+has released by then is built again.
 
 The [package status page](https://status.alhp.dev) shows what is building and when the queue should be done. There is also
 an [API](https://api.alhp.dev/).
@@ -264,8 +265,9 @@ For any non-issue questions, or if you just want to chat, ALHP has a [Matrix roo
 
 ## Development
 
-The buildbot runs on Arch Linux and needs `devtools` and PostgreSQL. By default each build gets its own network
-namespace, `deploy/alhp-netns` describes the setup for that.
+The buildbot runs on Arch Linux and needs `devtools`, `pacman-contrib`, `pacutils`, `expect` and PostgreSQL. It checks
+release tags against the keys in pacman's own keyring. By default each build gets its own network namespace,
+`deploy/alhp-netns` describes the setup for that.
 
 | Path               | Content                                                             |
 |--------------------|---------------------------------------------------------------------|
