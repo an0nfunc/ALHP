@@ -220,13 +220,9 @@ func TestAddStagedKeepsTag(t *testing.T) { //nolint:paralleltest
 	testkit.NeedTools(t, "paccache")
 	shadowTool(t, "paccache", "exit 0")
 	fake := withFakeDB(t, &ent.DBPackage{ID: 1, Pkgbase: testkit.Consumer, Packages: []string{testkit.Consumer}})
-	row, err := db.DBPackage.Get(t.Context(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	buildManager.addStaged(t.Context(), publishRepo, repoAddRequest{done: make(chan struct{}), pkgs: []*ProtoPackage{{
-		DBPackage: row, Version: testkit.VersionOld, March: testkit.MarchV3, PkgFiles: []string{unlisted},
+		DBPackage: dbRow(t, 1), Version: testkit.VersionOld, March: testkit.MarchV3, PkgFiles: []string{unlisted},
 		State: &upstream.StateInfo{TagRev: "newer"},
 	}}})
 	if got := fake.updated(string(dbpackage.StatusLatest), testkit.VersionOld); len(got) != 1 {
@@ -237,7 +233,7 @@ func TestAddStagedKeepsTag(t *testing.T) { //nolint:paralleltest
 	}
 }
 
-func TestRowsListed(t *testing.T) {
+func TestSettleRows(t *testing.T) {
 	t.Parallel()
 
 	repo := testkit.RepoExtra + "-" + testkit.MarchV3
@@ -249,8 +245,9 @@ func TestRowsListed(t *testing.T) {
 	file := func(name string) string {
 		return filepath.Join("/srv/repo", repo, "os/x86_64", name+"-"+testkit.VersionNew+"-x86_64.pkg.tar.zst")
 	}
+	rows := []*ent.DBPackage{nil, {ID: 1}, {ID: 2}}
 	entry := func(id int, name string) *ProtoPackage {
-		return &ProtoPackage{DBPackage: &ent.DBPackage{ID: id}, PkgFiles: []string{file(name)}}
+		return &ProtoPackage{DBPackage: rows[id], PkgFiles: []string{file(name)}}
 	}
 	both := []repodb.Entry{
 		inRepo(qt, qt, testkit.VersionNew, repo), inRepo(qtXcb, qt, testkit.VersionNew, repo), inRepo(nettle, nettle, testkit.VersionNew, repo),
@@ -282,18 +279,20 @@ func TestRowsListed(t *testing.T) {
 		{
 			name:    "an entry without a row is skipped",
 			listing: both,
-			pkgs:    []*ProtoPackage{{PkgFiles: []string{file(qt)}}, entry(2, nettle)},
+			pkgs:    []*ProtoPackage{entry(0, qt), entry(2, nettle)},
 			want:    []int{2},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			outcomes := make(map[string]addOutcome)
-			for _, pkg := range tc.pkgs {
-				outcomes[pkg.PkgFiles[0]] = settleAdded(tc.listing, pkg.PkgFiles[0])
+			_, outcomes := settleRows(tc.listing, tc.pkgs)
+			var got []int
+			for id, row := range rows {
+				if outcome, ok := outcomes[row]; ok && row != nil && outcome == addListed {
+					got = append(got, id)
+				}
 			}
-			got := slices.Sorted(maps.Keys(rowsListed(outcomes, tc.pkgs)))
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}

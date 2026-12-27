@@ -109,8 +109,8 @@ func notInLevel(r rune) bool {
 }
 
 // checkSigned returns why pkg must not be published as a package of pkgbase built
-// for march, "" when it may. An error means the check could not run and says nothing about the
-// package.
+// for march, "" when it may. An error means the check could not run and says nothing
+// about the package.
 func checkSigned(pkg pkgfile.Package, pkgbase, march string) (refusal string, err error) {
 	valid, err := pkg.HasValidSignature()
 	if err != nil {

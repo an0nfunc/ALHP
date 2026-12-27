@@ -50,8 +50,8 @@ func TestAddable(t *testing.T) {
 			if (err == nil) != tc.ok {
 				t.Errorf("addable() = %v, want ok %t", err, tc.ok)
 			}
-			if ioFault(err) != tc.io {
-				t.Errorf("ioFault(%v) = %t, want %t", err, !tc.io, tc.io)
+			if noVerdict(err) != tc.io {
+				t.Errorf("noVerdict(%v) = %t, want %t", err, !tc.io, tc.io)
 			}
 		})
 	}

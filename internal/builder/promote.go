@@ -57,8 +57,13 @@ type heldJudgement struct {
 	// <dep> <version> of a dependency the build was made with that stable does not
 	// have yet
 	newer string
+	// why the files must not be published, "" for none
+	refusal string
 	// the files could not be checked, which says nothing about them
 	checkErr error
+	// the soname baseline a promotion records
+	sonames      []string
+	sonamesFiles bool
 }
 
 // outcome returns what to do, with the drop reason or the stable row's wait
@@ -67,7 +72,7 @@ func (j *heldJudgement) outcome() (what heldOutcome, reason string) {
 	switch {
 	case j.checkErr != nil:
 		return heldWait, "waiting for a check of its files"
-	case !j.filesOK, !j.numberClear:
+	case !j.filesOK, !j.numberClear, j.refusal != "":
 		return heldDrop, dropReasonUnusable
 	case j.syncErr != nil:
 		return heldWait, "waiting for mirror"
@@ -245,22 +250,21 @@ func (b *BuildManager) dropHeld(ctx context.Context, held heldRow, own []string,
 // judgeHeld judges a held build against the stable repos as build() judges a
 // fresh one. It stops at the first finding that decides the outcome, so a
 // build waiting for the mirror is not decompressed every cycle.
-func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudgement, sonames []string, sonamesFiles bool) {
+func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudgement) {
 	runtime := slices.DeleteFunc(slices.Clone(own), func(file string) bool {
 		isDebug, err := pkgfile.Package(file).IsDebug()
 		return err == nil && isDebug
 	})
 	deps, err := heldDepends(runtime)
-	if ioFault(err) {
-		log.Errorf("[PB] %s->%s cannot read the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+	if noVerdict(err) {
 		j.checkErr = err
-		return j, nil, false
+		return j
 	}
 	j.filesOK = err == nil && heldComplete(own, sigs, held.row.Packages)
 	_, j.numberClear = takeoverCounter(buildCounter{base: pkg.DBPackage.MaxVersionBase, no: pkg.DBPackage.BuildNo},
 		buildCounter{base: held.row.MaxVersionBase, no: held.row.BuildNo})
 	if !j.filesOK || !j.numberClear {
-		return j, nil, false
+		return j
 	}
 
 	// a package declaring no dependency has nothing to wait for
@@ -269,25 +273,24 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 		switch {
 		case err != nil:
 			j.syncErr = err
-			return j, nil, false
+			return j
 		case !latest && local != nil:
 			j.depBehind = local.Name() + "==" + version
-			return j, nil, false
+			return j
 		case !latest:
 			j.syncErr = fmt.Errorf("%s: mirror behind", pkg.Pkgbase)
-			return j, nil, false
+			return j
 		}
 	}
 
 	scan, err := soname.ScanPackages(runtime)
-	if ioFault(err) {
-		log.Errorf("[PB] %s->%s cannot read the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+	if noVerdict(err) {
 		j.checkErr = err
-		return j, nil, false
+		return j
 	}
 	if err != nil {
 		j.filesOK = false
-		return j, nil, false
+		return j
 	}
 	buildManager.alpmMutex.Lock()
 	index := buildManager.sonameIndex
@@ -295,55 +298,43 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 	buildManager.alpmMutex.Unlock()
 	if err != nil {
 		j.syncErr = err
-		return j, nil, false
+		return j
 	}
 	if len(j.stale) > 0 {
-		return j, nil, false
+		return j
 	}
 
 	installed, err := pkgfile.Package(own[0]).Installed()
-	if ioFault(err) {
-		log.Errorf("[PB] %s->%s cannot check the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+	if noVerdict(err) {
 		j.checkErr = err
-		return j, nil, false
+		return j
 	}
 	if err != nil {
-		log.Errorf("[PB] %s->%s refusing the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
-		j.filesOK = false
-		return j, nil, false
+		j.refusal = err.Error()
+		return j
 	}
 	buildManager.alpmMutex.Lock()
 	name, err := newerThanStable(installed, deps, index.Providers(scan), alpmHandle)
 	buildManager.alpmMutex.Unlock()
 	if err != nil {
 		j.syncErr = err
-		return j, nil, false
+		return j
 	}
 	if name != "" {
 		// a library that is not declared has not been compared with the state yet, and
 		// Arch may have released it together with the package
 		if latest, local, version, err := mirrorLatest(alpmHandle, []string{name}, pkg.March, nil); err == nil && !latest && local != nil {
 			j.depBehind = local.Name() + "==" + version
-			return j, nil, false
+			return j
 		}
 		j.newer = name + " " + installed[name]
-		return j, nil, false
+		return j
 	}
 
 	// last, since it reads every file in full
-	refusal, err := checkHeld(own, held.row.Pkgbase, held.row.LastVersionBuild, pkg.March)
-	if err != nil {
-		log.Errorf("[PB] %s->%s cannot check the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
-		j.checkErr = err
-		return j, nil, false
-	}
-	if refusal != "" {
-		log.Errorf("[PB] %s->%s refusing the %s build: %s", pkg.FullRepo, pkg.Pkgbase, held.level, refusal)
-		j.filesOK = false
-		return j, nil, false
-	}
-	sonames, sonamesFiles = index.Baseline(scan)
-	return j, sonames, sonamesFiles
+	j.refusal, j.checkErr = checkHeld(own, held.row.Pkgbase, held.row.LastVersionBuild, pkg.March)
+	j.sonames, j.sonamesFiles = index.Baseline(scan)
+	return j
 }
 
 // newerThanStable returns a dependency of a held build that was installed in its
@@ -428,7 +419,13 @@ func (b *BuildManager) takeHeld(ctx context.Context, pkg *ProtoPackage) bool {
 		return false
 	}
 	own, _ := heldFiles(files, pkg.Pkgbase)
-	j, sonames, sonamesFiles := judgeHeld(pkg, held, own, sigs)
+	j := judgeHeld(pkg, held, own, sigs)
+	if j.checkErr != nil {
+		log.Errorf("[PB] %s->%s cannot check the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, j.checkErr)
+	}
+	if j.refusal != "" {
+		log.Errorf("[PB] %s->%s refusing the %s build: %s", pkg.FullRepo, pkg.Pkgbase, held.level, j.refusal)
+	}
 
 	outcome, reason := j.outcome()
 	switch outcome {
@@ -452,14 +449,13 @@ func (b *BuildManager) takeHeld(ctx context.Context, pkg *ProtoPackage) bool {
 	case heldPromote:
 	}
 
-	t := newTakeover(held.row, pkg.State, sonames, sonamesFiles)
+	t := newTakeover(held.row, pkg.State, j.sonames, j.sonamesFiles)
 	return b.promote(ctx, pkg, held, own, &t)
 }
 
-// promote records a held build on pkg's row and then stages it. The row comes first
-// because the publish refuses a staged build its row does not vouch for. If the
-// process dies in between, the row is built with nothing staged, which housekeeping
-// queues again. It reports whether pkg is taken care of; false leaves it to be built.
+// promote records a held build on pkg's row and then stages it, in that order for the
+// reasons stageBuild has. It reports whether pkg is taken care of; false leaves it to
+// be built.
 func (b *BuildManager) promote(ctx context.Context, pkg *ProtoPackage, held heldRow, own []string, t *takeover) bool {
 	err := pkg.DBPackage.Update().
 		SetPackages(t.packages).
@@ -503,7 +499,7 @@ func (b *BuildManager) promote(ctx context.Context, pkg *ProtoPackage, held held
 }
 
 // undoTakeover makes the row ready for a build after a promotion that failed, and
-// reports whether it is. pkg.DBPackage still holds the values from before. The tag
+// reports whether it is. p.DBPackage still holds the values from before. The tag
 // goes, since with it a build that is delayed would never be tried again, and so do
 // the sonames, which are not those of the published files. The build number stays
 // used. A row that cannot be written is left to housekeeping.

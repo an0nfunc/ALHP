@@ -398,16 +398,11 @@ func addable(pkg pkgfile.Package) error {
 	return nil
 }
 
-// ioFault reports whether err comes from the filesystem and not from what the
-// file holds, in which case it says nothing about the package.
-func ioFault(err error) bool {
-	var pathErr *fs.PathError
-	return errors.As(err, &pathErr)
-}
-
-// noVerdict reports whether err leaves open if the package is good.
+// noVerdict reports whether err leaves open if the package is good, like an error of
+// the filesystem, which says nothing about what the file holds.
 func noVerdict(err error) bool {
-	return ioFault(err) || errors.Is(err, pkgfile.ErrNoVerdict)
+	var pathErr *fs.PathError
+	return errors.As(err, &pathErr) || errors.Is(err, pkgfile.ErrNoVerdict)
 }
 
 // nothingApplied is the applied channel of a call that queued nothing.
@@ -464,7 +459,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 		// ruby-debug next to the ruby-debug gem) resolves cleanly to that row and
 		// would be published as it
 		isDebug, err := pkg.IsDebug()
-		if ioFault(err) {
+		if noVerdict(err) {
 			log.Warningf("[MOVE] cannot read %s, leaving in %s: %v", pkg.Name(), waitingDir, err)
 			staged.keep(pkg, keptReasonUnresolved)
 			continue
@@ -482,7 +477,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 		// the database lists it, so one it rejects would fail every publish of
 		// this repo.
 		if err := addable(pkg); err != nil {
-			if ioFault(err) {
+			if noVerdict(err) {
 				log.Warningf("[MOVE] cannot read %s, leaving in %s: %v", filepath.Base(file), waitingDir, err)
 				staged.keep(pkg, keptReasonUnresolved)
 				continue

@@ -1,9 +1,7 @@
 package builder
 
 import (
-	"archive/tar"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,50 +18,6 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
-// withArchPackages gives alpmHandle an extra repo that carries pkgnames, each its own
-// pkgbase. Callers must not run in parallel with each other.
-func withArchPackages(t *testing.T, pkgnames ...string) *alpm.Handle {
-	t.Helper()
-
-	dir := filepath.Join(t.TempDir(), "sync")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.Create(filepath.Join(dir, testkit.RepoExtra+".db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tw := tar.NewWriter(f)
-	for _, name := range pkgnames {
-		desc := fmt.Sprintf("%%NAME%%\n%s\n\n%%BASE%%\n%s\n\n%%VERSION%%\n1.0-1\n\n%%ARCH%%\nx86_64\n\n", name, name)
-		hdr := &tar.Header{Name: name + "-1.0-1/desc", Mode: 0o644, Size: int64(len(desc)), Typeflag: tar.TypeReg}
-		if err := tw.WriteHeader(hdr); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tw.Write([]byte(desc)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := errors.Join(tw.Close(), f.Close()); err != nil {
-		t.Fatal(err)
-	}
-
-	h, err := alpm.Initialize(t.TempDir(), filepath.Dir(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := h.RegisterSyncDB(testkit.RepoExtra, 0); err != nil {
-		t.Fatal(err)
-	}
-	prev := alpmHandle
-	alpmHandle = h
-	t.Cleanup(func() {
-		alpmHandle = prev
-		_ = h.Release()
-	})
-	return h
-}
-
 // removeFiles deletes what matches pattern in dir.
 func removeFiles(t *testing.T, dir, pattern string) {
 	t.Helper()
@@ -77,18 +31,6 @@ func removeFiles(t *testing.T, dir, pattern string) {
 			t.Fatal(err)
 		}
 	}
-}
-
-// newHandle returns a handle without sync databases.
-func newHandle(t *testing.T) *alpm.Handle {
-	t.Helper()
-
-	h, err := alpm.Initialize(t.TempDir(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = h.Release() })
-	return h
 }
 
 // not parallel: conf, db, buildManager and alpmHandle are shared
@@ -129,9 +71,7 @@ func TestHousekeepingRemovals(t *testing.T) { //nolint:paralleltest
 			harm: func(t *testing.T, fake *fakeDB, repoDir string) {
 				t.Helper()
 				fake.rows[1].Status, fake.rows[1].RepoVersion = dbpackage.StatusFailed, ""
-				if err := os.Remove(filepath.Join(repoDir, "bar-"+version+"-x86_64.pkg.tar.zst")); err != nil {
-					t.Fatal(err)
-				}
+				removeFiles(t, repoDir, bar+"-*")
 			}, deleted: []int{2}},
 		{name: "skipped", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
 			t.Helper()
@@ -175,7 +115,7 @@ func TestHousekeepingRemovals(t *testing.T) { //nolint:paralleltest
 		{name: "row can't be queued", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, repoDir string) {
 			t.Helper()
 			removeFiles(t, repoDir, split+"-1*")
-			fake.failAll = errors.New("connection refused")
+			fake.fail = dbpackage.Table
 		}},
 		{name: "files of one package without a row", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
 			t.Helper()
@@ -202,14 +142,18 @@ func TestHousekeepingRemovals(t *testing.T) { //nolint:paralleltest
 		}, purged: []string{bar, baz}, orphans: 2, deleted: []int{2, 3}},
 		{name: "row can't be deleted", arch: []string{foo, split, baz}, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
 			t.Helper()
-			fake.failAll = errors.New("connection refused")
+			fake.fail = dbpackage.Table
 		}},
 	}
 	for _, tt := range tests { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
 			_, repoDir, _ := withPublishDirs(t)
 			b := withRepoManager(t)
-			withArchPackages(t, tt.arch...)
+			arch := make(map[string]string, len(tt.arch))
+			for _, name := range tt.arch {
+				arch[name] = ""
+			}
+			withSyncDB(t, arch)
 			rows := make([]*ent.DBPackage, 0, len(names))
 			for i, packages := range names {
 				rows = append(rows, &ent.DBPackage{
@@ -300,19 +244,19 @@ func TestRemovalsPlausible(t *testing.T) {
 		}
 		var r removals
 		for i := range tt.removed {
-			r.add(removal{pkg: &ProtoPackage{DBPackage: &ent.DBPackage{ID: i}}, purge: i < tt.withdrawn})
+			r = append(r, removal{pkg: &ProtoPackage{DBPackage: &ent.DBPackage{ID: i}}, purge: i < tt.withdrawn})
 		}
-		if got := r.plausible(rows); got != tt.want {
-			t.Errorf("%+v: plausible() = %t", tt, got)
+		if got := r.implausible(rows); (got == "") != tt.want {
+			t.Errorf("%+v: implausible() = %q", tt, got)
 		}
 	}
 }
 
 // not parallel: conf, db, buildManager and PATH are shared
-func TestIsAvailable(t *testing.T) {
+func TestIsAvailable(t *testing.T) { //nolint:paralleltest
 	withPublishDirs(t)
 	withRepoManager(t)
-	h := withArchPackages(t, testkit.Pkgbase)
+	h := withSyncDB(t, map[string]string{testkit.Pkgbase: ""})
 
 	known := []string{testkit.Pkgbase}
 	tests := []struct {
@@ -320,38 +264,31 @@ func TestIsAvailable(t *testing.T) {
 		handle   *alpm.Handle
 		packages []string
 		// pacsift is what it does for a row without packages
-		pacsift  string
-		dbErr    error
+		pacsift string
+		// fail is part of the update that fails
+		fail     string
 		canceled bool
 		want     bool
 		wantErr  bool
 	}{
 		{name: "known package", handle: h, packages: known, want: true},
 		{name: "not in Arch", handle: h, packages: []string{"absent"}},
-		{name: "no sync databases", handle: newHandle(t), packages: known, wantErr: true},
+		{name: "no sync databases", handle: newHandle(t, t.TempDir()), packages: known, wantErr: true},
 		{name: "found by pacsift", handle: h, pacsift: "echo extra/foo", want: true},
 		{name: "found with a warning", handle: h, pacsift: "echo 'warning: option /x not known'; echo extra/foo", want: true},
 		{name: "not found by pacsift", handle: h, pacsift: "exit 0"},
 		{name: "pacsift can't be run", handle: h, pacsift: "exit 1", wantErr: true},
 		{name: "pacsift can't read its config", handle: h, pacsift: "echo \"error: reading '/etc/pacman.conf' failed\"", wantErr: true},
 		{name: "canceled", handle: h, pacsift: "echo extra/foo", canceled: true, wantErr: true},
-		{name: "row can't be updated", handle: h, pacsift: "echo extra/foo", dbErr: errors.New("connection refused"), wantErr: true},
+		{name: "row can't be updated", handle: h, pacsift: "echo extra/foo", fail: dbpackage.Table, wantErr: true},
 	}
-	for _, tt := range tests {
+	for _, tt := range tests { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
-			row := &ent.DBPackage{ID: 1, Pkgbase: testkit.Pkgbase, Packages: tt.packages, Repository: testkit.RepoExtra, March: testkit.MarchV3}
-			fake := withFakeDB(t, row)
-			fake.failAll = tt.dbErr
-			// for the client of the row
-			row, err := db.DBPackage.Get(t.Context(), 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "unbuffer"), []byte("#!/bin/sh\n"+tt.pacsift+"\n"), 0o755); err != nil { //nolint:gosec
-				t.Fatal(err)
-			}
-			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			fake := withFakeDB(t, &ent.DBPackage{
+				ID: 1, Pkgbase: testkit.Pkgbase, Packages: tt.packages, Repository: testkit.RepoExtra, March: testkit.MarchV3,
+			})
+			fake.fail = tt.fail
+			stubTool(t, "unbuffer", tt.pacsift)
 			ctx := t.Context()
 			if tt.canceled {
 				canceled, cancel := context.WithCancel(ctx)
@@ -359,7 +296,7 @@ func TestIsAvailable(t *testing.T) {
 				ctx = canceled
 			}
 
-			p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Repo: testkit.RepoExtra, DBPackage: row}
+			p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Repo: testkit.RepoExtra, DBPackage: dbRow(t, 1)}
 			got, err := p.isAvailable(ctx, tt.handle)
 			if got != tt.want || (err != nil) != tt.wantErr {
 				t.Errorf("isAvailable() = %t, %v, want %t and an error: %t", got, err, tt.want, tt.wantErr)

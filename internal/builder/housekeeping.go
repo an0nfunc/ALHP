@@ -71,6 +71,14 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 	backfilled := 0
 	sigs := newSigRecheck()
 	var gone removals
+	// the blacklist is our own decision, so any number of blacklisted packages is plausible
+	remove := func(rem removal, blacklisted bool) {
+		if blacklisted {
+			rem.apply(ctx, bounds)
+		} else {
+			gone = append(gone, rem)
+		}
+	}
 	for _, path := range packages {
 		mPackage := pkgfile.Package(path)
 
@@ -82,18 +90,13 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 				// purged since the files were listed
 				continue
 			}
-			rem := removal{
+			// the row of a blacklisted package is gone with the first of its files
+			remove(removal{
 				pkg:    &ProtoPackage{FullRepo: *mPackage.FullRepo(), PkgFiles: []string{path}, March: *mPackage.MArch()},
 				reason: "no package claims " + filepath.Base(path),
 				orphan: cmp.Or(pkgbase, filepath.Base(path)),
 				purge:  true,
-			}
-			// the other files of a blacklisted package, whose row is gone with the first
-			if pkgbase != "" && glob.MatchGlobList(pkgbase, conf.Blacklist.Packages) {
-				rem.apply(ctx, bounds)
-			} else {
-				gone.add(rem)
-			}
+			}, pkgbase != "" && glob.MatchGlobList(pkgbase, conf.Blacklist.Packages))
 			continue
 		case ent.IsNotSingular(err):
 			// a stale row still claims this pkgname after an upstream pkgname move.
@@ -148,13 +151,7 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 			reason = fmt.Sprintf("%s is now provided by %s", mPackage.Name(), pkgResolved.Name())
 		}
 		if reason != "" {
-			rem := removal{pkg: pkg, reason: reason, file: mPackage, purge: true, deleteRow: true}
-			if blacklisted {
-				// our own decision, so any number of them is plausible
-				rem.apply(ctx, bounds)
-			} else {
-				gone.add(rem)
-			}
+			remove(removal{pkg: pkg, reason: reason, file: mPackage, purge: true, deleteRow: true}, blacklisted)
 			continue
 		}
 
@@ -293,7 +290,7 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 			continue
 		}
 		if !available {
-			gone.add(removal{pkg: pkg, reason: "not found on mirror", deleteRow: true})
+			gone = append(gone, removal{pkg: pkg, reason: "not found on mirror", deleteRow: true})
 			continue
 		}
 
@@ -353,25 +350,16 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 					existingSplits = append(existingSplits, pkgFile)
 				}
 			}
+			published := &ProtoPackage{FullRepo: fullRepo, PkgFiles: existingSplits, March: march, DBPackage: dbPkg}
 			if len(missingSplits) > 0 {
-				gone.add(removal{purge: true, rebuild: true, reason: fmt.Sprintf("missing split-package(s) %s", missingSplits),
-					pkg: &ProtoPackage{
-						FullRepo:  fullRepo,
-						PkgFiles:  existingSplits,
-						March:     march,
-						DBPackage: dbPkg,
-					}})
+				gone = append(gone, removal{pkg: published, reason: fmt.Sprintf("missing split-package(s) %s", missingSplits),
+					purge: true, rebuild: true})
 				continue
 			}
 
 			state, err := readState(dbPkg.Repository.String()+"-"+conf.Arch, dbPkg.Pkgbase)
 			if os.IsNotExist(err) {
-				gone.add(removal{purge: true, reason: "no state file", pkg: &ProtoPackage{
-					FullRepo:  fullRepo,
-					PkgFiles:  existingSplits,
-					March:     march,
-					DBPackage: dbPkg,
-				}})
+				gone = append(gone, removal{pkg: published, reason: "no state file", purge: true})
 				continue
 			}
 			if err != nil {
@@ -520,7 +508,7 @@ func (s *sigRecheck) finish(ctx context.Context, fullRepo string, files int) err
 		}
 	}
 
-	if maxInvalid := max(1, files/maxDBFixFraction); len(s.invalid) > maxInvalid {
+	if tooMany(len(s.invalid), files) {
 		log.Errorf("[HK/%s] %d of %d packages have an invalid signature, purging none of them", fullRepo, len(s.invalid), files)
 		return nil
 	}

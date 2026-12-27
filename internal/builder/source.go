@@ -327,11 +327,9 @@ func (p *ProtoPackage) srcinfoRef() string {
 // its tag, reads the one in the checkout. Its PKGBUILD must not run on the host
 // before the version is known to be released.
 //
-// A deadline or a shutdown says the host ran out of time, not that the package is
-// broken, and any error but ErrorNotEligible reaches the purge. Without this a slow
-// PKGBUILD deletes its own published build, which is the one thing the timeout must
-// not be able to cause. A drift build's tag is only derived from the mirror's
-// version, so what it holds says nothing about the published build either.
+// Any error but ErrorNotEligible reaches the purge of the published build. A deadline
+// or a shutdown is about the host, and a drift build's tag is only derived from the
+// mirror's version, so neither may cause it.
 func (p *ProtoPackage) readVersion(ctx context.Context) error {
 	var err error
 	if p.DriftVersion != "" {

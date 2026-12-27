@@ -70,7 +70,7 @@ func repoDBHK(ctx context.Context, fullRepo string, onDisk []string) error {
 	// own view is wrong (mid-move, partial mount) rather than the db. Bounds the
 	// orphan removals only: a re-add cannot lose anything, and neither can the
 	// removal paired with it, since the file is on disk and the add follows.
-	if maxDrop := max(1, len(listed)/maxDBFixFraction); len(orphans) > maxDrop {
+	if tooMany(len(orphans), len(listed)) {
 		log.Errorf("[HK/%s] repo-db check wants to drop %d of %d entries, refusing",
 			fullRepo, len(orphans), len(listed))
 		fix.remove = slices.DeleteFunc(fix.remove, func(name string) bool {
@@ -223,8 +223,13 @@ func diffRepoDB(fullRepo string, listed map[string]repodb.Entry, diskFiles map[s
 	return fix, orphans
 }
 
-// maxDBFixFraction bounds how much of a db one check may drop, as 1/n.
+// maxDBFixFraction bounds how much of a repo one check may drop, as 1/n.
 const maxDBFixFraction = 10
+
+// tooMany reports whether n of total is more than one check may drop.
+func tooMany(n, total int) bool {
+	return n > max(1, total/maxDBFixFraction)
+}
 
 // readRepoListing lists the entries of a repo database. A database that does
 // not exist yet lists nothing, but one that exists and cannot be read is an

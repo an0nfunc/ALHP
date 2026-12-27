@@ -126,12 +126,6 @@ const maxPkginfoSize = 16 << 20
 // corrupt or foreign archive rather than a package we could guess a base for.
 var errNoPkgbase = errors.New("no pkgbase in " + PkginfoName)
 
-// errNoMember reports an archive without the metadata among its leading members,
-// which means a corrupt or foreign archive rather than a package of ours.
-var errNoMember = errors.New("not in archive")
-
-var errNoInstalled = errors.New("no installed packages in " + buildinfoName)
-
 // pkginfoKeys are the keys makepkg writes. An update of makepkg can bring another
 // one, so an unknown key is ErrNoVerdict and does not make a package bad.
 var pkginfoKeys = []string{
@@ -157,7 +151,7 @@ func (pkg Package) Installed() (map[string]string, error) {
 		return nil, err
 	}
 	if len(values[key]) == 0 {
-		return nil, fmt.Errorf("%s: %w", string(pkg), errNoInstalled)
+		return nil, fmt.Errorf("%s: no installed packages in %s", string(pkg), buildinfoName)
 	}
 	installed := make(map[string]string, len(values[key]))
 	for _, value := range values[key] {
@@ -228,11 +222,8 @@ func (pkg Package) StrictPkginfo() (map[string][]string, error) {
 	return values, nil
 }
 
-// readMember calls read with the content of the package's metadata member name.
-//
-// The bounded walk is the point: an archive whose metadata is not in the first
-// few members is not one of ours, and scanning on would decompress a whole
-// package to learn that.
+// readMember calls read with the content of the package's metadata member name, which
+// has to be among the first maxPkginfoMembers.
 func (pkg Package) readMember(name string, read func(r io.Reader) error) error {
 	file := string(pkg)
 	f, err := os.Open(file)
@@ -272,7 +263,7 @@ func (pkg Package) readMember(name string, read func(r io.Reader) error) error {
 		return nil
 	}
 
-	return fmt.Errorf("%s: %s %w", file, name, errNoMember)
+	return fmt.Errorf("%s: %s not in archive", file, name)
 }
 
 // Pkgbase reads pkgbase out of the package's .PKGINFO. Unlike Name(), which is

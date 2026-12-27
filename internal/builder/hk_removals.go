@@ -3,6 +3,8 @@ package builder
 import (
 	"cmp"
 	"context"
+	"fmt"
+	"slices"
 
 	log "github.com/sirupsen/logrus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
@@ -30,60 +32,51 @@ type removal struct {
 // A broken sync database or an empty state checkout makes every package look like
 // that, a lost package database makes every file look like an orphan, and a repo
 // directory that is only partly there makes packages look incomplete. So whether to
-// remove any is decided once all of them are known.
-type removals struct {
-	list []removal
-	rows map[int]struct{}
-}
-
-func (r *removals) add(rem removal) {
-	r.list = append(r.list, rem)
-	if rem.pkg.DBPackage == nil {
-		return
-	}
-	if r.rows == nil {
-		r.rows = make(map[int]struct{})
-	}
-	r.rows[rem.pkg.DBPackage.ID] = struct{}{}
-}
+// remove any is decided once all of them are known. A row is in it at most once.
+type removals []removal
 
 // has reports whether the package of a row is already to be removed.
-func (r *removals) has(row *ent.DBPackage) bool {
-	_, ok := r.rows[row.ID]
-	return ok
+func (r removals) has(row *ent.DBPackage) bool {
+	return slices.ContainsFunc(r, func(rem removal) bool { return rem.pkg.DBPackage != nil && rem.pkg.DBPackage.ID == row.ID })
 }
 
-// plausible reports whether the removals are few enough among the rows of the repo
-// to be believed. The published ones have a limit of their own, or a repo with many
-// rows and few published packages could lose all of those. Orphans count as published
-// ones, by pkgbase, since a split package leaves many files.
-func (r *removals) plausible(rows []*ent.DBPackage) bool {
-	published, withdrawn := 0, 0
+// implausible returns why the removals are too many to be believed among the rows of
+// the repo, "" if they are not. The published ones have a limit of their own, or a
+// repo with many rows and few published packages could lose all of those. Orphans
+// count as published ones, by pkgbase, since a split package leaves many files.
+func (r removals) implausible(rows []*ent.DBPackage) string {
+	published := 0
 	for _, row := range rows {
 		if row.RepoVersion != "" {
 			published++
 		}
 	}
-	orphans := make(map[string]struct{})
-	for _, rem := range r.list {
-		if rem.orphan != "" {
+	removed, withdrawn, orphans := 0, 0, make(map[string]struct{})
+	for _, rem := range r {
+		if rem.pkg.DBPackage == nil {
 			orphans[rem.orphan] = struct{}{}
-		} else if rem.purge || rem.pkg.DBPackage.RepoVersion != "" {
+			continue
+		}
+		removed++
+		if rem.purge || rem.pkg.DBPackage.RepoVersion != "" {
 			withdrawn++
 		}
 	}
 	withdrawn += len(orphans)
-	return len(r.rows) <= max(1, len(rows)/maxDBFixFraction) && withdrawn <= max(1, published/maxDBFixFraction)
+	if !tooMany(removed, len(rows)) && !tooMany(withdrawn, published) {
+		return ""
+	}
+	return fmt.Sprintf("%d packages to remove and %d to withdraw are too many for a repo of %d, %d of them published",
+		removed, withdrawn, len(rows), published)
 }
 
 // apply removes the collected packages, or none if there are too many.
-func (r *removals) apply(ctx context.Context, fullRepo string, rows []*ent.DBPackage, bounds versionbound.Index) {
-	if !r.plausible(rows) {
-		log.Errorf("[HK/%s] %d packages and files to remove are too many for a repo of %d packages, removing none of them",
-			fullRepo, len(r.list), len(rows))
+func (r removals) apply(ctx context.Context, fullRepo string, rows []*ent.DBPackage, bounds versionbound.Index) {
+	if reason := r.implausible(rows); reason != "" {
+		log.Errorf("[HK/%s] removing nothing: %s", fullRepo, reason)
 		return
 	}
-	for _, rem := range r.list {
+	for _, rem := range r {
 		rem.apply(ctx, bounds)
 	}
 }

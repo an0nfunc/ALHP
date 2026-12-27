@@ -127,8 +127,6 @@ func TestBuiltPackages(t *testing.T) { //nolint:paralleltest
 	}
 }
 
-// A read error says nothing about the package, so build() has to tell it from a
-// refusal, which withdraws the published version.
 // repo-add reads .PKGINFO in its own way, so whatever makepkg does not write is not
 // published.
 //
@@ -186,6 +184,8 @@ func TestCheckPkginfo(t *testing.T) { //nolint:paralleltest
 	}
 }
 
+// A read error says nothing about the package, so build() has to tell it from a
+// refusal, which withdraws the published version.
 func TestBuiltPackagesReadError(t *testing.T) {
 	t.Parallel()
 

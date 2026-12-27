@@ -18,10 +18,12 @@ import (
 
 	"entgo.io/ent/dialect"
 	"entgo.io/ent/dialect/sql"
+	"github.com/Jguer/go-alpm/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
+	"somegit.dev/ALHP/ALHP.GO/internal/soname"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
@@ -30,13 +32,12 @@ import (
 // are the only arguments. It records the updates instead of applying them.
 type fakeDB struct {
 	rows []*ent.DBPackage
-	// failAll is the error of every update
-	failAll error
+	// fail makes an update that contains it fail, "" for none. Every update contains
+	// dbpackage.Table.
+	fail string
 
 	mu      sync.Mutex
 	updates []string
-	// fail makes an update that contains it fail, "" for none
-	fail string
 }
 
 func (f *fakeDB) Exec(ctx context.Context, query string, args, v any) error {
@@ -45,13 +46,11 @@ func (f *fakeDB) Exec(ctx context.Context, query string, args, v any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if f.fail != "" && strings.Contains(fmt.Sprint(query, args), f.fail) {
+	update := fmt.Sprint(query, args)
+	if f.fail != "" && strings.Contains(update, f.fail) {
 		return errors.New("database gone")
 	}
-	if f.failAll != nil {
-		return f.failAll
-	}
-	f.updates = append(f.updates, fmt.Sprint(query, args))
+	f.updates = append(f.updates, update)
 	if res, ok := v.(*sql.Result); ok {
 		*res = driver.RowsAffected(1)
 	}
@@ -143,6 +142,74 @@ func withFakeDB(t *testing.T, rows ...*ent.DBPackage) *fakeDB {
 	return fake
 }
 
+// dbRow reads a row from db, since only a row that was read can be updated.
+func dbRow(t *testing.T, id int) *ent.DBPackage {
+	t.Helper()
+
+	row, err := db.DBPackage.Get(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+// newHandle returns a handle on dbPath without sync databases.
+func newHandle(t *testing.T, dbPath string) *alpm.Handle {
+	t.Helper()
+
+	h, err := alpm.Initialize(t.TempDir(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Release() })
+	return h
+}
+
+// withHandle makes h alpmHandle. Callers must not run in parallel with each other.
+func withHandle(t *testing.T, h *alpm.Handle) {
+	t.Helper()
+
+	prev := alpmHandle
+	alpmHandle = h
+	t.Cleanup(func() { alpmHandle = prev })
+}
+
+// withSyncDB makes alpmHandle and the soname index those of an extra repo with
+// packages at 1.0-1, each its own pkgbase. The keys are their names, the values what
+// they provide. Callers need withPublishDirs and withRepoManager first.
+func withSyncDB(t *testing.T, packages map[string]string) *alpm.Handle {
+	t.Helper()
+
+	entries := make(map[string]string, len(packages))
+	for name, provides := range packages {
+		desc := "%NAME%\n" + name + "\n\n%BASE%\n" + name + "\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n"
+		if provides != "" {
+			desc += "%PROVIDES%\n" + provides + "\n\n"
+		}
+		entries[name+"-1.0-1"] = desc
+	}
+	dbPath := t.TempDir()
+	syncDir := filepath.Join(dbPath, "sync")
+	if err := os.MkdirAll(syncDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRepoDB(t, publishRepo, entries)
+	if err := os.Rename(repoDBPath(publishRepo), filepath.Join(syncDir, testkit.RepoExtra+".db")); err != nil {
+		t.Fatal(err)
+	}
+	h := newHandle(t, dbPath)
+	if _, err := h.RegisterSyncDB(testkit.RepoExtra, 0); err != nil {
+		t.Fatal(err)
+	}
+	withHandle(t, h)
+	index, err := soname.CollectIndex(h, syncDir, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildManager.sonameIndex = index
+	return h
+}
+
 // withRepoManager gives buildManager the channels and metrics of publishRepo.
 func withRepoManager(t *testing.T) *BuildManager {
 	t.Helper()
@@ -232,9 +299,15 @@ func shadowTool(t *testing.T, tool, before string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stubTool(t, tool, before+"\nexec '"+path+"' \"$@\"")
+}
+
+// stubTool puts a script first in PATH as tool, which need not be installed.
+func stubTool(t *testing.T, tool, script string) {
+	t.Helper()
+
 	dir := t.TempDir()
-	script := "#!/bin/sh\n" + before + "\nexec '" + path + "' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(dir, tool), []byte(script), 0o755); err != nil { //nolint:gosec
+	if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil { //nolint:gosec
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))

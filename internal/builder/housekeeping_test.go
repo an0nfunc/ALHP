@@ -129,10 +129,7 @@ func TestSigRecheck(t *testing.T) { //nolint:paralleltest
 			fake, b := withFakeDB(t, &ent.DBPackage{ID: 1}, &ent.DBPackage{ID: 2}), withRepoManager(t)
 			sigs := newSigRecheck()
 			for _, f := range tt.files {
-				row, err := db.DBPackage.Get(t.Context(), f.row)
-				if err != nil {
-					t.Fatal(err)
-				}
+				row := dbRow(t, f.row)
 				if tt.recent {
 					row.LastVerified = time.Now()
 				}
@@ -186,12 +183,8 @@ func TestSigRecheckKeepsStagedBuild(t *testing.T) { //nolint:paralleltest
 				}
 				testkit.StagedPackage(t, waiting, "foo-1.0-1.2-x86_64.pkg.tar.zst", testkit.Pkgbase)
 			}
-			row, err := db.DBPackage.Get(t.Context(), row.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
 			sigs := newSigRecheck()
-			sigs.invalid = []*ProtoPackage{{FullRepo: publishRepo, Pkgbase: testkit.Pkgbase, DBPackage: row}}
+			sigs.invalid = []*ProtoPackage{{FullRepo: publishRepo, Pkgbase: testkit.Pkgbase, DBPackage: dbRow(t, row.ID)}}
 
 			if err := sigs.finish(t.Context(), publishRepo, 20); err != nil {
 				t.Fatal(err)

@@ -611,24 +611,15 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 	}
 
 	// settled before any file is deleted, since the size of the file counts
-	outcomes := make(map[string]addOutcome, len(toAdd))
-	waiting := make(map[*ent.DBPackage]struct{})
-	for _, pkg := range req.pkgs {
-		for _, file := range pkg.PkgFiles {
-			outcomes[file] = settleAdded(listing, file)
-			if outcomes[file] == addMissing {
-				waiting[pkg.DBPackage] = struct{}{}
-			}
-		}
-	}
+	files, rows := settleRows(listing, req.pkgs)
 
 	allListed := true
 	for _, pkg := range req.pkgs {
-		if _, waits := waiting[pkg.DBPackage]; !waits {
+		if rows[pkg.DBPackage] != addMissing {
 			discardStaged(pkg)
 		}
 		for _, file := range pkg.PkgFiles {
-			switch outcomes[file] {
+			switch files[file] {
 			case addListed:
 			case addSuperseded:
 				allListed = false
@@ -644,12 +635,8 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 		}
 	}
 
-	rows := rowsListed(outcomes, req.pkgs)
 	for _, pkg := range req.pkgs {
-		if pkg.DBPackage == nil {
-			continue
-		}
-		if _, ok := rows[pkg.DBPackage.ID]; !ok {
+		if pkg.DBPackage == nil || rows[pkg.DBPackage] != addListed {
 			continue
 		}
 
@@ -693,6 +680,8 @@ func discardStaged(pkg *ProtoPackage) {
 	}
 }
 
+// addOutcome is what became of a published file. settleRows relies on the order, from
+// best to worst.
 type addOutcome int
 
 const (
@@ -727,33 +716,18 @@ func settleAdded(listing []repodb.Entry, repoFile string) addOutcome {
 	return outcome
 }
 
-// rowsListed returns the rows, by DBPackage.ID, whose files of this batch are
-// all listed. A split package can leave one file out of the database, and its
-// row must then not claim the version.
-func rowsListed(outcomes map[string]addOutcome, pkgs []*ProtoPackage) map[int]struct{} {
-	complete := make(map[int]bool)
+// settleRows settles the files of a batch, and each row by the worst outcome among
+// its files. A split package can leave one file out of the database, and its row must
+// then not claim the version.
+func settleRows(listing []repodb.Entry, pkgs []*ProtoPackage) (files map[string]addOutcome, rows map[*ent.DBPackage]addOutcome) {
+	files, rows = make(map[string]addOutcome), make(map[*ent.DBPackage]addOutcome)
 	for _, pkg := range pkgs {
-		if pkg.DBPackage == nil {
-			continue
-		}
-		id := pkg.DBPackage.ID
-		if _, seen := complete[id]; !seen {
-			complete[id] = true
-		}
 		for _, file := range pkg.PkgFiles {
-			if outcomes[file] != addListed {
-				complete[id] = false
-			}
+			files[file] = settleAdded(listing, file)
+			rows[pkg.DBPackage] = max(rows[pkg.DBPackage], files[file])
 		}
 	}
-
-	rows := make(map[int]struct{})
-	for id, ok := range complete {
-		if ok {
-			rows[id] = struct{}{}
-		}
-	}
-	return rows
+	return files, rows
 }
 
 // withdrawnFiles names the package files and signatures of pkgs in repoDir by the

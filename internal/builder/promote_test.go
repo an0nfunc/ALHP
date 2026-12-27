@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jguer/go-alpm/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
@@ -284,15 +283,9 @@ func TestPromote(t *testing.T) { //nolint:paralleltest
 				[]string{"level", "reason"})
 			fake := withFakeDB(t, &ent.DBPackage{ID: 1, Pkgbase: heldBase, Packages: []string{heldBase},
 				Status: dbpackage.StatusQueued, LastVersionBuild: testkit.VersionOld, Lto: dbpackage.LtoDisabled})
-			row, err := db.DBPackage.Get(t.Context(), 1)
-			if err != nil {
-				t.Fatal(err)
-			}
+			row := dbRow(t, 1)
 			fake.rows = append(fake.rows, &ent.DBPackage{ID: 2, Pkgbase: heldBase, Lto: dbpackage.LtoEnabled})
-			levelRow, err := db.DBPackage.Get(t.Context(), 2)
-			if err != nil {
-				t.Fatal(err)
-			}
+			levelRow := dbRow(t, 2)
 			waiting := (*level)(nil).targetDir(publishRepo)
 			if tt.blocked {
 				if err := os.MkdirAll(filepath.Dir(filepath.Dir(waiting)), 0o755); err != nil {
@@ -406,16 +399,7 @@ func TestJudgeHeldChecksFiles(t *testing.T) { //nolint:paralleltest
 	withSigningKey(t)
 	withConf(t)
 	withRepoManager(t)
-	h, err := alpm.Initialize(t.TempDir(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	prev := alpmHandle
-	alpmHandle = h
-	t.Cleanup(func() {
-		alpmHandle = prev
-		_ = h.Release()
-	})
+	withHandle(t, newHandle(t, t.TempDir()))
 
 	tests := []struct {
 		name string
@@ -449,44 +433,12 @@ func TestJudgeHeldChecksFiles(t *testing.T) { //nolint:paralleltest
 				Pkgbase: heldBase, Packages: []string{heldBase}, MaxVersionBase: "1.0-2", BuildNo: 1, LastVersionBuild: tt.version,
 			}}
 
-			j, _, _ := judgeHeld(&ProtoPackage{Pkgbase: heldBase, March: testkit.MarchV3, DBPackage: &ent.DBPackage{}}, held, own,
+			j := judgeHeld(&ProtoPackage{Pkgbase: heldBase, March: testkit.MarchV3, DBPackage: &ent.DBPackage{}}, held, own,
 				[]string{own[0] + ".sig", own[1] + ".sig"})
 			if got, reason := j.outcome(); got != tt.want {
 				t.Errorf("got outcome %d (%s), want %d", got, reason, tt.want)
 			}
 		})
-	}
-}
-
-// withSyncDB makes alpmHandle and the soname index those of a stable extra with
-// entries, desc files by <name>-<version>.
-func withSyncDB(t *testing.T, entries map[string]string) {
-	t.Helper()
-
-	root, dbPath := t.TempDir(), t.TempDir()
-	syncDir := filepath.Join(dbPath, "sync")
-	if err := os.MkdirAll(syncDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeRepoDB(t, publishRepo, entries)
-	if err := os.Rename(repoDBPath(publishRepo), filepath.Join(syncDir, testkit.RepoExtra+".db")); err != nil {
-		t.Fatal(err)
-	}
-	h, err := alpm.Initialize(root, dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := h.RegisterSyncDB(testkit.RepoExtra, 0); err != nil {
-		t.Fatal(err)
-	}
-	prev := alpmHandle
-	alpmHandle = h
-	t.Cleanup(func() {
-		alpmHandle = prev
-		_ = h.Release()
-	})
-	if buildManager.sonameIndex, err = soname.CollectIndex(h, syncDir, "test"); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -503,9 +455,6 @@ func TestJudgeHeldNewerDependency(t *testing.T) { //nolint:paralleltest
 	linked, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
-	}
-	desc := func(name, extra string) string {
-		return "%NAME%\n" + name + "\n\n%BASE%\n" + name + "\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n" + extra
 	}
 
 	tests := []struct {
@@ -536,10 +485,7 @@ func TestJudgeHeldNewerDependency(t *testing.T) { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
 			withPublishDirs(t)
 			withRepoManager(t)
-			withSyncDB(t, map[string]string{
-				"bar-1.0-1":   desc(testkit.Consumer, "%PROVIDES%\nbaz\n\n"),
-				"glibc-1.0-1": desc(testkit.Glibc, "%PROVIDES%\nlibc.so=6-64\n\n"),
-			})
+			withSyncDB(t, map[string]string{testkit.Consumer: "baz", testkit.Glibc: "libc.so=6-64"})
 			stateFile(t, testkit.Consumer)
 			stateFile(t, testkit.Glibc)
 			if tt.state != "" {
@@ -558,7 +504,7 @@ func TestJudgeHeldNewerDependency(t *testing.T) { //nolint:paralleltest
 				Pkgbase: heldBase, Packages: []string{heldBase}, MaxVersionBase: "1.0-2", BuildNo: 1, LastVersionBuild: testkit.VersionNew,
 			}}
 
-			j, _, _ := judgeHeld(&ProtoPackage{Pkgbase: heldBase, March: testkit.MarchV3, DBPackage: &ent.DBPackage{}}, held,
+			j := judgeHeld(&ProtoPackage{Pkgbase: heldBase, March: testkit.MarchV3, DBPackage: &ent.DBPackage{}}, held,
 				[]string{file}, []string{file + ".sig"})
 			if got, reason := j.outcome(); got != tt.want || reason != tt.reason {
 				t.Errorf("got outcome %d (%s), want %d (%s): %+v", got, reason, tt.want, tt.reason, j)

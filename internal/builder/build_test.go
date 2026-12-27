@@ -351,10 +351,7 @@ func TestStageBuild(t *testing.T) { //nolint:paralleltest
 			waiting, _, _ := withPublishDirs(t)
 			withRepoManager(t)
 			fake := withFakeDB(t, &ent.DBPackage{ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase}})
-			row, err := db.DBPackage.Get(t.Context(), 1)
-			if err != nil {
-				t.Fatal(err)
-			}
+			row := dbRow(t, 1)
 			fake.fail = tt.fail
 			if tt.blocked {
 				if err := os.WriteFile(filepath.Dir(waiting), nil, 0o600); err != nil {
@@ -370,7 +367,7 @@ func TestStageBuild(t *testing.T) { //nolint:paralleltest
 			testkit.WriteTestPackage(t, built, []testkit.TarMember{{Name: pkgfile.PkginfoName, Content: testkit.PkgInfo("foo", "foo")}})
 			p := &ProtoPackage{Pkgbase: testkit.Pkgbase, FullRepo: publishRepo, DBPackage: row, PkgFiles: []string{built}}
 
-			err = p.stageBuild(ctx, row.Update().SetStatus(dbpackage.StatusBuilt).SetLastVersionBuild(verOldRel1Sub1).SetTagRev("tag"))
+			err := p.stageBuild(ctx, row.Update().SetStatus(dbpackage.StatusBuilt).SetLastVersionBuild(verOldRel1Sub1).SetTagRev("tag"))
 			if tt.staged != (err == nil) || err != nil && !errors.Is(err, ErrorNotEligible) {
 				t.Errorf("stageBuild() = %v, want staged %t", err, tt.staged)
 			}
@@ -401,15 +398,11 @@ func TestCheckArtifacts(t *testing.T) { //nolint:paralleltest
 		withPublishDirs(t)
 		withRepoManager(t)
 		fake = withFakeDB(t, &ent.DBPackage{ID: 1, Pkgbase: testkit.Linux, Packages: []string{testkit.Linux}})
-		row, err := db.DBPackage.Get(t.Context(), 1)
-		if err != nil {
-			t.Fatal(err)
-		}
 		file := filepath.Join(t.TempDir(), "linux-7.3.6.arch1-2.1-x86_64.pkg.tar.zst")
 		testkit.WriteTestPackage(t, file, []testkit.TarMember{
 			{Name: pkgfile.PkginfoName, Content: testkit.PkgInfo(testkit.Linux, testkit.Linux)}, {Name: member, Content: []byte("image")}})
 		p = &ProtoPackage{Pkgbase: testkit.Linux, FullRepo: publishRepo, March: testkit.MarchV3, Version: "7.3.6.arch1-2.1",
-			DBPackage: row, State: &upstream.StateInfo{TagRev: "tag"}, PkgFiles: []string{file}}
+			DBPackage: dbRow(t, 1), State: &upstream.StateInfo{TagRev: "tag"}, PkgFiles: []string{file}}
 		logFile = filepath.Join(p.level.logDir(p.March), p.Pkgbase+".log")
 		return p, fake, logFile
 	}
