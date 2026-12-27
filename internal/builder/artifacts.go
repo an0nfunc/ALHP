@@ -31,8 +31,8 @@ func (p *ProtoPackage) builtPackages(dir string) ([]string, error) {
 	var skipped []string
 	for _, file := range files {
 		pkg := pkgfile.Package(file)
-		if !slices.Contains(names, pkg.Name()) || pkg.Version() != p.Version {
-			log.Warningf("[P] %s->%s->%s left %s behind, not publishing it",
+		if !pkgfile.FileName.MatchString(filepath.Base(file)) || !slices.Contains(names, pkg.Name()) || pkg.Version() != p.Version {
+			log.Warningf("[P] %s->%s->%s left %q behind, not publishing it",
 				p.FullRepo, p.Pkgbase, p.Version, filepath.Base(file))
 			skipped = append(skipped, filepath.Base(file))
 			continue

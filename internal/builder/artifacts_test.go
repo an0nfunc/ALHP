@@ -64,6 +64,9 @@ func TestBuiltPackages(t *testing.T) { //nolint:paralleltest
 			want:     []string{baseFile, docsFile}},
 		{name: "split package missing", packages: map[string]string{baseFile: good, debugFile: info(base+"-debug", base, version)},
 			reason: "no package built for " + docs},
+		// repo-add copies the whole file name into the database
+		{name: "text after the architecture left out", packages: map[string]string{baseFile: good, docsFile: goodDocs,
+			strings.Replace(docsFile, "-any.", "-any.x\n%NAME%\n.", 1): goodDocs}, want: []string{baseFile, docsFile}},
 		{name: "nothing built"},
 		{name: "only unexpected packages", packages: map[string]string{otherFile: info(other, other, version)}, reason: otherFile},
 		{name: "not a regular file", packages: map[string]string{docsFile: goodDocs}, links: []string{baseFile}},
