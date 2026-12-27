@@ -3,11 +3,13 @@ package pkgfile
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -190,6 +192,9 @@ func (pkg Package) StrictPkginfo() (map[string][]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := pkg.sameToRepoAdd(content); err != nil {
+		return nil, err
+	}
 
 	values := make(map[string][]string, len(pkginfoKeys))
 	for line := range strings.SplitSeq(strings.TrimSuffix(string(content), "\n"), "\n") {
@@ -206,6 +211,37 @@ func (pkg Package) StrictPkginfo() (map[string][]string, error) {
 		values[key] = append(values[key], value)
 	}
 	return values, nil
+}
+
+// sameToRepoAdd refuses pkg unless content is the .PKGINFO repo-add reads. repo-add
+// asks bsdtar for it, which finds another member than archive/tar in some archives.
+func (pkg Package) sameToRepoAdd(content []byte) error {
+	fail := func(err error, stderr string) error {
+		return fmt.Errorf("reading %s of %s with bsdtar: %w: %w (%s)", PkginfoName, string(pkg), ErrNoVerdict, err, stderr)
+	}
+	var stderr bytes.Buffer
+	cmd := exec.Command("bsdtar", "-xOqf", string(pkg), PkginfoName) //nolint:gosec
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fail(err, "")
+	}
+	if err := cmd.Start(); err != nil {
+		return fail(err, "")
+	}
+	read, readErr := io.ReadAll(io.LimitReader(stdout, maxMemberSize+1))
+	if len(read) > maxMemberSize {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fmt.Errorf("%s of %s is too large to repo-add", PkginfoName, string(pkg))
+	}
+	if err := errors.Join(readErr, cmd.Wait()); err != nil {
+		return fail(err, strings.TrimSpace(stderr.String()))
+	}
+	if !bytes.Equal(read, content) {
+		return fmt.Errorf("repo-add reads another %s from %s", PkginfoName, string(pkg))
+	}
+	return nil
 }
 
 // readMember returns the content of the package's metadata member name, which has to
