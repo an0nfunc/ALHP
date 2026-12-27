@@ -73,6 +73,12 @@ func TestHousekeepingRemovals(t *testing.T) { //nolint:paralleltest
 				fake.rows[1].Status, fake.rows[1].RepoVersion = dbpackage.StatusFailed, ""
 				removeFiles(t, repoDir, bar+"-*")
 			}, deleted: []int{2}},
+		{name: "unable to tell whether Arch has one", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, repoDir string) {
+			t.Helper()
+			fake.rows[1].Status, fake.rows[1].RepoVersion, fake.rows[1].Packages = dbpackage.StatusFailed, "", nil
+			removeFiles(t, repoDir, bar+"-*")
+			stubTool(t, "unbuffer", "exit 1")
+		}},
 		{name: "skipped", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
 			t.Helper()
 			fake.rows[1].Status, fake.rows[1].SkipReason = dbpackage.StatusSkipped, "memory limit exceeded"

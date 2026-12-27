@@ -68,13 +68,14 @@ func TestQueueEntry(t *testing.T) { //nolint:paralleltest
 		ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase}, Repository: testkit.RepoExtra, March: testkit.MarchV3,
 		Status: dbpackage.StatusQueued,
 	}
+	const found = "echo " + testkit.RepoExtra + "/" + testkit.Pkgbase
 	tests := []struct {
 		name string
 		rows []*ent.DBPackage
 		// pacsift is what it does for a package without a row
 		pacsift string
-		// pkgver is the one in the .SRCINFO, 1.0 is right
-		pkgver string
+		// stale: the .SRCINFO is at another version
+		stale bool
 		// published is the version of the file in the repo, "" for none
 		published string
 		queued    bool
@@ -85,19 +86,21 @@ func TestQueueEntry(t *testing.T) { //nolint:paralleltest
 		// latest: the row was marked so
 		latest bool
 	}{
-		{name: "queued", rows: []*ent.DBPackage{row}, pkgver: "1.0", queued: true, srcinfo: true},
-		{name: "not in Arch", pacsift: "exit 0", pkgver: "1.0", unresolved: 1},
-		{name: "row lost, not published", pacsift: "echo extra/foo", pkgver: "1.0", queued: true, srcinfo: true},
-		{name: "row lost, published", pacsift: "echo extra/foo", pkgver: "1.0", published: "1.0-1.1", latest: true},
+		{name: "queued", rows: []*ent.DBPackage{row}, queued: true, srcinfo: true},
+		{name: ".SRCINFO at another version", rows: []*ent.DBPackage{row}, stale: true, queued: true},
+		{name: "not in Arch", pacsift: "exit 0", unresolved: 1},
+		{name: "unable to tell", pacsift: "exit 1"},
+		{name: "row lost, not published", pacsift: found, queued: true, srcinfo: true},
+		{name: "row lost, published", pacsift: found, published: testkit.VersionOld, latest: true},
 	}
 	for _, tt := range tests { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
 			_, repoDir, _ := withPublishDirs(t)
 			b := withRepoManager(t)
-			b.metrics.queueSize = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "queue", Help: "test"}, []string{labelRepository, "status"})
+			b.metrics.queueSize = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "queue", Help: "queue"}, []string{labelRepository, "status"})
 			withSyncDB(t, map[string]string{testkit.Pkgbase: ""})
 			fake := withFakeDB(t, tt.rows...)
-			withSrcinfo(t, tt.pkgver)
+			withSrcinfo(t, map[bool]string{false: "1.0", true: "0.9"}[tt.stale])
 			stubTool(t, "unbuffer", tt.pacsift)
 			if tt.published != "" {
 				testkit.StagedPackage(t, repoDir, "foo-"+tt.published+"-x86_64.pkg.tar.zst", testkit.Pkgbase)
