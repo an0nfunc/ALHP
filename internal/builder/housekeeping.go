@@ -21,7 +21,6 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgver"
 	"somegit.dev/ALHP/ALHP.GO/internal/soname"
 	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
-	"somegit.dev/ALHP/ALHP.GO/internal/versionbound"
 )
 
 const defaultSigRecheckInterval = 24 * time.Hour
@@ -69,6 +68,7 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 	log.Debugf("[HK/%s] removing orphans, signature check", fullRepo)
 	backfilled := 0
 	sigs := newSigRecheck()
+	var gone removals
 	for _, path := range packages {
 		mPackage := pkgfile.Package(path)
 
@@ -99,6 +99,11 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 			continue
 		}
 
+		// the removal covers every file of the package
+		if gone.has(dbPkg) {
+			continue
+		}
+
 		pkg := &ProtoPackage{
 			Pkgbase:   dbPkg.Pkgbase,
 			Repo:      mPackage.Repo(),
@@ -109,60 +114,34 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 		}
 
 		// check if package is still part of repo
-		dbs, err := alpmHandle.SyncDBs()
+		dbs, err := syncDBs(alpmHandle)
 		if err != nil {
 			return err
 		}
 		buildManager.alpmMutex.Lock()
 		pkgResolved, err := dbs.FindSatisfier(mPackage.Name())
 		buildManager.alpmMutex.Unlock()
-		if err != nil ||
-			pkgResolved.DB().Name() != pkg.DBPackage.Repository.String() ||
-			pkgResolved.DB().Name() != pkg.Repo.String() ||
-			pkgResolved.Architecture() != pkg.Arch ||
-			pkgResolved.Name() != mPackage.Name() ||
-			glob.MatchGlobList(pkg.Pkgbase, conf.Blacklist.Packages) {
-			switch {
-			case err != nil:
-				log.Infof("[HK] %s->%s not included in repo (resolve error: %v)", pkg.FullRepo, mPackage.Name(), err)
-			case pkgResolved.DB().Name() != pkg.DBPackage.Repository.String():
-				log.Infof("[HK] %s->%s not included in repo (repo mismatch: repo:%s != db:%s)", pkg.FullRepo,
-					mPackage.Name(), pkgResolved.DB().Name(), pkg.DBPackage.Repository.String())
-			case pkgResolved.DB().Name() != pkg.Repo.String():
-				log.Infof("[HK] %s->%s not included in repo (repo mismatch: repo:%s != pkg:%s)", pkg.FullRepo,
-					mPackage.Name(), pkgResolved.DB().Name(), pkg.Repo.String())
-			case pkgResolved.Architecture() != pkg.Arch:
-				log.Infof("[HK] %s->%s not included in repo (arch mismatch: repo:%s != pkg:%s)", pkg.FullRepo,
-					mPackage.Name(), pkgResolved.Architecture(), pkg.Arch)
-			case pkgResolved.Name() != mPackage.Name():
-				log.Infof("[HK] %s->%s not included in repo (name mismatch: repo:%s != pkg:%s)", pkg.FullRepo,
-					mPackage.Name(), pkgResolved.Name(), mPackage.Name())
-			case glob.MatchGlobList(pkg.Pkgbase, conf.Blacklist.Packages):
-				log.Infof("[HK] %s->%s not included in repo (blacklisted pkgbase %s)", pkg.FullRepo, mPackage.Name(), pkg.Pkgbase)
-			}
-
-			// last point the version we published for this pkgname still exists
-			// anywhere. A package leaving the repos is what a merge upstream looks
-			// like from here, and the row is deleted a few lines down, so a bound
-			// defeated by our build number has to be reported now or not at all
-			if n := versionbound.ReportDefeated(bounds, pkg.FullRepo, mPackage.Name(), mPackage.Version()); n > 0 {
-				buildManager.metrics.defeatedBoundEntries.WithLabelValues(pkg.FullRepo, "purged").Add(float64(n))
-			}
-
-			// package not found on mirror/db -> not part of any repo anymore.
-			// Deleting the row forfeits its build counter, so a package that
-			// returns under a different repository restarts numbering. Accepted:
-			// keeping it would need the counter to outlive the row it keys on.
-			err = pkg.findPkgFiles()
-			if err != nil {
-				log.Errorf("[HK] %s->%s unable to get pkg-files: %v", pkg.FullRepo, mPackage.Name(), err)
-				continue
-			}
-			err = db.DBPackage.DeleteOne(pkg.DBPackage).Exec(ctx)
-			pkg.DBPackage = nil
-			buildManager.repoPurge[pkg.FullRepo] <- []*ProtoPackage{pkg}
-			if err != nil {
-				return err
+		blacklisted := glob.MatchGlobList(pkg.Pkgbase, conf.Blacklist.Packages)
+		var reason string
+		switch {
+		case blacklisted:
+			reason = "blacklisted"
+		case err != nil:
+			reason = fmt.Sprintf("%s not in Arch's repos (%v)", mPackage.Name(), err)
+		case pkgResolved.DB().Name() != pkg.DBPackage.Repository.String() || pkgResolved.DB().Name() != pkg.Repo.String():
+			reason = fmt.Sprintf("%s is in %s", mPackage.Name(), pkgResolved.DB().Name())
+		case pkgResolved.Architecture() != pkg.Arch:
+			reason = fmt.Sprintf("%s is built for %s, not %s", mPackage.Name(), pkgResolved.Architecture(), pkg.Arch)
+		case pkgResolved.Name() != mPackage.Name():
+			reason = fmt.Sprintf("%s is now provided by %s", mPackage.Name(), pkgResolved.Name())
+		}
+		if reason != "" {
+			rem := removal{pkg: pkg, reason: reason, file: mPackage, purge: true, deleteRow: true}
+			if blacklisted {
+				// our own decision, so any number of them is plausible
+				rem.apply(ctx, bounds)
+			} else {
+				gone.add(rem)
 			}
 			continue
 		}
@@ -276,6 +255,9 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 	log.Debugf("[HK/%s] checking %d packages from database", fullRepo, len(dbPackages))
 
 	for _, dbPkg := range dbPackages {
+		if gone.has(dbPkg) {
+			continue
+		}
 		pkg := &ProtoPackage{
 			Pkgbase:   dbPkg.Pkgbase,
 			Repo:      dbPkg.Repository,
@@ -284,13 +266,16 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 			DBPackage: dbPkg,
 		}
 
-		if !pkg.isAvailable(ctx, alpmHandle) {
-			// forfeits the build counter with the row, as above
-			log.Infof("[HK] %s->%s not found on mirror, removing", pkg.FullRepo, pkg.Pkgbase)
-			err = db.DBPackage.DeleteOne(dbPkg).Exec(ctx)
-			if err != nil {
-				log.Errorf("[HK] error deleting package %s->%s: %v", pkg.FullRepo, dbPkg.Pkgbase, err)
-			}
+		available, err := pkg.isAvailable(ctx, alpmHandle)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			log.Warningf("[HK] %s->%s left alone, unable to tell whether Arch has it: %v", pkg.FullRepo, pkg.Pkgbase, err)
+			continue
+		}
+		if !available {
+			gone.add(removal{pkg: pkg, reason: "not found on mirror", deleteRow: true})
 			continue
 		}
 
@@ -370,22 +355,18 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 				buildManager.repoPurge[fullRepo] <- []*ProtoPackage{pkg}
 			}
 
-			rawState, err := os.ReadFile(filepath.Join(conf.Basedir.Work, stateDir, dbPkg.Repository.String()+"-"+conf.Arch, dbPkg.Pkgbase))
-			if err != nil {
-				log.Infof("[HK] state not found for %s->%s: %v, removing package", fullRepo, dbPkg.Pkgbase, err)
-				pkg := &ProtoPackage{
+			state, err := readState(dbPkg.Repository.String()+"-"+conf.Arch, dbPkg.Pkgbase)
+			if os.IsNotExist(err) {
+				gone.add(removal{purge: true, reason: "no state file", pkg: &ProtoPackage{
 					FullRepo:  fullRepo,
 					PkgFiles:  existingSplits,
 					March:     march,
 					DBPackage: dbPkg,
-				}
-				buildManager.repoPurge[fullRepo] <- []*ProtoPackage{pkg}
+				}})
 				continue
 			}
-
-			state, err := upstream.ParseState(string(rawState))
 			if err != nil {
-				log.Warningf("[HK] error parsing state file for %s->%s: %v", fullRepo, dbPkg.Pkgbase, err)
+				log.Warningf("[HK] error reading state file for %s->%s: %v", fullRepo, dbPkg.Pkgbase, err)
 				continue
 			}
 
@@ -397,8 +378,8 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 			// shipped config does. genQueue would otherwise queue testing and
 			// staging state files too, and such a build is legitimately ahead of
 			// both the released state file and the mirror while looking identical
-			// here: TagRev cannot tell the two apart, because movePackagesLive
-			// re-pins it from the released state file for every published row.
+			// here: TagRev cannot tell the two apart, because it is the tag that was
+			// built, which also differs from the state file once that moved on.
 			// The result would be a purge and rebuild every cycle.
 			//
 			// Keyed on RepoVersion, not Version: isEligible rewrites Version to
@@ -464,6 +445,8 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 			buildManager.repoPurge[fullRepo] <- []*ProtoPackage{pkg}
 		}
 	}
+
+	gone.apply(ctx, fullRepo, dbPackages, bounds)
 
 	log.Debugf("[HK/%s] all tasks finished", fullRepo)
 	return nil

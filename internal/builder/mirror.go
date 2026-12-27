@@ -15,10 +15,26 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
-func (p *ProtoPackage) isAvailable(ctx context.Context, h *alpm.Handle) bool {
+// errNoSyncDBs reports a handle without sync databases, which finds no package.
+var errNoSyncDBs = errors.New("no sync databases")
+
+func syncDBs(h *alpm.Handle) (alpm.IDBList, error) { //nolint:ireturn
 	dbs, err := h.SyncDBs()
 	if err != nil {
-		return false
+		return nil, err
+	}
+	if len(dbs.Slice()) == 0 {
+		return nil, errNoSyncDBs
+	}
+	return dbs, nil
+}
+
+// isAvailable reports whether h's repos carry p where its state file says. An error
+// is no answer, which must not pass for a package that left Arch.
+func (p *ProtoPackage) isAvailable(ctx context.Context, h *alpm.Handle) (bool, error) {
+	dbs, err := syncDBs(h)
+	if err != nil {
+		return false, err
 	}
 
 	buildManager.alpmMutex.Lock()
@@ -31,68 +47,71 @@ func (p *ProtoPackage) isAvailable(ctx context.Context, h *alpm.Handle) bool {
 	case p.DBPackage != nil && len(p.DBPackage.Packages) > 0:
 		pkg, err = dbs.FindSatisfier(p.DBPackage.Packages[0])
 	default:
-		cmd := exec.CommandContext(ctx, "unbuffer", "pacsift", "--exact", "--base="+p.Pkgbase, //nolint:gosec
-			"--repo="+p.level.syncDBName(p.Repo.String()),
-			"--sysroot="+filepath.Join(conf.Basedir.Work, p.level.chrootBase(), pristineChroot))
-		var res []byte
-		res, err = cmd.Output()
-		if err != nil {
-			// pacsift exiting non-zero is a routine answer about one package, but
-			// failing to run at all is a host problem that blocks every package
-			// from ever being queued, and callers act on false destructively
-			var exitErr *exec.ExitError
-			switch {
-			case ctx.Err() != nil:
-				log.Debugf("pacsift canceled for %s: %v", p.Pkgbase, err)
-			case errors.As(err, &exitErr):
-				log.Debugf("pacsift found nothing for %s: %v", p.Pkgbase, err)
-			default:
-				log.Warningf("unable to run pacsift for %s: %v", p.Pkgbase, err)
-			}
-			return false
-		}
-
-		var splitPkgs []string
-		for line := range strings.SplitSeq(strings.TrimSpace(string(res)), "\n") {
-			// pacsift prints "<repo>/<pkgname>"; anything else is not a package
-			// and must not reach SetPackages, which would poison the row
-			_, name, ok := strings.Cut(line, "/")
-			if !ok || name == "" {
-				continue
-			}
-			splitPkgs = append(splitPkgs, name)
+		splitPkgs, sErr := p.siftPackages(ctx)
+		if sErr != nil {
+			return false, sErr
 		}
 		if len(splitPkgs) == 0 {
 			log.Debugf("pacsift found nothing for %s", p.Pkgbase)
-			return false
+			return false, nil
 		}
 
 		if p.DBPackage != nil {
-			p.DBPackage, err = p.DBPackage.Update().SetPackages(splitPkgs).Save(ctx)
-			if err != nil {
-				return false
+			row, uErr := p.DBPackage.Update().SetPackages(splitPkgs).Save(ctx)
+			if uErr != nil {
+				return false, fmt.Errorf("error recording packages: %w", uErr)
 			}
+			p.DBPackage = row
 		}
 		pkg, err = dbs.FindSatisfier(splitPkgs[0])
 	}
 	if err != nil {
 		log.Debugf("error resolving %s: %v", p.Pkgbase, err)
-		return false
+		return false, nil
 	}
 
 	if want := p.level.syncDBName(p.Repo.String()); pkg.DB().Name() != want || pkg.Base() != p.Pkgbase {
 		log.Debugf("%s: repo (%s!=%s) or pkgbase (%s!=%s) does not match", p.Pkgbase, pkg.DB().Name(), want, pkg.Base(), p.Pkgbase)
-		return false
+		return false, nil
 	}
 
 	if p.Srcinfo != nil && (!Contains(p.Srcinfo.Arch, pkg.Architecture()) || p.Srcinfo.Pkgbase != pkg.Base()) {
 		log.Debugf("%s: arch (%s!=%s) or pkgbase (%s!=%s) does not match", p.Pkgbase, p.Srcinfo.Arch[0],
 			pkg.Architecture(), pkg.Base(), p.Pkgbase)
-		return false
+		return false, nil
 	}
 
 	p.SyncPkg = pkg
-	return true
+	return true, nil
+}
+
+// siftPackages asks pacsift for the pkgnames of p's pkgbase, none if the repo does
+// not have it.
+func (p *ProtoPackage) siftPackages(ctx context.Context) ([]string, error) {
+	repo := p.level.syncDBName(p.Repo.String())
+	res, err := exec.CommandContext(ctx, "unbuffer", "pacsift", "--exact", "--base="+p.Pkgbase, //nolint:gosec
+		"--repo="+repo, "--sysroot="+filepath.Join(conf.Basedir.Work, p.level.chrootBase(), pristineChroot)).Output()
+	if err != nil {
+		return nil, fmt.Errorf("unable to run pacsift: %w (%s)", errors.Join(ctx.Err(), err), strings.TrimSpace(string(res)))
+	}
+	return parseSifted(string(res), repo)
+}
+
+// parseSifted reads pacsift's output, one "<repo>/<pkgname>" per line. pacsift exits
+// zero whether it found something, found nothing or could not read its databases, and
+// unbuffer mixes its messages into the output. So messages alone are an error.
+func parseSifted(out, repo string) ([]string, error) {
+	var names []string
+	for line := range strings.SplitSeq(out, "\n") {
+		name, ok := strings.CutPrefix(strings.TrimSpace(line), repo+"/")
+		if ok && upstream.CheckMetaName("pkgname", name) == nil {
+			names = append(names, name)
+		}
+	}
+	if out = strings.TrimSpace(out); len(names) == 0 && out != "" {
+		return nil, fmt.Errorf("pacsift gave no answer: %s", out)
+	}
+	return names, nil
 }
 
 func (p *ProtoPackage) GitVersion(h *alpm.Handle) (string, error) {

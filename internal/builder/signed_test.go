@@ -26,10 +26,12 @@ import (
 )
 
 // fakeDB answers every query with those of rows whose id or one of whose
-// packages is among its arguments, and records the updates instead of applying
-// them.
+// packages is among its arguments, or with all rows of a repo if its name and march
+// are the only arguments. It records the updates instead of applying them.
 type fakeDB struct {
 	rows []*ent.DBPackage
+	// failAll is the error of every update
+	failAll error
 
 	mu      sync.Mutex
 	updates []string
@@ -46,6 +48,9 @@ func (f *fakeDB) Exec(ctx context.Context, query string, args, v any) error {
 	if f.fail != "" && strings.Contains(fmt.Sprint(query, args), f.fail) {
 		return errors.New("database gone")
 	}
+	if f.failAll != nil {
+		return f.failAll
+	}
 	f.updates = append(f.updates, fmt.Sprint(query, args))
 	if res, ok := v.(*sql.Result); ok {
 		*res = driver.RowsAffected(1)
@@ -56,6 +61,9 @@ func (f *fakeDB) Exec(ctx context.Context, query string, args, v any) error {
 func (f *fakeDB) Query(_ context.Context, _ string, args, v any) error {
 	list, _ := args.([]any)
 	found := slices.DeleteFunc(slices.Clone(f.rows), func(row *ent.DBPackage) bool {
+		if len(list) == 2 && fmt.Sprint(list...) == fmt.Sprint(row.Repository, row.March) {
+			return false
+		}
 		return !slices.ContainsFunc(list, func(arg any) bool {
 			return arg == any(row.ID) || slices.Contains(row.Packages, strings.Trim(fmt.Sprint(arg), `"`))
 		})
@@ -88,8 +96,10 @@ func (*fakeRows) Err() error                                 { return nil }
 func (*fakeRows) NextResultSet() bool                        { return false }
 
 func (*fakeRows) Columns() ([]string, error) {
-	return []string{dbpackage.FieldID, dbpackage.FieldPkgbase, dbpackage.FieldRepository, dbpackage.FieldMarch, dbpackage.FieldPackages,
-		dbpackage.FieldStatus, dbpackage.FieldLastVersionBuild, dbpackage.FieldLto}, nil
+	return []string{
+		dbpackage.FieldID, dbpackage.FieldPkgbase, dbpackage.FieldRepository, dbpackage.FieldMarch, dbpackage.FieldPackages,
+		dbpackage.FieldStatus, dbpackage.FieldLastVersionBuild, dbpackage.FieldLto, dbpackage.FieldRepoVersion, dbpackage.FieldLastVerified,
+	}, nil
 }
 
 func (r *fakeRows) Next() bool {
@@ -105,8 +115,10 @@ func (r *fakeRows) Scan(dest ...any) error {
 	if err != nil {
 		return err
 	}
-	for i, value := range []any{int64(r.cur.ID), r.cur.Pkgbase, r.cur.Repository.String(), r.cur.March, packages,
-		string(r.cur.Status), r.cur.LastVersionBuild, string(r.cur.Lto)} {
+	for i, value := range []any{
+		int64(r.cur.ID), r.cur.Pkgbase, r.cur.Repository.String(), r.cur.March, packages,
+		string(r.cur.Status), r.cur.LastVersionBuild, string(r.cur.Lto), r.cur.RepoVersion, r.cur.LastVerified,
+	} {
 		if raw, ok := dest[i].(*[]byte); ok {
 			*raw = packages
 			continue

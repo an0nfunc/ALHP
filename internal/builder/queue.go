@@ -134,7 +134,14 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream.Client, l *l
 		return nil
 	}
 
-	if !pkg.isAvailable(ctx, l.handle()) {
+	available, err := pkg.isAvailable(ctx, l.handle())
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Warningf("[QG] %s->%s skipping build, unable to tell whether the mirror has it: %v", pkg.FullRepo, pkg.Pkgbase, err)
+		}
+		return nil
+	}
+	if !available {
 		// mirrors the condition isAvailable takes its pacsift branch on
 		// (Srcinfo is nil until further down), so this counts stale state
 		// files only. Rows with a known package list also fail here whenever
