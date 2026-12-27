@@ -167,18 +167,19 @@ func signedPackage(t *testing.T, dir, file, pkgbase string, lines ...string) str
 	pkg := pkgfile.Package(file)
 	lines = append([]string{"pkgname = " + pkg.Name(), "pkgbase = " + pkgbase, "pkgver = " + pkg.Version(),
 		"arch = " + *pkg.Arch()}, lines...)
-	return signedArchive(t, dir, file, strings.Join(lines, "\n")+"\n")
+	return signedArchive(t, dir, file, strings.Join(lines, "\n")+"\n",
+		testkit.TarMember{Name: ".BUILDINFO", Content: []byte("installed = filesystem-1.0-1-any\n")})
 }
 
-// signedArchive writes a signed package with the given .PKGINFO.
-func signedArchive(t *testing.T, dir, file, pkginfo string) string {
+// signedArchive writes a signed package with the given .PKGINFO and other members.
+func signedArchive(t *testing.T, dir, file, pkginfo string, members ...testkit.TarMember) string {
 	t.Helper()
 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, file)
-	testkit.WriteTestPackage(t, path, []testkit.TarMember{{Name: pkgfile.PkginfoName, Content: []byte(pkginfo)}})
+	testkit.WriteTestPackage(t, path, append(members, testkit.TarMember{Name: pkgfile.PkginfoName, Content: []byte(pkginfo)}))
 	if err := pkgfile.Sign(path, path+".sig"); err != nil {
 		t.Fatal(err)
 	}

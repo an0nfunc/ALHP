@@ -25,9 +25,12 @@ const (
 	dropReasonSoname       = "soname"
 	dropReasonAlreadyBuilt = "already_built"
 	dropReasonUnusable     = "unusable"
+	dropReasonDependency   = "dependency"
 )
 
-var dropReasons = []string{dropReasonSuperseded, dropReasonSoname, dropReasonAlreadyBuilt, dropReasonUnusable}
+var dropReasons = []string{
+	dropReasonSuperseded, dropReasonSoname, dropReasonAlreadyBuilt, dropReasonUnusable, dropReasonDependency,
+}
 
 type heldOutcome int
 
@@ -51,7 +54,10 @@ type heldJudgement struct {
 	depBehind string
 	// sonames the stable repos no longer provide although the mirror is in step
 	stale []soname.Mismatch
-	// signatures and .PKGINFO could not be checked
+	// <dep> <version> of a dependency the build was made with that stable does not
+	// have yet
+	newer string
+	// signatures or package metadata could not be checked
 	checkErr error
 }
 
@@ -67,6 +73,8 @@ func (j *heldJudgement) outcome() (what heldOutcome, reason string) {
 		return heldWait, "waiting for " + j.depBehind
 	case len(j.stale) > 0:
 		return heldDrop, dropReasonSoname
+	case j.newer != "":
+		return heldDrop, dropReasonDependency
 	case j.checkErr != nil:
 		return heldWait, "waiting for the signature check"
 	default:
@@ -283,6 +291,35 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 		return j, nil, false
 	}
 
+	installed, err := pkgfile.Package(runtime[0]).Installed()
+	if ioFault(err) {
+		log.Errorf("[PB] %s->%s cannot check the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+		j.checkErr = err
+		return j, nil, false
+	}
+	if err != nil {
+		log.Errorf("[PB] %s->%s refusing the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+		j.filesOK = false
+		return j, nil, false
+	}
+	buildManager.alpmMutex.Lock()
+	name, err := newerThanStable(installed, deps, index.Providers(scan), alpmHandle)
+	buildManager.alpmMutex.Unlock()
+	if err != nil {
+		j.syncErr = err
+		return j, nil, false
+	}
+	if name != "" {
+		// a library that is not declared has not been compared with the state yet, and
+		// Arch may have released it together with the package
+		if latest, local, version, err := mirrorLatest(alpmHandle, []string{name}, pkg.March, nil); err == nil && !latest && local != nil {
+			j.depBehind = local.Name() + "==" + version
+			return j, nil, false
+		}
+		j.newer = name + " " + installed[name]
+		return j, nil, false
+	}
+
 	// last, since it reads every file in full
 	refusal, err := checkHeld(own, held.row.Pkgbase, held.row.LastVersionBuild, pkg.March)
 	if err != nil {
@@ -297,6 +334,42 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 	}
 	sonames, sonamesFiles = index.Baseline(scan)
 	return j, sonames, sonamesFiles
+}
+
+// newerThanStable returns a dependency of a held build that was installed in its
+// chroot at a newer version than h's sync DBs have, or that they do not have at all,
+// "" for none. deps are the declared ones, libs the packages it is linked against. The
+// chroots install from Arch's repos only, so the versions compare as they are.
+// Callers hold alpmMutex.
+func newerThanStable(installed map[string]string, deps, libs []string, h *alpm.Handle) (string, error) {
+	dbs, err := h.SyncDBs()
+	if err != nil {
+		return "", err
+	}
+	names := slices.Concat(deps, libs)
+	for _, dep := range deps {
+		if pkg, err := dbs.FindSatisfier(dep); err == nil {
+			names = append(names, pkg.Name())
+		}
+	}
+	slices.Sort(names)
+	for _, name := range slices.Compact(names) {
+		version, ok := installed[name]
+		if !ok {
+			continue
+		}
+		stable := ""
+		for _, syncDB := range dbs.Slice() {
+			if pkg := syncDB.Pkg(name); pkg != nil {
+				stable = pkg.Version()
+				break
+			}
+		}
+		if stable == "" || alpm.VerCmp(version, stable) > 0 {
+			return name, nil
+		}
+	}
+	return "", nil
 }
 
 // checkHeld is checkSigned for every file of a held build, which also have to
@@ -359,6 +432,9 @@ func (b *BuildManager) takeHeld(ctx context.Context, pkg *ProtoPackage) bool {
 		detail := reason
 		if len(j.stale) > 0 {
 			detail += ": " + soname.MismatchStrings(j.stale)
+		}
+		if reason == dropReasonDependency {
+			detail += ": built with " + j.newer
 		}
 		log.Infof("[PB] %s->%s dropping %s build (%s)", pkg.FullRepo, pkg.Pkgbase, held.level, detail)
 		b.dropHeld(ctx, held, own, reason)

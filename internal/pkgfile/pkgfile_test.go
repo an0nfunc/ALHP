@@ -1,6 +1,7 @@
 package pkgfile
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -80,6 +81,40 @@ func TestPackagePkgbase(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPackageInstalled(t *testing.T) {
+	t.Parallel()
+
+	pkginfo := testkit.TarMember{Name: PkginfoName, Content: testkit.PkgInfo("foo", "foo")}
+	for _, tt := range []struct {
+		name      string
+		buildinfo string
+		want      map[string]string
+	}{
+		{name: "as makepkg writes it", buildinfo: "format = 2\npkgname = foo\ninstalled = glibc-2.42+r3-1-x86_64\n" +
+			"installed = lib32-gcc-libs-1:15.2.1-1.1-x86_64\n",
+			want: map[string]string{"glibc": "2.42+r3-1", "lib32-gcc-libs": "1:15.2.1-1.1"}},
+		{name: "no installed packages", buildinfo: "format = 2\n"},
+		{name: "malformed", buildinfo: "installed = glibc\n"},
+		{name: "no .BUILDINFO"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			members := []testkit.TarMember{pkginfo}
+			if tt.buildinfo != "" {
+				members = []testkit.TarMember{{Name: ".BUILDINFO", Content: []byte(tt.buildinfo)}, pkginfo}
+			}
+			path := filepath.Join(t.TempDir(), "foo-1.0-1-x86_64.pkg.tar.zst")
+			testkit.WriteTestPackage(t, path, members)
+
+			got, err := Package(path).Installed()
+			if (err != nil) != (tt.want == nil) || !maps.Equal(got, tt.want) {
+				t.Errorf("Installed() = %v, %v, want %v", got, err, tt.want)
 			}
 		})
 	}

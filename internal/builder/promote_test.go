@@ -3,6 +3,7 @@ package builder
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -57,6 +58,7 @@ func TestHeldOutcome(t *testing.T) {
 		{"dependency behind", heldJudgement{filesOK: true, numberClear: true, depBehind: "libfoo==2-1"}, heldWait,
 			"waiting for libfoo==2-1"},
 		{"soname mismatch", heldJudgement{filesOK: true, numberClear: true, stale: mismatch}, heldDrop, dropReasonSoname},
+		{"built with a newer dependency", heldJudgement{filesOK: true, numberClear: true, newer: "glibc 2-1"}, heldDrop, dropReasonDependency},
 		{"signatures not checked", heldJudgement{filesOK: true, numberClear: true, checkErr: errors.New("no gpg")}, heldWait,
 			"waiting for the signature check"},
 		{"promote", heldJudgement{filesOK: true, numberClear: true}, heldPromote, ""},
@@ -267,7 +269,7 @@ func TestPromote(t *testing.T) { //nolint:paralleltest
 		// undone: the row was made ready for a build
 		undone bool
 	}{
-		{name: "promoted", done: true, staged: true},
+		{name: "row written and staged", done: true, staged: true},
 		{name: "row not written", fail: `"tag_rev" = $`, undone: true},
 		{name: "not staged", blocked: true, undone: true},
 		{name: "neither staged nor undone", blocked: true, fail: `"tag_rev" = NULL`, done: true},
@@ -276,9 +278,9 @@ func TestPromote(t *testing.T) { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
 			withPublishDirs(t)
 			b := withRepoManager(t)
-			b.metrics.prebuildPromoted = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "promoted", Help: "promoted"},
+			b.metrics.prebuildPromoted = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "promoted_total", Help: "promotions"},
 				[]string{labelRepository})
-			b.metrics.prebuildDropped = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "dropped", Help: "dropped"},
+			b.metrics.prebuildDropped = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "dropped_total", Help: "drops"},
 				[]string{"level", "reason"})
 			fake := withFakeDB(t, &ent.DBPackage{ID: 1, Pkgbase: heldBase, Packages: []string{heldBase},
 				Status: dbpackage.StatusQueued, LastVersionBuild: testkit.VersionOld, Lto: dbpackage.LtoDisabled})
@@ -447,6 +449,115 @@ func TestJudgeHeldChecksFiles(t *testing.T) { //nolint:paralleltest
 				[]string{own[0] + ".sig", own[1] + ".sig"})
 			if got, reason := j.outcome(); got != tt.want {
 				t.Errorf("got outcome %d (%s), want %d", got, reason, tt.want)
+			}
+		})
+	}
+}
+
+// withSyncDB makes alpmHandle and the soname index those of a stable extra with
+// entries, desc files by <name>-<version>.
+func withSyncDB(t *testing.T, entries map[string]string) {
+	t.Helper()
+
+	root, dbPath := t.TempDir(), t.TempDir()
+	syncDir := filepath.Join(dbPath, "sync")
+	if err := os.MkdirAll(syncDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRepoDB(t, publishRepo, entries)
+	if err := os.Rename(repoDBPath(publishRepo), filepath.Join(syncDir, testkit.RepoExtra+".db")); err != nil {
+		t.Fatal(err)
+	}
+	h, err := alpm.Initialize(root, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.RegisterSyncDB(testkit.RepoExtra, 0); err != nil {
+		t.Fatal(err)
+	}
+	prev := alpmHandle
+	alpmHandle = h
+	t.Cleanup(func() {
+		alpmHandle = prev
+		_ = h.Release()
+	})
+	if buildManager.sonameIndex, err = soname.CollectIndex(h, syncDir, "test"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A held build was made against a testing repo, whose packages can be newer than what
+// its users have.
+//
+// not parallel: conf, buildManager, alpmHandle and the keyring are shared
+func TestJudgeHeldNewerDependency(t *testing.T) { //nolint:paralleltest
+	withSigningKey(t)
+	path, err := exec.LookPath("true")
+	if err != nil {
+		t.Skip("no binary linked against glibc")
+	}
+	linked, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc := func(name, extra string) string {
+		return "%NAME%\n" + name + "\n\n%BASE%\n" + name + "\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n" + extra
+	}
+
+	tests := []struct {
+		name string
+		// depends is what the package declares
+		depends string
+		// installed is the .BUILDINFO
+		installed string
+		// state is the version of glibc that Arch released
+		state  string
+		want   heldOutcome
+		reason string
+	}{
+		{name: "same version", depends: "depend = bar\n", installed: "installed = bar-1.0-1-x86_64\ninstalled = glibc-1.0-1-x86_64\n"},
+		{name: "stable is newer", depends: "depend = bar\n", installed: "installed = bar-0.9-1-x86_64\n"},
+		{name: "declared dependency newer", depends: "depend = bar>=1\n", installed: "installed = bar-1.0-2-x86_64\n",
+			want: heldDrop, reason: dropReasonDependency},
+		{name: "library newer, not declared", installed: "installed = glibc-1.1-1-x86_64\n", want: heldDrop, reason: dropReasonDependency},
+		{name: "library released, mirror behind", installed: "installed = glibc-1.1-1-x86_64\n", state: "1.1-1",
+			want: heldWait, reason: "waiting for glibc==1.1-1"},
+		// bar stands in for it in stable
+		{name: "not in stable", depends: "depend = baz\n", installed: "installed = baz-1.0-1-x86_64\n", want: heldDrop,
+			reason: dropReasonDependency},
+		{name: "other package newer", installed: "installed = cmake-9.0-1-x86_64\n"},
+		{name: "no .BUILDINFO", want: heldDrop, reason: dropReasonUnusable},
+	}
+	for _, tt := range tests { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			withPublishDirs(t)
+			withRepoManager(t)
+			withSyncDB(t, map[string]string{
+				"bar-1.0-1":   desc(testkit.Consumer, "%PROVIDES%\nbaz\n\n"),
+				"glibc-1.0-1": desc(testkit.Glibc, "%PROVIDES%\nlibc.so=6-64\n\n"),
+			})
+			stateFile(t, testkit.Consumer)
+			stateFile(t, testkit.Glibc)
+			if tt.state != "" {
+				state := filepath.Join(conf.Basedir.Work, stateDir, testkit.RepoExtra+"-"+conf.Arch, testkit.Glibc)
+				if err := os.WriteFile(state, []byte(testkit.StateLine(testkit.Glibc, tt.state)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			members := []testkit.TarMember{{Name: "usr/bin/foo", Content: linked}}
+			if tt.installed != "" {
+				members = append(members, testkit.TarMember{Name: ".BUILDINFO", Content: []byte(tt.installed)})
+			}
+			file := signedArchive(t, t.TempDir(), heldFile,
+				"pkgname = foo\npkgbase = foo\npkgver = 1.0-2.1\narch = x86_64\n"+tt.depends, members...)
+			held := heldRow{level: &level{name: levelTesting}, row: &ent.DBPackage{
+				Pkgbase: heldBase, Packages: []string{heldBase}, MaxVersionBase: "1.0-2", BuildNo: 1, LastVersionBuild: testkit.VersionNew,
+			}}
+
+			j, _, _ := judgeHeld(&ProtoPackage{Pkgbase: heldBase, March: testkit.MarchV3, DBPackage: &ent.DBPackage{}}, held,
+				[]string{file}, []string{file + ".sig"})
+			if got, reason := j.outcome(); got != tt.want || reason != tt.reason {
+				t.Errorf("got outcome %d (%s), want %d (%s): %+v", got, reason, tt.want, tt.reason, j)
 			}
 		})
 	}

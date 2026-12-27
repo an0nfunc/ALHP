@@ -401,11 +401,16 @@ func carries(versions map[string]string, version string) bool {
 		return true
 	}
 	for available := range versions {
-		if strings.HasPrefix(available, version+".") {
+		if stands(available, version) {
 			return true
 		}
 	}
 	return false
+}
+
+// stands reports whether a soname of version available serves one that needs version.
+func stands(available, version string) bool {
+	return available == version || strings.HasPrefix(available, version+".")
 }
 
 // Mismatch is a needed soname whose base is provided by the repos, but
@@ -620,6 +625,25 @@ func staleRecorded(recorded []string, provided providedSonames) []Mismatch {
 // recorded against the file lists.
 func (idx Index) Baseline(scan *Scan) (sonames []string, files bool) {
 	return scan.trackable(idx.provided), idx.Complete
+}
+
+// Providers returns the packages that carry the sonames scan needs, sorted. A library
+// is often linked without being declared as a dependency, glibc above all.
+func (idx Index) Providers(scan *Scan) []string {
+	var pkgs []string
+	for _, need := range scan.external() {
+		base, version, ok := need.base()
+		if !ok {
+			continue
+		}
+		for available, pkg := range idx.provided[sonameKey{Base: base, Bits: need.Bits}] {
+			if stands(available, version) {
+				pkgs = append(pkgs, pkg)
+			}
+		}
+	}
+	slices.Sort(pkgs)
+	return slices.Compact(pkgs)
 }
 
 // StaleAgainstDeps checks freshly scanned sonames without relying on a

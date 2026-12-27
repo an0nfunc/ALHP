@@ -17,6 +17,8 @@ const (
 	soLLVM20   = "libLLVM.so.20.1"
 
 	baseLdLinux = "ld-linux-x86-64.so"
+	baseLibc    = "libc.so"
+	baseLowdown = "liblowdown.so"
 )
 
 func TestSonameRoundTrip(t *testing.T) {
@@ -43,6 +45,27 @@ func TestSonameRoundTrip(t *testing.T) {
 	}
 }
 
+func TestProviders(t *testing.T) {
+	t.Parallel()
+
+	idx := Index{provided: providedSonames{
+		{Base: baseLibc, Bits: 64}:         {"6": testkit.Glibc},
+		{Base: baseLibc, Bits: 32}:         {"6": "lib32-glibc"},
+		{Base: baseLowdown, Bits: 64}:      {"3": "lowdown3", "4": "lowdown"},
+		{Base: "libprivate.so", Bits: 64}:  {"1.1": "private", "10": "other"},
+		{Base: "libunneeded.so", Bits: 64}: {"1": "unneeded"},
+	}}
+	scan := newPackageSonames()
+	for _, name := range []string{soLibc6, soLowdown3, soPrivate, soNixUtil, "libbundled.so.1", "libunknown.so.1"} {
+		scan.Needed[soname{Name: name, Bits: 64}] = struct{}{}
+	}
+	scan.Shipped["libbundled.so.1"] = struct{}{}
+
+	if got, want := idx.Providers(scan), []string{testkit.Glibc, "lowdown3", "private"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
 func TestSonameBase(t *testing.T) {
 	t.Parallel()
 
@@ -52,7 +75,7 @@ func TestSonameBase(t *testing.T) {
 		wantVersion string
 		wantOK      bool
 	}{
-		{soLowdown3, "liblowdown.so", "3", true},
+		{soLowdown3, baseLowdown, "3", true},
 		{"libjxl.so.0.11", "libjxl.so", "0.11", true},
 		{"libnixutil.so.2.35.1", soNixUtil, "2.35.1", true},
 		{soLdLinux, baseLdLinux, "2", true},
@@ -74,10 +97,10 @@ func TestSonameBase(t *testing.T) {
 // with a file-list part for what ships without a soname provides entry.
 func testProvided() providedSonames {
 	provided := providedSonames{
-		{Base: "liblowdown.so", Bits: 64}: {"4": "lowdown"},
-		{Base: "libjxl.so", Bits: 64}:     {"0.12": "libjxl"},
-		{Base: "libc.so", Bits: 64}:       {"6": testkit.Glibc},
-		{Base: "libz.so", Bits: 32}:       {"1": pkgLib32Zlib},
+		{Base: baseLowdown, Bits: 64}: {"4": "lowdown"},
+		{Base: "libjxl.so", Bits: 64}: {"0.12": "libjxl"},
+		{Base: baseLibc, Bits: 64}:    {"6": testkit.Glibc},
+		{Base: "libz.so", Bits: 32}:   {"1": pkgLib32Zlib},
 		// parallel-installed versions of the same base
 		{Base: "libLLVM.so", Bits: 64}: {"22.1": "llvm-libs"},
 	}
@@ -288,8 +311,8 @@ func TestSonamePrefixRule(t *testing.T) {
 func testIndexes() (complete, incomplete Index) {
 	provides := func() providedSonames {
 		return providedSonames{
-			{Base: "liblowdown.so", Bits: 64}: {"4": "lowdown"},
-			{Base: "libfile.so", Bits: 64}:    {"2": "other-lib"},
+			{Base: baseLowdown, Bits: 64}:  {"4": "lowdown"},
+			{Base: "libfile.so", Bits: 64}: {"2": "other-lib"},
 		}
 	}
 	incomplete = Index{provided: provides()}

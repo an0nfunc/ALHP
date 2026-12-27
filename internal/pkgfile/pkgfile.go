@@ -109,8 +109,11 @@ func (pkg Package) Arch() *string {
 // PkginfoName is the pacman metadata member carrying pkgbase.
 const PkginfoName = ".PKGINFO"
 
-// maxPkginfoMembers caps how far into an archive we look for .PKGINFO. makepkg
-// writes it third, after .BUILDINFO and .MTREE, so anything beyond the first
+// buildinfoName is the member that records what the package was built with.
+const buildinfoName = ".BUILDINFO"
+
+// maxPkginfoMembers caps how far into an archive we look for metadata. makepkg
+// writes .PKGINFO third, after .BUILDINFO and .MTREE, so anything beyond the first
 // handful of members means the archive is not one of ours and we would otherwise
 // walk a whole package to find that out.
 const maxPkginfoMembers = 8
@@ -123,9 +126,11 @@ const maxPkginfoSize = 16 << 20
 // corrupt or foreign archive rather than a package we could guess a base for.
 var errNoPkgbase = errors.New("no pkgbase in " + PkginfoName)
 
-// errNoPkginfo reports an archive with no .PKGINFO among its leading members,
+// errNoMember reports an archive without the metadata among its leading members,
 // which means a corrupt or foreign archive rather than a package of ours.
-var errNoPkginfo = errors.New("no " + PkginfoName + " in archive")
+var errNoMember = errors.New("not in archive")
+
+var errNoInstalled = errors.New("no installed packages in " + buildinfoName)
 
 // pkginfoKeys are the keys makepkg writes. An update of makepkg can bring another
 // one, so an unknown key is ErrNoVerdict and does not make a package bad.
@@ -140,9 +145,37 @@ var pkginfoKeys = []string{
 // an unreadable archive by the error. Several keys per call because the archive is
 // decompressed to read them and doing that once per key is the whole cost.
 func (pkg Package) PkginfoValues(keys ...string) (map[string][]string, error) {
+	return pkg.memberValues(PkginfoName, keys...)
+}
+
+// Installed reads which packages were installed in the chroot pkg was built in, by
+// name with their version.
+func (pkg Package) Installed() (map[string]string, error) {
+	const key = "installed"
+	values, err := pkg.memberValues(buildinfoName, key)
+	if err != nil {
+		return nil, err
+	}
+	if len(values[key]) == 0 {
+		return nil, fmt.Errorf("%s: %w", string(pkg), errNoInstalled)
+	}
+	installed := make(map[string]string, len(values[key]))
+	for _, value := range values[key] {
+		// <name>-<pkgver>-<pkgrel>-<arch>, like a file name
+		name := Package(value).Name()
+		if name == "" {
+			return nil, fmt.Errorf("%s: malformed package %q in %s", string(pkg), value, buildinfoName)
+		}
+		installed[name] = Package(value).Version()
+	}
+	return installed, nil
+}
+
+// memberValues is PkginfoValues for the metadata member called name.
+func (pkg Package) memberValues(name string, keys ...string) (map[string][]string, error) {
 	values := make(map[string][]string, len(keys))
-	err := pkg.readPkginfo(func(r io.Reader) error {
-		// .PKGINFO is a handful of "key = value" lines; bufio.Scanner's default
+	err := pkg.readMember(name, func(r io.Reader) error {
+		// a handful of "key = value" lines; bufio.Scanner's default
 		// 64KB line cap is well above anything makepkg writes.
 		scanner := bufio.NewScanner(r)
 		for scanner.Scan() {
@@ -166,7 +199,7 @@ func (pkg Package) PkginfoValues(keys ...string) (map[string][]string, error) {
 // a variable of its own for any key, so it could read another package than we do.
 func (pkg Package) StrictPkginfo() (map[string][]string, error) {
 	values := make(map[string][]string, len(pkginfoKeys))
-	err := pkg.readPkginfo(func(r io.Reader) error {
+	err := pkg.readMember(PkginfoName, func(r io.Reader) error {
 		content, err := io.ReadAll(io.LimitReader(r, maxPkginfoSize+1))
 		if err != nil {
 			return err
@@ -195,12 +228,12 @@ func (pkg Package) StrictPkginfo() (map[string][]string, error) {
 	return values, nil
 }
 
-// readPkginfo calls read with the content of the package's .PKGINFO.
+// readMember calls read with the content of the package's metadata member name.
 //
-// The bounded walk is the point: an archive whose .PKGINFO is not in the first
+// The bounded walk is the point: an archive whose metadata is not in the first
 // few members is not one of ours, and scanning on would decompress a whole
 // package to learn that.
-func (pkg Package) readPkginfo(read func(r io.Reader) error) error {
+func (pkg Package) readMember(name string, read func(r io.Reader) error) error {
 	file := string(pkg)
 	f, err := os.Open(file)
 	if err != nil {
@@ -225,21 +258,21 @@ func (pkg Package) readPkginfo(read func(r io.Reader) error) error {
 		if err != nil {
 			return fmt.Errorf("error reading %s: %w", file, err)
 		}
-		if hdr.Name != PkginfoName {
+		if hdr.Name != name {
 			// bsdtar gives repo-add these for .PKGINFO as well
-			if name := path.Clean(hdr.Name); name == PkginfoName || strings.HasPrefix(name, PkginfoName+"/") {
+			if clean := path.Clean(hdr.Name); clean == name || strings.HasPrefix(clean, name+"/") {
 				return fmt.Errorf("%s: unexpected member %q", file, hdr.Name)
 			}
 			continue
 		}
 
 		if err := read(tr); err != nil {
-			return fmt.Errorf("error reading %s from %s: %w", PkginfoName, file, err)
+			return fmt.Errorf("error reading %s from %s: %w", name, file, err)
 		}
 		return nil
 	}
 
-	return fmt.Errorf("%s: %w", file, errNoPkginfo)
+	return fmt.Errorf("%s: %s %w", file, name, errNoMember)
 }
 
 // Pkgbase reads pkgbase out of the package's .PKGINFO. Unlike Name(), which is

@@ -182,7 +182,7 @@ func TestCollectFileSonames(t *testing.T) {
 		{Base: "libcmark-gfm.so", Bits: 64}: {"0.29.0.gfm.13": pkgCmarkGfm},
 		{Base: "libz.so", Bits: 32}:         {"1": pkgLib32Zlib, "1.3.1": pkgLib32Zlib},
 		{Base: "libzstd.so", Bits: 64}:      {"1": pkgZstd, "1.5.6": pkgZstd},
-		{Base: "libc.so", Bits: 64}:         {"6": testkit.Glibc},
+		{Base: baseLibc, Bits: 64}:          {"6": testkit.Glibc},
 		{Base: baseLdLinux, Bits: 64}:       {"2": testkit.Glibc},
 	}
 	if !maps.EqualFunc(files, want, maps.Equal) {
@@ -193,7 +193,7 @@ func TestCollectFileSonames(t *testing.T) {
 		pkgCmarkGfm:   {{Base: "libcmark-gfm.so", Bits: 64}},
 		pkgLib32Zlib:  {{Base: "libz.so", Bits: 32}},
 		pkgZstd:       {{Base: "libzstd.so", Bits: 64}},
-		testkit.Glibc: {{Base: baseLdLinux, Bits: 64}, {Base: "libc.so", Bits: 64}},
+		testkit.Glibc: {{Base: baseLdLinux, Bits: 64}, {Base: baseLibc, Bits: 64}},
 	}
 	if !maps.EqualFunc(byPkg, wantByPkg, slices.Equal) {
 		t.Errorf("filesByPkg = %v, want %v", byPkg, wantByPkg)

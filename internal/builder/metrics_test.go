@@ -17,7 +17,7 @@ func TestInitPrebuildSeries(t *testing.T) {
 		levels                    []*level
 		wantPromoted, wantDropped int
 	}{
-		{"two levels", []*level{{name: levelTesting}, {name: levelStaging}}, 2, 8},
+		{"two levels", []*level{{name: levelTesting}, {name: levelStaging}}, 2, 10},
 		{"no levels", nil, 0, 0},
 	}
 	for _, tt := range tests {
