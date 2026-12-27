@@ -57,7 +57,7 @@ type heldJudgement struct {
 	// <dep> <version> of a dependency the build was made with that stable does not
 	// have yet
 	newer string
-	// signatures or package metadata could not be checked
+	// the files could not be checked, which says nothing about them
 	checkErr error
 }
 
@@ -65,6 +65,8 @@ type heldJudgement struct {
 // reason. A mirror that is behind is waited for, never taken for a mismatch.
 func (j *heldJudgement) outcome() (what heldOutcome, reason string) {
 	switch {
+	case j.checkErr != nil:
+		return heldWait, "waiting for a check of its files"
 	case !j.filesOK, !j.numberClear:
 		return heldDrop, dropReasonUnusable
 	case j.syncErr != nil:
@@ -75,8 +77,6 @@ func (j *heldJudgement) outcome() (what heldOutcome, reason string) {
 		return heldDrop, dropReasonSoname
 	case j.newer != "":
 		return heldDrop, dropReasonDependency
-	case j.checkErr != nil:
-		return heldWait, "waiting for the signature check"
 	default:
 		return heldPromote, ""
 	}
@@ -251,6 +251,11 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 		return err == nil && isDebug
 	})
 	deps, err := heldDepends(runtime)
+	if ioFault(err) {
+		log.Errorf("[PB] %s->%s cannot read the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+		j.checkErr = err
+		return j, nil, false
+	}
 	j.filesOK = err == nil && heldComplete(own, sigs, held.row.Packages)
 	_, j.numberClear = takeoverCounter(buildCounter{base: pkg.DBPackage.MaxVersionBase, no: pkg.DBPackage.BuildNo},
 		buildCounter{base: held.row.MaxVersionBase, no: held.row.BuildNo})
@@ -275,6 +280,11 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 	}
 
 	scan, err := soname.ScanPackages(runtime)
+	if ioFault(err) {
+		log.Errorf("[PB] %s->%s cannot read the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+		j.checkErr = err
+		return j, nil, false
+	}
 	if err != nil {
 		j.filesOK = false
 		return j, nil, false
@@ -291,7 +301,7 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 		return j, nil, false
 	}
 
-	installed, err := pkgfile.Package(runtime[0]).Installed()
+	installed, err := pkgfile.Package(own[0]).Installed()
 	if ioFault(err) {
 		log.Errorf("[PB] %s->%s cannot check the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
 		j.checkErr = err

@@ -60,7 +60,7 @@ func TestHeldOutcome(t *testing.T) {
 		{"soname mismatch", heldJudgement{filesOK: true, numberClear: true, stale: mismatch}, heldDrop, dropReasonSoname},
 		{"built with a newer dependency", heldJudgement{filesOK: true, numberClear: true, newer: "glibc 2-1"}, heldDrop, dropReasonDependency},
 		{"signatures not checked", heldJudgement{filesOK: true, numberClear: true, checkErr: errors.New("no gpg")}, heldWait,
-			"waiting for the signature check"},
+			"waiting for a check of its files"},
 		{"promote", heldJudgement{filesOK: true, numberClear: true}, heldPromote, ""},
 		{"files missing and mirror behind", heldJudgement{numberClear: true, depBehind: "libfoo==2-1"}, heldDrop, dropReasonUnusable},
 		{"mirror behind and soname mismatch", heldJudgement{filesOK: true, numberClear: true, depBehind: "libfoo==2-1", stale: mismatch},
@@ -429,6 +429,10 @@ func TestJudgeHeldChecksFiles(t *testing.T) { //nolint:paralleltest
 		{name: "invalid signature on the debug package", version: testkit.VersionNew, pkgbase: heldBase, harm: breakSignature, want: heldDrop},
 		{name: "other pkgbase", version: testkit.VersionNew, pkgbase: "bar", want: heldDrop},
 		{name: "other version", version: "1.0-2.2", pkgbase: heldBase, want: heldDrop},
+		{name: "package not readable", version: testkit.VersionNew, pkgbase: heldBase, harm: func(t *testing.T, path string) {
+			t.Helper()
+			unreadable(t, filepath.Join(filepath.Dir(path), heldFile))
+		}, want: heldWait},
 		{name: "gpg not able to run", version: testkit.VersionNew, pkgbase: heldBase, harm: breakGPG, want: heldWait},
 	}
 	for _, tt := range tests { //nolint:paralleltest
