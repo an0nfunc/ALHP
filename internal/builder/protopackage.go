@@ -192,6 +192,8 @@ func (p *ProtoPackage) runtimePkgFiles() []string {
 	return files
 }
 
+// repoVersion is the newest version among the package's files in the repo. The one it
+// replaced stays there until paccache runs.
 func (p *ProtoPackage) repoVersion() (string, error) {
 	if err := p.findPkgFiles(); err != nil {
 		return "", err
@@ -201,8 +203,9 @@ func (p *ProtoPackage) repoVersion() (string, error) {
 		return "", errors.New("not found")
 	}
 
-	fNameSplit := strings.Split(p.PkgFiles[0], "-")
-	return fNameSplit[len(fNameSplit)-3] + "-" + fNameSplit[len(fNameSplit)-2], nil
+	return pkgfile.Package(slices.MaxFunc(p.PkgFiles, func(a, b string) int {
+		return alpm.VerCmp(pkgfile.Package(a).Version(), pkgfile.Package(b).Version())
+	})).Version(), nil
 }
 
 func (p *ProtoPackage) isPkgFailed() bool {
@@ -324,12 +327,14 @@ func (p *ProtoPackage) IsBuilt() (bool, error) {
 		return false, nil
 	}
 
-	matches, err := filepath.Glob(filepath.Join(p.level.targetDir(p.FullRepo), "*.pkg.tar.zst"))
+	files, err := packageFiles(p.level.targetDir(p.FullRepo))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-
-	return waitingMatches(matches, p.DBPackage.Packages), nil
+	return waitingMatches(files, p.DBPackage.Packages), nil
 }
 
 type MultipleStateFilesError struct {

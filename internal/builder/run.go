@@ -324,7 +324,7 @@ func requeueUnstaged(ctx context.Context) error {
 		if err := row.Update().SetStatus(dbpackage.StatusQueued).ClearTagRev().Exec(ctx); err != nil {
 			return err
 		}
-		log.Infof("[SEED] requeued %s-%s->%s, its build was never staged", row.Repository, row.March, row.Pkgbase)
+		log.Infof("[SEED] requeued %s-%s->%s, nothing of its build is staged", row.Repository, row.March, row.Pkgbase)
 	}
 	return nil
 }

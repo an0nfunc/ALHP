@@ -76,6 +76,8 @@ func TestQueueEntry(t *testing.T) { //nolint:paralleltest
 		pacsift string
 		// stale: the .SRCINFO is at another version
 		stale bool
+		// blind: the staging directory can't be read
+		blind bool
 		// published is the version of the file in the repo, "" for none
 		published string
 		queued    bool
@@ -90,12 +92,16 @@ func TestQueueEntry(t *testing.T) { //nolint:paralleltest
 		{name: ".SRCINFO at another version", rows: []*ent.DBPackage{row}, stale: true, queued: true},
 		{name: "not in Arch", pacsift: "exit 0", unresolved: 1},
 		{name: "unable to tell", pacsift: "exit 1"},
+		{name: "unable to tell what is staged", rows: []*ent.DBPackage{row}, blind: true},
 		{name: "row lost, not published", pacsift: found, queued: true, srcinfo: true},
 		{name: "row lost, published", pacsift: found, published: testkit.VersionOld, latest: true},
 	}
 	for _, tt := range tests { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
-			_, repoDir, _ := withPublishDirs(t)
+			waiting, repoDir, _ := withPublishDirs(t)
+			if tt.blind {
+				noDirectory(t, waiting)
+			}
 			b := withRepoManager(t)
 			b.metrics.queueSize = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "queue", Help: "queue"}, []string{labelRepository, "status"})
 			withSyncDB(t, map[string]string{testkit.Pkgbase: ""})

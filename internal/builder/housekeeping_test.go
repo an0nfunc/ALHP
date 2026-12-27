@@ -177,10 +177,10 @@ func TestSigRecheckKeepsStagedBuild(t *testing.T) { //nolint:paralleltest
 			waiting, _, _ := withPublishDirs(t)
 			row := &ent.DBPackage{ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase}, Status: tt.status}
 			fake, b := withFakeDB(t, row), withRepoManager(t)
+			if err := os.MkdirAll(waiting, 0o755); err != nil {
+				t.Fatal(err)
+			}
 			if tt.staged {
-				if err := os.MkdirAll(waiting, 0o755); err != nil {
-					t.Fatal(err)
-				}
 				testkit.StagedPackage(t, waiting, "foo-1.0-1.2-x86_64.pkg.tar.zst", testkit.Pkgbase)
 			}
 			sigs := newSigRecheck()

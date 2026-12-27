@@ -1,7 +1,9 @@
 package builder
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"somegit.dev/ALHP/ALHP.GO/ent"
@@ -105,6 +107,18 @@ func TestNetworkIsolationDefaultsOn(t *testing.T) { //nolint:paralleltest
 	}
 }
 
+// noDirectory puts a file in the place of dir, so that reading it fails.
+func noDirectory(t *testing.T, dir string) {
+	t.Helper()
+
+	if err := errors.Join(os.RemoveAll(dir), os.MkdirAll(filepath.Dir(dir), 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // not parallel: conf and db are shared
 func TestRequeueUnstaged(t *testing.T) { //nolint:paralleltest
 	const file = "foo-1.0-1.1-x86_64.pkg.tar.zst"
@@ -112,14 +126,21 @@ func TestRequeueUnstaged(t *testing.T) { //nolint:paralleltest
 		name   string
 		status dbpackage.Status
 		staged string
-		// unreadable: nobody can tell what is staged
-		unreadable bool
-		want       bool
+		// harm changes the staging directory
+		harm func(t *testing.T, waiting string)
+		want bool
 	}{
 		{name: "nothing staged", status: dbpackage.StatusBuilt, want: true},
 		{name: "staged", status: dbpackage.StatusBuilt, staged: file},
 		{name: "another package staged", status: dbpackage.StatusBuilt, staged: testkit.OtherFile, want: true},
-		{name: "staging directory unreadable", status: dbpackage.StatusBuilt, staged: file, unreadable: true},
+		// nobody can tell what is staged
+		{name: "staging directory unreadable", status: dbpackage.StatusBuilt, staged: file, harm: noDirectory},
+		{name: "staging directory missing", status: dbpackage.StatusBuilt, harm: func(t *testing.T, waiting string) {
+			t.Helper()
+			if err := os.Remove(waiting); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{name: "published", status: dbpackage.StatusLatest},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -128,19 +149,14 @@ func TestRequeueUnstaged(t *testing.T) { //nolint:paralleltest
 				ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase}, Repository: testkit.RepoExtra, March: testkit.MarchV3,
 				Status: tt.status,
 			})
+			if err := os.MkdirAll(waiting, 0o755); err != nil {
+				t.Fatal(err)
+			}
 			if tt.staged != "" {
-				if err := os.MkdirAll(waiting, 0o755); err != nil {
-					t.Fatal(err)
-				}
 				testkit.StagedPackage(t, waiting, tt.staged, testkit.Pkgbase)
 			}
-			if tt.unreadable {
-				if err := os.RemoveAll(waiting); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(waiting, nil, 0o600); err != nil {
-					t.Fatal(err)
-				}
+			if tt.harm != nil {
+				tt.harm(t, waiting)
 			}
 
 			if err := requeueUnstaged(t.Context()); err != nil {
@@ -156,6 +172,8 @@ func TestRequeueUnstaged(t *testing.T) { //nolint:paralleltest
 // A process can also be killed after its build was published and before the row says
 // latest. Queued again, such a row must not be built a second time.
 //
+// The version it replaced is often still there, since paccache runs last.
+//
 // not parallel: conf and db are shared
 func TestPublishedBuildQueuedAgain(t *testing.T) { //nolint:paralleltest
 	for published, want := range map[string]bool{testkit.VersionNew: false, testkit.VersionOld: true} {
@@ -164,7 +182,9 @@ func TestPublishedBuildQueuedAgain(t *testing.T) { //nolint:paralleltest
 			ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase}, Repository: testkit.RepoExtra, March: testkit.MarchV3,
 			Status: dbpackage.StatusQueued,
 		})
-		testkit.StagedPackage(t, repoDir, "foo-"+published+"-x86_64.pkg.tar.zst", testkit.Pkgbase)
+		for _, version := range []string{published, "0.9-1.1"} {
+			testkit.StagedPackage(t, repoDir, "foo-"+version+"-x86_64.pkg.tar.zst", testkit.Pkgbase)
+		}
 		p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Arch: conf.Arch, FullRepo: publishRepo, Version: testkit.VersionTarget,
 			DBPackage: dbRow(t, 1), State: &upstream.StateInfo{TagRev: testkit.Rev}}
 

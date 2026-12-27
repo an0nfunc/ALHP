@@ -27,21 +27,31 @@ func waitingMatches(files, packages []string) bool {
 	return false
 }
 
-// hasWaitingArtifacts reports whether the waiting dir still holds a build for this
-// row, which means movePackagesLive has yet to publish it and it must be left alone.
-func hasWaitingArtifacts(fullRepo string, dbPkg *ent.DBPackage) bool {
-	// not filepath.Glob, which finds nothing in a directory it can't read
-	entries, err := os.ReadDir(filepath.Join(conf.Basedir.Work, waitingDir, fullRepo))
-	if err != nil && !os.IsNotExist(err) {
-		// an unreadable waiting dir is not evidence the build is gone
-		log.Warningf("[HK] unable to read %s for %s: %v", waitingDir, fullRepo, err)
-		return true
+// packageFiles lists the names of the package files in dir. Not with filepath.Glob,
+// which finds nothing in a directory it can't read.
+func packageFiles(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
 	}
 	var files []string
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".pkg.tar.zst") {
 			files = append(files, e.Name())
 		}
+	}
+	return files, nil
+}
+
+// hasWaitingArtifacts reports whether the waiting dir still holds a build for this
+// row, which means movePackagesLive has yet to publish it and it must be left alone.
+func hasWaitingArtifacts(fullRepo string, dbPkg *ent.DBPackage) bool {
+	files, err := packageFiles(filepath.Join(conf.Basedir.Work, waitingDir, fullRepo))
+	if err != nil {
+		// no evidence that the build is gone. Nor is a missing directory, since staging
+		// creates it and nothing removes it
+		log.Warningf("[HK] unable to read %s for %s: %v", waitingDir, fullRepo, err)
+		return true
 	}
 	return waitingMatches(files, dbPkg.Packages)
 }
