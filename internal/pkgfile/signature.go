@@ -163,8 +163,8 @@ func (pkg Package) HasValidSignature() (bool, error) {
 	return valid, nil
 }
 
-// ErrNoVerdict reports that gpg could not tell whether a signature is valid.
-var ErrNoVerdict = errors.New("gpg could not check it")
+// ErrNoVerdict reports a package whose check cannot tell whether it is good.
+var ErrNoVerdict = errors.New("not possible to check")
 
 // verdict reads gpg's status lines. The exit code is not used: gpg exits 2 for a
 // broken signature and for a full disk alike, and 0 for an expired key.

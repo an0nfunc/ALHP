@@ -325,7 +325,7 @@ func ioFault(err error) bool {
 
 // noVerdict reports whether err leaves open if the package is good.
 func noVerdict(err error) bool {
-	return ioFault(err) || errors.Is(err, pkgfile.ErrUnknownKey)
+	return ioFault(err) || errors.Is(err, pkgfile.ErrNoVerdict)
 }
 
 // nothingApplied is the applied channel of a call that queued nothing.
@@ -488,7 +488,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 
 // publishStaged puts the staged rows into repoDir and their debug packages into
 // debugDir, and returns what repo-add has to add. A refused row is discarded and
-// queued again. A row stays staged if gpg reached no verdict on it or one of its
+// queued again. A row stays staged if a check reached no verdict on it or one of its
 // packages was kept back. The first I/O error ends the publish. Published packages
 // are still staged then, since only the repo worker removes them, once it finds
 // them listed.

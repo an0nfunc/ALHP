@@ -127,11 +127,8 @@ var errNoPkgbase = errors.New("no pkgbase in " + PkginfoName)
 // which means a corrupt or foreign archive rather than a package of ours.
 var errNoPkginfo = errors.New("no " + PkginfoName + " in archive")
 
-// ErrUnknownKey reports a .PKGINFO key that is not in pkginfoKeys. An update of
-// makepkg can bring one, so it does not make a package bad.
-var ErrUnknownKey = errors.New("unknown key")
-
-// pkginfoKeys are the keys makepkg writes.
+// pkginfoKeys are the keys makepkg writes. An update of makepkg can bring another
+// one, so an unknown key is ErrNoVerdict and does not make a package bad.
 var pkginfoKeys = []string{
 	"pkgname", "pkgbase", "xdata", "pkgver", "pkgdesc", "url", "builddate", "packager", "size", "arch",
 	"license", "replaces", "group", "conflict", "provides", "backup",
@@ -186,7 +183,7 @@ func (pkg Package) StrictPkginfo() (map[string][]string, error) {
 				return fmt.Errorf("line %q is not a key and a value", line)
 			}
 			if !slices.Contains(pkginfoKeys, key) {
-				return fmt.Errorf("%w %q", ErrUnknownKey, key)
+				return fmt.Errorf("%w: unknown key %q", ErrNoVerdict, key)
 			}
 			values[key] = append(values[key], value)
 		}
