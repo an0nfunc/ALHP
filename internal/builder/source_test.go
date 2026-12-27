@@ -204,8 +204,18 @@ func TestUnreleased(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			pkgbuild := filepath.Join(t.TempDir(), "PKGBUILD")
-			if err := os.WriteFile(pkgbuild, []byte(PkgbuildTestKernel), 0o600); err != nil {
+			dir := t.TempDir()
+			body := PkgbuildTestKernel
+			if tc.drift != "" {
+				// not to be run before the version is known to be released
+				body = "exit 1\n"
+				if err := os.WriteFile(filepath.Join(dir, ".SRCINFO"), []byte("pkgbase = linux\n"+
+					"\tpkgver = 7.3.6.arch1\n\tpkgrel = 2\n\tarch = x86_64\n\npkgname = linux\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pkgbuild := filepath.Join(dir, "PKGBUILD")
+			if err := os.WriteFile(pkgbuild, []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			p := &ProtoPackage{Pkgbase: "linux", Pkgbuild: pkgbuild, DriftVersion: tc.drift}

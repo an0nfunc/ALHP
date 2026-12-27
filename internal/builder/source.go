@@ -300,16 +300,43 @@ func (p *ProtoPackage) srcinfoRef() string {
 
 // readVersion sets Version to what the checkout builds. genQueue's .SRCINFO was
 // fetched apart from the checkout, so a drift build, which no revision ties to
-// its tag, reads the version from the PKGBUILD again.
+// its tag, reads the one in the checkout. Its PKGBUILD must not run on the host
+// before the version is known to be released.
+//
+// A deadline or a shutdown says the host ran out of time, not that the package is
+// broken, and any error but ErrorNotEligible reaches the purge. Without this a slow
+// PKGBUILD deletes its own published build, which is the one thing the timeout must
+// not be able to cause. A drift build's tag is only derived from the mirror's
+// version, so what it holds says nothing about the published build either.
 func (p *ProtoPackage) readVersion(ctx context.Context) error {
+	var err error
 	if p.DriftVersion != "" {
-		p.Srcinfo = nil
+		p.Srcinfo, err = checkoutSrcinfo(filepath.Dir(p.Pkgbuild))
+	} else {
+		err = p.genSrcinfo(ctx)
 	}
-	if err := p.genSrcinfo(ctx); err != nil {
-		return err
+	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || p.DriftVersion != "" {
+			log.Warningf("[P] %s->%s stays queued, its version can't be read: %v", p.FullRepo, p.Pkgbase, err)
+			return fmt.Errorf("%w: error reading srcinfo: %w", ErrorNotEligible, err)
+		}
+		return fmt.Errorf("error generating srcinfo: %w", err)
 	}
+
 	p.Version = pkgver.Construct(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
 	return nil
+}
+
+// checkoutSrcinfo parses the .SRCINFO of the checkout in dir.
+func checkoutSrcinfo(dir string) (*srcinfo.Srcinfo, error) {
+	file := filepath.Join(dir, ".SRCINFO")
+	// a link could lead out of the checkout
+	if stat, err := os.Lstat(file); err != nil {
+		return nil, err
+	} else if !stat.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", file)
+	}
+	return srcinfo.ParseFile(file)
 }
 
 // unreleased reports whether a drift build's checkout has another version than

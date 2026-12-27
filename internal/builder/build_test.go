@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -523,34 +522,52 @@ func TestKillReasonCoversEveryCause(t *testing.T) {
 	}
 }
 
-// Any error other than ErrorNotEligible purges the published build. An unreadable
-// tag of a drift build must not.
-//
-// not parallel: withConf mutates the package-level conf
-func TestBuildVersionUnreadable(t *testing.T) { //nolint:paralleltest
+// Only a pinned build whose PKGBUILD can't be read may take the published build down.
+func TestReadVersionUnreadable(t *testing.T) {
+	t.Parallel()
 	needMakepkg(t)
-	// removes the tree as well, or build() would have sudo do it
-	shadowTool(t, "makepkg", `rm -r "$PWD"; exit 1`)
+
+	const good = "pkgbase = nettle\n\tpkgver = 1.0\n\tpkgrel = 1\n\tarch = any\n\npkgname = nettle\n"
 	for _, tt := range []struct {
 		name, drift string
+		srcinfo     string
+		link        bool
 		keeps       bool
 	}{
-		{name: "pinned build"},
-		{name: "drift build", drift: testkit.Tag, keeps: true},
+		{name: "pinned build", srcinfo: good},
+		{name: "drift build without .SRCINFO", drift: testkit.Tag, keeps: true},
+		{name: "drift build with a broken .SRCINFO", drift: testkit.Tag, srcinfo: "pkgver\n", keeps: true},
+		{name: "drift build with a linked .SRCINFO", drift: testkit.Tag, srcinfo: good, link: true, keeps: true},
 	} {
-		withConf(t)
-		conf.Basedir.Work = t.TempDir()
-		p := &ProtoPackage{
-			Pkgbase: testkit.Pkgbase, Version: testkit.Tag, DriftVersion: tt.drift, March: testkit.MarchV3,
-			State: &upstream.StateInfo{TagVer: testkit.Tag, TagRev: testkit.TagRev(t, testkit.Tag)},
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-		_, err := p.build(t.Context(), clonedBy(t, testkit.FakeClone(new(atomic.Int64))))
-		if err == nil || !strings.Contains(err.Error(), "srcinfo") {
-			t.Fatalf("%s: build() = %v, want an error reading the version", tt.name, err)
-		}
-		if got := errors.Is(err, ErrorNotEligible); got != tt.keeps {
-			t.Errorf("%s: %v keeps the published build: %t, want %t", tt.name, err, got, tt.keeps)
-		}
+			dir := t.TempDir()
+			info := filepath.Join(dir, ".SRCINFO")
+			if tt.link {
+				outside := filepath.Join(t.TempDir(), "srcinfo")
+				if err := os.Symlink(outside, info); err != nil {
+					t.Fatal(err)
+				}
+				info = outside
+			}
+			p := &ProtoPackage{Pkgbase: testkit.Pkgbase, DriftVersion: tt.drift, Pkgbuild: filepath.Join(dir, "PKGBUILD")}
+			for file, body := range map[string]string{p.Pkgbuild: "exit 1\n", info: tt.srcinfo} {
+				if body == "" {
+					continue
+				}
+				if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := p.readVersion(t.Context())
+			if err == nil {
+				t.Fatalf("read version %q", p.Version)
+			}
+			if got := errors.Is(err, ErrorNotEligible); got != tt.keeps {
+				t.Errorf("%v keeps the published build: %t, want %t", err, got, tt.keeps)
+			}
+		})
 	}
 }
