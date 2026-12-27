@@ -15,9 +15,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
+	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
 // inRepo is a package as a repository database lists it.
@@ -206,6 +208,32 @@ func TestAddStagedKeepsRowTogether(t *testing.T) { //nolint:paralleltest
 	}
 	if len(fake.updates) != 0 {
 		t.Errorf("changed the row: %v", fake.updates)
+	}
+}
+
+// The tag is that of the build, which the state may have moved past since.
+//
+// not parallel: conf, db, the keyring and PATH are shared
+func TestAddStagedKeepsTag(t *testing.T) { //nolint:paralleltest
+	withSigningKey(t)
+	_, unlisted := withRepoTools(t)
+	testkit.NeedTools(t, "paccache")
+	shadowTool(t, "paccache", "exit 0")
+	fake := withFakeDB(t, &ent.DBPackage{ID: 1, Pkgbase: "bar", Packages: []string{"bar"}})
+	row, err := db.DBPackage.Get(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buildManager.addStaged(t.Context(), publishRepo, repoAddRequest{done: make(chan struct{}), pkgs: []*ProtoPackage{{
+		DBPackage: row, Version: "1.0-1.1", March: testkit.MarchV3, PkgFiles: []string{unlisted},
+		State: &upstream.StateInfo{TagRev: "newer"},
+	}}})
+	if got := fake.updated(string(dbpackage.StatusLatest), "1.0-1.1"); len(got) != 1 {
+		t.Errorf("not marked as published: %v", fake.updates)
+	}
+	if got := fake.updated(dbpackage.FieldTagRev); len(got) != 0 {
+		t.Errorf("changed the tag: %v", got)
 	}
 }
 

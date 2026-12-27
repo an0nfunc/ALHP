@@ -19,7 +19,6 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/releaseset"
 	"somegit.dev/ALHP/ALHP.GO/internal/repodb"
-	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
 // publish moves the staged builds of every repo live and then applies the
@@ -173,7 +172,6 @@ func removeParts(dir string) error {
 // all.
 type stagedRow struct {
 	dbPkg *ent.DBPackage
-	state *upstream.StateInfo
 	files []string
 	// refusal is why nothing of it may be published, "" for none
 	refusal string
@@ -521,7 +519,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			}
 		}
 
-		state, err := readState(dbPkg.Repository.String()+"-"+conf.Arch, dbPkg.Pkgbase)
+		_, err = readState(dbPkg.Repository.String()+"-"+conf.Arch, dbPkg.Pkgbase)
 		if err != nil {
 			if stateDisposition(err) == dispDelete {
 				log.Warningf("[MOVE] state not found for %s->%s, dropping package: %v", fullRepo, dbPkg.Pkgbase, err)
@@ -534,7 +532,7 @@ func movePackagesLive(ctx context.Context, fullRepo string) (applied <-chan stru
 			continue
 		}
 
-		staged.add(dbPkg, file).state = state
+		staged.add(dbPkg, file)
 	}
 
 	toAdd, debugPkgs, err := publishStaged(ctx, fullRepo, staged, repoDir, debugDir)
@@ -602,7 +600,6 @@ func publishStaged(ctx context.Context, fullRepo string, staged *stagedRows, rep
 				PkgFiles:   []string{filepath.Join(repoDir, filepath.Base(file))},
 				Version:    pkgfile.Package(file).Version(),
 				March:      march,
-				State:      row.state,
 				stagedFile: file,
 			})
 		}

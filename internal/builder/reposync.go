@@ -653,11 +653,12 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 			continue
 		}
 
+		// without the tag: the state may have moved on since the build, which stored
+		// its own, and the newer version would then never be built
 		pkgUpd := pkg.DBPackage.Update().
 			SetStatus(dbpackage.StatusLatest).
 			ClearSkipReason().
-			SetRepoVersion(pkg.Version).
-			SetTagRev(pkg.State.TagRev)
+			SetRepoVersion(pkg.Version)
 
 		// makepkg names the debug package after the pkgbase, not a pkgname
 		if _, err := os.Stat(filepath.Join(conf.Basedir.Debug, pkg.March,
