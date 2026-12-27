@@ -295,7 +295,15 @@ func (u *Client) FetchSrcinfo(ctx context.Context, pkgbase, ref string) (*srcinf
 		return nil, fmt.Errorf("%w: %w", ErrSourceUnavailable, err)
 	}
 
-	return srcinfo.Parse(body)
+	info, err := srcinfo.Parse(body)
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckSrcinfo(info, pkgbase); err != nil {
+		return nil, err
+	}
+
+	return info, nil
 }
 
 func (u *Client) getSrcinfo(ctx context.Context, pkgbase, ref string) (string, error) {

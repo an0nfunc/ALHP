@@ -7,10 +7,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/Morganamilo/go-srcinfo"
 )
 
-// ErrInvalidMeta marks upstream metadata rejected by CheckMetaName. Callers
-// must map it to ErrorNotEligible: a malformed new version says nothing about
+// ErrInvalidMeta marks upstream metadata rejected by CheckMetaName or CheckSrcinfo.
+// Callers must map it to ErrorNotEligible: a malformed new version says nothing about
 // the package already published, and any other error purges that build.
 var ErrInvalidMeta = errors.New("invalid package metadata")
 
@@ -77,9 +79,28 @@ func CheckMetaName(kind, value string) error {
 		return fmt.Errorf("refusing %s %q: contains characters outside [A-Za-z0-9._+:~@-]: %w",
 			kind, value, ErrInvalidMeta)
 	}
-	// "." and ".." would escape or alias the directory they name
-	if strings.Trim(value, ".") == "" {
-		return fmt.Errorf("refusing %s %q: %w", kind, value, ErrInvalidMeta)
+	// a tool would read a leading "-" as an option, "." and ".." name another
+	// directory, and Arch uses neither as the first character
+	if value[0] == '-' || value[0] == '.' {
+		return fmt.Errorf("refusing %s %q: starts with %q: %w", kind, value, value[:1], ErrInvalidMeta)
+	}
+
+	return nil
+}
+
+// CheckSrcinfo refuses a .SRCINFO that is not about pkgbase or has a pkgname that
+// must not reach a path or a command.
+func CheckSrcinfo(info *srcinfo.Srcinfo, pkgbase string) error {
+	if info.Pkgbase != pkgbase {
+		return fmt.Errorf(".SRCINFO is about pkgbase %q, expected %s: %w", info.Pkgbase, pkgbase, ErrInvalidMeta)
+	}
+	if len(info.Packages) == 0 {
+		return fmt.Errorf(".SRCINFO of %s has no package: %w", pkgbase, ErrInvalidMeta)
+	}
+	for i := range info.Packages {
+		if err := CheckMetaName("pkgname", info.Packages[i].Pkgname); err != nil {
+			return err
+		}
 	}
 
 	return nil

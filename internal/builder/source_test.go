@@ -237,6 +237,57 @@ func TestUnreleased(t *testing.T) {
 	}
 }
 
+// TestReadVersionChecksSrcinfo covers a .SRCINFO that must not be worked with: the
+// published build stays, whatever tag the sources are from.
+func TestReadVersionChecksSrcinfo(t *testing.T) {
+	t.Parallel()
+
+	const head = "\tpkgver = 1.0\n\tpkgrel = 1\n\tarch = x86_64\n\n"
+	for name, body := range map[string]string{
+		"another pkgbase":   "pkgbase = bar\n" + head + "pkgname = foo\n",
+		"option as pkgname": "pkgbase = foo\n" + head + "pkgname = --root=x\n",
+	} {
+		for _, drift := range []string{"", "1.0-1"} {
+			t.Run(name+" "+drift, func(t *testing.T) {
+				t.Parallel()
+
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, ".SRCINFO"), []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Pkgbuild: filepath.Join(dir, "PKGBUILD"), DriftVersion: drift}
+				if drift == "" {
+					// a pinned build goes on with the one it was queued with
+					info, err := srcinfo.Parse(body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					p.Srcinfo = info
+				}
+
+				if err := p.readVersion(t.Context()); !errors.Is(err, ErrorNotEligible) || !errors.Is(err, upstream.ErrInvalidMeta) {
+					t.Errorf("readVersion = %v, want ErrorNotEligible and ErrInvalidMeta", err)
+				}
+			})
+		}
+	}
+}
+
+func TestTakeSrcinfo(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		version string
+		want    bool
+	}{{"1:1.0-2", true}, {"1:1.0-3", false}, {"1.0-2", false}} {
+		p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Version: tt.version}
+		p.takeSrcinfo(&srcinfo.Srcinfo{PackageBase: srcinfo.PackageBase{Pkgver: "1.0", Pkgrel: "2", Epoch: "1"}})
+		if got := p.Srcinfo != nil; got != tt.want {
+			t.Errorf("building %s: kept a .SRCINFO at 1:1.0-2 = %t, want %t", tt.version, got, tt.want)
+		}
+	}
+}
+
 func TestIncreasePkgRel(t *testing.T) { //nolint:paralleltest
 	pkgbuild, err := os.CreateTemp(t.TempDir(), "")
 	if err != nil {
@@ -438,6 +489,43 @@ func TestImportKeysWithoutValidPGPKeys(t *testing.T) { //nolint:paralleltest
 
 	if recorded, err := os.ReadFile(calls); err == nil {
 		t.Errorf("a package declaring no keys still queried a keyserver: %s", recorded)
+	}
+}
+
+// not parallel: gpgStub sets PATH
+func TestImportKeysRefusesShortKeys(t *testing.T) { //nolint:paralleltest
+	const v5 = mozillaPrimary + "14F26682D0916CDD81E37B6D"
+	refused := []string{"98F0353", "61B7B526D98F0353", "alice@archlinux.org", "--with-colons", mozillaPrimary + "0"}
+
+	calls := gpgStub(t, true)
+	p := &ProtoPackage{Srcinfo: &srcinfo.Srcinfo{
+		PackageBase: srcinfo.PackageBase{ValidPGPKeys: append([]string{mozillaPrimary, v5}, refused...)},
+	}}
+	err := p.importKeys(t.Context())
+	recorded, readErr := os.ReadFile(calls)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	for line := range strings.Lines(string(recorded)) {
+		if !strings.HasSuffix(line, " -- "+mozillaPrimary+" "+v5+"\n") {
+			t.Errorf("gpg was asked for more than the full fingerprints: %s", line)
+		}
+	}
+	for _, key := range refused {
+		if err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("importKeys() = %v, which does not name %q", err, key)
+		}
+	}
+
+	if err := os.Remove(calls); err != nil {
+		t.Fatal(err)
+	}
+	p.Srcinfo.ValidPGPKeys = refused
+	if err := p.importKeys(t.Context()); err == nil {
+		t.Error("importKeys() = nil with nothing but refused keys")
+	}
+	if _, err := os.Stat(calls); !os.IsNotExist(err) {
+		t.Errorf("gpg was called for refused keys only: %v", err)
 	}
 }
 

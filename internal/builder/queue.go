@@ -2,6 +2,7 @@ package builder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -228,7 +229,9 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream.Client, l *l
 		}
 		pkg.Version = pkg.SyncPkg.Version()
 	} else if srcInfo, err := up.FetchSrcinfo(ctx, pkg.DBPackage.Pkgbase, pkg.srcinfoRef()); err == nil {
-		pkg.Srcinfo = srcInfo
+		pkg.takeSrcinfo(srcInfo)
+	} else if errors.Is(err, upstream.ErrInvalidMeta) {
+		log.Warningf("[QG] %s->%s ignoring its .SRCINFO: %v", pkg.FullRepo, pkg.Pkgbase, err)
 	}
 
 	if !pkg.isEligible(ctx) {

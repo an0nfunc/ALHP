@@ -194,13 +194,18 @@ func (p *ProtoPackage) importKeys(ctx context.Context) error {
 		}
 	}
 
-	if len(p.Srcinfo.ValidPGPKeys) == 0 {
-		return nil
+	keys, refused := splitFingerprints(p.Srcinfo.ValidPGPKeys)
+	var refusal error
+	if len(refused) > 0 {
+		refusal = fmt.Errorf("not fetching keys %q, they are not full fingerprints", refused)
+	}
+	if len(keys) == 0 {
+		return refusal
 	}
 
 	var errs []error
 	for _, keyserver := range keyservers {
-		if err := recvKeys(ctx, keyserver, p.Srcinfo.ValidPGPKeys); err != nil {
+		if err := recvKeys(ctx, keyserver, keys); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", keyserver, err))
 		}
 	}
@@ -211,9 +216,9 @@ func (p *ProtoPackage) importKeys(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	absent := absentKeys(ctx, p.Srcinfo.ValidPGPKeys)
+	absent := absentKeys(ctx, keys)
 	if len(absent) == 0 {
-		return nil
+		return refusal
 	}
 
 	// gpg exits zero for a key it fetched but did not import, such as one a
@@ -221,8 +226,27 @@ func (p *ProtoPackage) importKeys(ctx context.Context) error {
 	// still absent
 	return errors.Join(
 		fmt.Errorf("keys %v absent after trying every keyserver", absent),
+		refusal,
 		errors.Join(errs...),
 	)
+}
+
+// reFingerprint matches a full OpenPGP fingerprint, of a v4 or a v5 key.
+var reFingerprint = regexp.MustCompile(`^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$`)
+
+// splitFingerprints separates the full fingerprints in keys from the rest. gpg also
+// takes key ids, which anyone can create another key for, and makepkg compares
+// validpgpkeys with full fingerprints only.
+func splitFingerprints(keys []string) (full, refused []string) {
+	for _, key := range keys {
+		if reFingerprint.MatchString(key) {
+			full = append(full, key)
+		} else {
+			refused = append(refused, key)
+		}
+	}
+
+	return full, refused
 }
 
 // recvKeysTimeout bounds one keyserver round. dirmngr does not fall back to
@@ -315,8 +339,11 @@ func (p *ProtoPackage) readVersion(ctx context.Context) error {
 	} else {
 		err = p.genSrcinfo(ctx)
 	}
+	if err == nil {
+		err = upstream.CheckSrcinfo(p.Srcinfo, p.Pkgbase)
+	}
 	if err != nil {
-		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || p.DriftVersion != "" {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, upstream.ErrInvalidMeta) || p.DriftVersion != "" {
 			log.Warningf("[P] %s->%s stays queued, its version can't be read: %v", p.FullRepo, p.Pkgbase, err)
 			return fmt.Errorf("%w: error reading srcinfo: %w", ErrorNotEligible, err)
 		}
@@ -325,6 +352,18 @@ func (p *ProtoPackage) readVersion(ctx context.Context) error {
 
 	p.Version = pkgver.Construct(p.Srcinfo.Pkgver, p.Srcinfo.Pkgrel, p.Srcinfo.Epoch)
 	return nil
+}
+
+// takeSrcinfo keeps a .SRCINFO fetched for the queue if it is about the version to
+// build. Packagers can forget to update it, and a build started with a stale one is
+// refused for its version, which withdraws the published package. Without one the
+// build reads the version from the checkout.
+func (p *ProtoPackage) takeSrcinfo(info *srcinfo.Srcinfo) {
+	if version := pkgver.Construct(info.Pkgver, info.Pkgrel, info.Epoch); version != p.Version {
+		log.Infof("[QG] %s->%s ignoring its .SRCINFO, which is at %s instead of %s", p.FullRepo, p.Pkgbase, version, p.Version)
+		return
+	}
+	p.Srcinfo = info
 }
 
 // checkoutSrcinfo parses the .SRCINFO of the checkout in dir.

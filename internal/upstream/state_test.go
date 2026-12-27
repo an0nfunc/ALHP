@@ -1,10 +1,12 @@
 package upstream
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/Morganamilo/go-srcinfo"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
@@ -38,6 +40,45 @@ func TestStateFileMeta(t *testing.T) {
 				t.Errorf("StateFileMeta() = %q, %v, %q", repo, subRepo, arch)
 			}
 		})
+	}
+}
+
+func TestCheckMetaName(t *testing.T) {
+	t.Parallel()
+
+	for _, value := range []string{"libsigc++", "gtk2+extra", "1:2.0~rc1-1.1", "_foo", "a.b-c"} {
+		if err := CheckMetaName("value", value); err != nil {
+			t.Errorf("CheckMetaName(%q) = %v", value, err)
+		}
+	}
+	for _, value := range []string{"", ".", "..", ".hidden", "-rf", "--sysroot=x", "a/b", "a b", "a\n"} {
+		if err := CheckMetaName("value", value); !errors.Is(err, ErrInvalidMeta) {
+			t.Errorf("CheckMetaName(%q) = %v, want ErrInvalidMeta", value, err)
+		}
+	}
+}
+
+func TestCheckSrcinfo(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name, pkgbase string
+		packages      []string
+		wantErr       bool
+	}{
+		{name: "split package", pkgbase: testkit.Pkgbase, packages: []string{testkit.Pkgbase, "foo-libs"}},
+		{name: "other pkgbase", pkgbase: "bar", packages: []string{testkit.Pkgbase}, wantErr: true},
+		{name: "no package", pkgbase: testkit.Pkgbase, wantErr: true},
+		{name: "path as pkgname", pkgbase: testkit.Pkgbase, packages: []string{testkit.Pkgbase, "../foo"}, wantErr: true},
+		{name: "option as pkgname", pkgbase: testkit.Pkgbase, packages: []string{"--root"}, wantErr: true},
+	} {
+		info := &srcinfo.Srcinfo{PackageBase: srcinfo.PackageBase{Pkgbase: tt.pkgbase}}
+		for _, name := range tt.packages {
+			info.Packages = append(info.Packages, srcinfo.Package{Pkgname: name})
+		}
+		if err := CheckSrcinfo(info, testkit.Pkgbase); errors.Is(err, ErrInvalidMeta) != tt.wantErr || (err != nil) != tt.wantErr {
+			t.Errorf("%s: CheckSrcinfo() = %v, want ErrInvalidMeta: %t", tt.name, err, tt.wantErr)
+		}
 	}
 }
 

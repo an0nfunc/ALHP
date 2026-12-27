@@ -155,6 +155,20 @@ func TestFetchSrcinfoRefusesInvalidMeta(t *testing.T) {
 	}
 }
 
+// The file served under a pkgbase's URL can be about another one.
+func TestFetchSrcinfoChecksContent(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(testSrcinfo))
+	}))
+	defer srv.Close()
+
+	if info, err := testUpstream(t, srv.URL, nil).FetchSrcinfo(t.Context(), testkit.Pkgbase, testkit.Tag); !errors.Is(err, ErrInvalidMeta) {
+		t.Errorf("FetchSrcinfo = %+v, %v, want ErrInvalidMeta", info, err)
+	}
+}
+
 func TestTreeClonesOncePerKey(t *testing.T) {
 	t.Parallel()
 
@@ -609,7 +623,7 @@ func TestFetchSrcinfoWaitsOutRateLimit(t *testing.T) {
 	srv, seen := rateLimitServer(t, 1, "1")
 	u := testUpstream(t, srv.URL, nil)
 
-	if _, err := u.FetchSrcinfo(t.Context(), testkit.Pkgbase, testkit.Tag); err != nil {
+	if _, err := u.FetchSrcinfo(t.Context(), "libsigc++", testkit.Tag); err != nil {
 		t.Fatalf("FetchSrcinfo = %v, want the retry after the wait to succeed", err)
 	}
 	if u.open.Load() {
