@@ -11,6 +11,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
@@ -187,8 +188,10 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 		splitDbg  = "foo-debug-1.0-1.1-x86_64.pkg.tar.zst"
 	)
 	rows := []*ent.DBPackage{
-		{ID: 1, Pkgbase: "nettle", Packages: []string{"nettle"}, Repository: testkit.RepoExtra, March: testkit.MarchV3},
-		{ID: 2, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase, "foo-libs"}, Repository: testkit.RepoExtra, March: testkit.MarchV3},
+		{ID: 1, Pkgbase: "nettle", Packages: []string{"nettle"}, Repository: testkit.RepoExtra, March: testkit.MarchV3,
+			Status: dbpackage.StatusBuilt, LastVersionBuild: testkit.VersionOld},
+		{ID: 2, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase, "foo-libs"}, Repository: testkit.RepoExtra, March: testkit.MarchV3,
+			Status: dbpackage.StatusBuilt, LastVersionBuild: testkit.VersionOld},
 	}
 	resign := func(t *testing.T, dir, file, pkginfo string) {
 		t.Helper()
@@ -203,6 +206,8 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 		name string
 		// harm changes the staged files of foo
 		harm func(t *testing.T, dir string)
+		// row changes the row of foo
+		row func(row *ent.DBPackage)
 		// refused: nothing of foo is published, and it is queued again
 		refused bool
 		// fault: the publish ends with an error and everything stays staged
@@ -210,7 +215,15 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 		// kept: foo stays staged, with its files counted by reason
 		kept map[string]int
 	}{
-		{name: "everything valid", harm: func(*testing.T, string) {}},
+		{name: "everything valid"},
+		{name: "row not built", row: func(row *ent.DBPackage) { row.Status = dbpackage.StatusFailed }, refused: true},
+		{name: "last build of another version", row: func(row *ent.DBPackage) { row.LastVersionBuild = "1.0-1.2" }, refused: true},
+		{name: "package of the row missing", row: func(row *ent.DBPackage) { row.Packages = append(row.Packages, "foo-docs") },
+			refused: true},
+		{name: "row not built and a package kept back", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			unreadable(t, filepath.Join(dir, splitLib))
+		}, row: func(row *ent.DBPackage) { row.Status = dbpackage.StatusFailed }, kept: map[string]int{keptReasonUnresolved: 3}},
 		{name: "invalid signature", harm: func(t *testing.T, dir string) {
 			t.Helper()
 			breakSignature(t, filepath.Join(dir, splitLib))
@@ -279,7 +292,12 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
 			waiting, repoDir, debugDir := withPublishDirs(t)
 			conf.March = []string{testkit.MarchV2, testkit.MarchV3}
-			fake, b := withFakeDB(t, rows...), withRepoManager(t)
+			foo := *rows[1]
+			foo.Packages = slices.Clone(foo.Packages)
+			if tt.row != nil {
+				tt.row(&foo)
+			}
+			fake, b := withFakeDB(t, rows[0], &foo), withRepoManager(t)
 			stateFile(t, "nettle")
 			stateFile(t, testkit.Pkgbase)
 			signedPackage(t, waiting, good, "nettle")
@@ -287,7 +305,9 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 			signedPackage(t, waiting, split, testkit.Pkgbase)
 			signedPackage(t, waiting, splitLib, testkit.Pkgbase)
 			signedPackage(t, waiting, splitDbg, testkit.Pkgbase, "xdata = pkgtype=debug")
-			tt.harm(t, waiting)
+			if tt.harm != nil {
+				tt.harm(t, waiting)
+			}
 			for _, leftover := range []string{good + partSuffix, "gone-1-1-any.pkg.tar.zst" + partSuffix + ".sig"} {
 				if err := os.WriteFile(filepath.Join(repoDir, leftover), []byte("cut off"), 0o600); err != nil {
 					t.Fatal(err)
@@ -431,7 +451,7 @@ func TestPublishFilesExisting(t *testing.T) { //nolint:paralleltest
 		file  = "foo-1.0-1.1-x86_64.pkg.tar.zst"
 		debug = "foo-debug-1.0-1.1-x86_64.pkg.tar.zst"
 	)
-	for _, tt := range []struct {
+	for _, tt := range []struct { //nolint:paralleltest
 		name, file string
 		// change turns the staged content into the published one
 		change  func(content []byte) []byte
@@ -441,7 +461,7 @@ func TestPublishFilesExisting(t *testing.T) { //nolint:paralleltest
 		{name: "other size", file: file, change: func(content []byte) []byte { return append(content, 0) }, refused: true},
 		{name: "same size", file: file, change: func(content []byte) []byte { content[len(content)-1] ^= 1; return content }, refused: true},
 		{name: "debug package", file: debug, change: func(content []byte) []byte { return append(content, 0) }},
-	} { //nolint:paralleltest
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			waiting, dir, debugDir := withPublishDirs(t)
 			if tt.file == debug {
@@ -489,7 +509,7 @@ func TestPublishFilesExistingUnreadable(t *testing.T) { //nolint:paralleltest
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, filepath.Base(staged)), content, 0o000); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, filepath.Base(staged)), content, 0o000); err != nil { //nolint:gosec
 		t.Fatal(err)
 	}
 

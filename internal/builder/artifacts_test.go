@@ -144,7 +144,7 @@ func TestCheckPkginfo(t *testing.T) { //nolint:paralleltest
 	}
 	exact := info(pkgfile.PkginfoName, good)
 
-	for _, tt := range []struct {
+	for _, tt := range []struct { //nolint:paralleltest
 		name    string
 		members []testkit.TarMember
 		ok      bool
@@ -170,7 +170,7 @@ func TestCheckPkginfo(t *testing.T) { //nolint:paralleltest
 		{name: "unknown key", open: true, members: []testkit.TarMember{info(pkgfile.PkginfoName, good+"pkgfile = other\n")}},
 		{name: "other spelling of the member first", members: []testkit.TarMember{info("./"+pkgfile.PkginfoName, good), exact}},
 		{name: "member below .PKGINFO first", members: []testkit.TarMember{info(pkgfile.PkginfoName+"/x", good), exact}},
-	} { //nolint:paralleltest
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), name+"-"+version+"-x86_64.pkg.tar.zst")
 			testkit.WriteTestPackage(t, path, tt.members)

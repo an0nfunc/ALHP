@@ -2,6 +2,7 @@ package builder
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -175,6 +176,25 @@ type stagedRow struct {
 	files []string
 	// refusal is why nothing of it may be published, "" for none
 	refusal string
+}
+
+// unvouched returns why the row does not vouch for the staged files, "" when it does.
+// The database is the only record of what was built, so files that are signed but
+// belong to no build of ours, or only a part of one, are not published. The debug
+// package is optional and enters no database, so it is not looked at.
+func (s *stagedRow) unvouched() string {
+	if s.dbPkg.Status != dbpackage.StatusBuilt {
+		return fmt.Sprintf("its row is %s, not built", s.dbPkg.Status)
+	}
+	for _, file := range s.files {
+		if version := pkgfile.Package(file).Version(); version != s.dbPkg.LastVersionBuild {
+			return fmt.Sprintf("%s is not of the last build, %s", filepath.Base(file), s.dbPkg.LastVersionBuild)
+		}
+	}
+	if missing := missingNames(s.files, s.dbPkg.Packages); len(missing) > 0 {
+		return "no package staged for " + strings.Join(missing, ", ")
+	}
+	return ""
 }
 
 // stagedRows collects the staged files by the row they belong to.
@@ -571,7 +591,7 @@ func publishStaged(ctx context.Context, fullRepo string, staged *stagedRows, rep
 			staged.kept[reason] += len(row.files) + len(debug)
 			continue
 		}
-		refusal := row.refusal
+		refusal := cmp.Or(row.refusal, row.unvouched())
 		if refusal == "" {
 			dests := destinations(row.files, repoDir)
 			maps.Copy(dests, destinations(debug, debugDir))

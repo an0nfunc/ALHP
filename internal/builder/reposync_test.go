@@ -182,7 +182,7 @@ func TestAddStagedKeepsRowTogether(t *testing.T) { //nolint:paralleltest
 	listed, _ := withRepoTools(t)
 	shadowTool(t, "repo-add", "exit 1")
 	repoDir, waiting := filepath.Dir(listed), filepath.Join(conf.Basedir.Work, waitingDir, publishRepo)
-	buildManager.metrics.publishFailed = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "failed", Help: "failed"},
+	buildManager.metrics.publishFailed = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "failed_total", Help: "failed"},
 		[]string{labelRepository})
 	row := &ent.DBPackage{ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase, lib}}
 	fake := withFakeDB(t, row)
@@ -190,7 +190,7 @@ func TestAddStagedKeepsRowTogether(t *testing.T) { //nolint:paralleltest
 	req.done = make(chan struct{})
 	for _, file := range []string{filepath.Base(listed), libFile} {
 		req.pkgs = append(req.pkgs, &ProtoPackage{
-			DBPackage: row, Version: "1.0-1.1", March: testkit.MarchV3, stagedFile: signedPackage(t, waiting, file, testkit.Pkgbase),
+			DBPackage: row, Version: testkit.VersionOld, March: testkit.MarchV3, stagedFile: signedPackage(t, waiting, file, testkit.Pkgbase),
 			PkgFiles: []string{filepath.Join(repoDir, file)},
 		})
 	}
@@ -219,17 +219,17 @@ func TestAddStagedKeepsTag(t *testing.T) { //nolint:paralleltest
 	_, unlisted := withRepoTools(t)
 	testkit.NeedTools(t, "paccache")
 	shadowTool(t, "paccache", "exit 0")
-	fake := withFakeDB(t, &ent.DBPackage{ID: 1, Pkgbase: "bar", Packages: []string{"bar"}})
+	fake := withFakeDB(t, &ent.DBPackage{ID: 1, Pkgbase: testkit.Consumer, Packages: []string{testkit.Consumer}})
 	row, err := db.DBPackage.Get(t.Context(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	buildManager.addStaged(t.Context(), publishRepo, repoAddRequest{done: make(chan struct{}), pkgs: []*ProtoPackage{{
-		DBPackage: row, Version: "1.0-1.1", March: testkit.MarchV3, PkgFiles: []string{unlisted},
+		DBPackage: row, Version: testkit.VersionOld, March: testkit.MarchV3, PkgFiles: []string{unlisted},
 		State: &upstream.StateInfo{TagRev: "newer"},
 	}}})
-	if got := fake.updated(string(dbpackage.StatusLatest), "1.0-1.1"); len(got) != 1 {
+	if got := fake.updated(string(dbpackage.StatusLatest), testkit.VersionOld); len(got) != 1 {
 		t.Errorf("not marked as published: %v", fake.updates)
 	}
 	if got := fake.updated(dbpackage.FieldTagRev); len(got) != 0 {

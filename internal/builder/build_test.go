@@ -332,7 +332,7 @@ func TestStageArtifacts(t *testing.T) {
 func TestStageBuild(t *testing.T) { //nolint:paralleltest
 	const file = "foo-1.0-1.1-x86_64.pkg.tar.zst"
 	withSigningKey(t)
-	for _, tt := range []struct {
+	for _, tt := range []struct { //nolint:paralleltest
 		name string
 		// fail is part of the update that fails
 		fail string
@@ -344,9 +344,9 @@ func TestStageBuild(t *testing.T) { //nolint:paralleltest
 	}{
 		{name: "staged", staged: true},
 		{name: "shutdown", stop: true, staged: true},
-		{name: "row not written", fail: "1.0-1.1"},
+		{name: "row not written", fail: verOldRel1Sub1},
 		{name: "not staged", blocked: true},
-	} { //nolint:paralleltest
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			waiting, _, _ := withPublishDirs(t)
 			withRepoManager(t)
@@ -370,7 +370,7 @@ func TestStageBuild(t *testing.T) { //nolint:paralleltest
 			testkit.WriteTestPackage(t, built, []testkit.TarMember{{Name: pkgfile.PkginfoName, Content: testkit.PkgInfo("foo", "foo")}})
 			p := &ProtoPackage{Pkgbase: testkit.Pkgbase, FullRepo: publishRepo, DBPackage: row, PkgFiles: []string{built}}
 
-			err = p.stageBuild(ctx, row.Update().SetStatus(dbpackage.StatusBuilt).SetLastVersionBuild("1.0-1.1").SetTagRev("tag"))
+			err = p.stageBuild(ctx, row.Update().SetStatus(dbpackage.StatusBuilt).SetLastVersionBuild(verOldRel1Sub1).SetTagRev("tag"))
 			if tt.staged != (err == nil) || err != nil && !errors.Is(err, ErrorNotEligible) {
 				t.Errorf("stageBuild() = %v, want staged %t", err, tt.staged)
 			}
@@ -383,7 +383,7 @@ func TestStageBuild(t *testing.T) { //nolint:paralleltest
 					t.Errorf("staged %v, want %v", got, want)
 				}
 			}
-			if got := len(fake.updated(string(dbpackage.StatusBuilt), "1.0-1.1")) == 1; got != (tt.fail == "") {
+			if got := len(fake.updated(string(dbpackage.StatusBuilt), verOldRel1Sub1)) == 1; got != (tt.fail == "") {
 				t.Errorf("row written: %t (%v)", got, fake.updates)
 			}
 			// with the tag of the state, the queue would pass over it
