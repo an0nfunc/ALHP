@@ -33,6 +33,9 @@ const (
 	// SkipReasonSonameMismatch prefixes the reason of a build we refused to
 	// publish because it links a soname the repos no longer carry.
 	SkipReasonSonameMismatch = "soname mismatch: "
+	// SkipReasonInvalidVersion marks a version we refuse to build. That says nothing
+	// about the published one, so housekeeping keeps it.
+	SkipReasonInvalidVersion = "invalid version"
 	// noSkipReason clears any skip reason when recording a failed build.
 	noSkipReason = ""
 	// SkipReasonUnreleased marks a drift build whose PKGBUILD has another version

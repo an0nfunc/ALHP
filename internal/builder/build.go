@@ -48,7 +48,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 			// Version from the sync database for drift builds
 			log.Warningf("[P] skipping %s->%s: %v", p.FullRepo, p.Pkgbase, err)
 			p.DBPackage = p.DBPackage.Update().SetStatus(dbpackage.StatusSkipped).
-				SetSkipReason("invalid version").SetTagRev(p.State.TagRev).SaveX(ctx)
+				SetSkipReason(SkipReasonInvalidVersion).SetTagRev(p.State.TagRev).SaveX(ctx)
 
 			return time.Since(start), ErrorNotEligible
 		case setupSourceDelayed:
@@ -85,7 +85,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 		// note genQueue's re-pick guard is skipped for drift builds.
 		log.Warningf("[P] skipping %s->%s: %v", p.FullRepo, p.Pkgbase, err)
 		p.DBPackage = p.DBPackage.Update().SetStatus(dbpackage.StatusSkipped).
-			SetSkipReason("invalid version").SetTagRev(p.State.TagRev).SaveX(ctx)
+			SetSkipReason(SkipReasonInvalidVersion).SetTagRev(p.State.TagRev).SaveX(ctx)
 
 		return time.Since(start), ErrorNotEligible
 	}

@@ -133,6 +133,15 @@ func TestHousekeepingRemovals(t *testing.T) { //nolint:paralleltest
 					t.Fatal(err)
 				}
 			}, deleted: []int{2}},
+		{name: "skipped", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
+			t.Helper()
+			fake.rows[1].Status, fake.rows[1].SkipReason = dbpackage.StatusSkipped, "memory limit exceeded"
+		}, purged: []string{bar}},
+		// says nothing about the version that is published
+		{name: "skipped because Arch's next version is invalid", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
+			t.Helper()
+			fake.rows[1].Status, fake.rows[1].SkipReason = dbpackage.StatusSkipped, SkipReasonInvalidVersion
+		}},
 		{name: "one without a state file", arch: all, state: []string{foo, baz}, purged: []string{bar}},
 		{name: "state checkout empty", arch: all},
 		{name: "state file unreadable", arch: all, state: states, harm: func(t *testing.T, _ *fakeDB, _ string) {

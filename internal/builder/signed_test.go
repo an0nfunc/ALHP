@@ -99,6 +99,7 @@ func (*fakeRows) Columns() ([]string, error) {
 	return []string{
 		dbpackage.FieldID, dbpackage.FieldPkgbase, dbpackage.FieldRepository, dbpackage.FieldMarch, dbpackage.FieldPackages,
 		dbpackage.FieldStatus, dbpackage.FieldLastVersionBuild, dbpackage.FieldLto, dbpackage.FieldRepoVersion, dbpackage.FieldLastVerified,
+		dbpackage.FieldSkipReason,
 	}, nil
 }
 
@@ -118,6 +119,7 @@ func (r *fakeRows) Scan(dest ...any) error {
 	for i, value := range []any{
 		int64(r.cur.ID), r.cur.Pkgbase, r.cur.Repository.String(), r.cur.March, packages,
 		string(r.cur.Status), r.cur.LastVersionBuild, string(r.cur.Lto), r.cur.RepoVersion, r.cur.LastVerified,
+		r.cur.SkipReason,
 	} {
 		if raw, ok := dest[i].(*[]byte); ok {
 			*raw = packages

@@ -429,7 +429,8 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 			if err != nil {
 				return err
 			}
-		case dbPkg.Status == dbpackage.StatusSkipped && dbPkg.RepoVersion != "" && !strings.HasPrefix(dbPkg.SkipReason, "delayed"):
+		case dbPkg.Status == dbpackage.StatusSkipped && dbPkg.RepoVersion != "" && !strings.HasPrefix(dbPkg.SkipReason, "delayed") &&
+			dbPkg.SkipReason != SkipReasonInvalidVersion:
 			log.Infof("[HK] delete skipped package %s->%s", fullRepo, dbPkg.Pkgbase)
 			pkg := &ProtoPackage{
 				FullRepo:  fullRepo,
@@ -506,8 +507,8 @@ func (s *sigRecheck) check(pkg *ProtoPackage, file pkgfile.Package) bool {
 	return false
 }
 
-// finish stamps the rows whose files all passed, and purges and requeues those
-// with an invalid signature. Signatures do not go bad at scale, so many invalid
+// finish stamps the rows whose files all passed, and purges those with an invalid
+// signature, which are built again. Signatures do not go bad at scale, so many invalid
 // ones among the files of the repo point at the key or the keyring, and no row is
 // purged.
 func (s *sigRecheck) finish(ctx context.Context, fullRepo string, files int) error {
@@ -530,11 +531,13 @@ func (s *sigRecheck) finish(ctx context.Context, fullRepo string, files int) err
 		}
 		purged[pkg.DBPackage.ID] = struct{}{}
 		log.Infof("[HK] %s->%s invalid package signature, purging+requeue", pkg.FullRepo, pkg.Pkgbase)
-		row, err := pkg.DBPackage.Update().
-			SetStatus(dbpackage.StatusQueued).
-			ClearTagRev().
-			SetLastVerified(time.Now().UTC()).
-			Save(ctx)
+		update := pkg.DBPackage.Update().SetLastVerified(time.Now().UTC())
+		// a staged build replaces the file anyway, and a publish refuses one whose row
+		// is not built
+		if pkg.DBPackage.Status != dbpackage.StatusBuilt || !hasWaitingArtifacts(fullRepo, pkg.DBPackage) {
+			update.SetStatus(dbpackage.StatusQueued).ClearTagRev()
+		}
+		row, err := update.Save(ctx)
 		if ent.IsNotFound(err) {
 			// deleted since its file was checked: the package left the repos, and
 			// what is left of its files is an orphan to the next pass

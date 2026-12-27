@@ -161,6 +161,51 @@ func TestSigRecheck(t *testing.T) { //nolint:paralleltest
 	}
 }
 
+// The file goes, but the build that waits to replace it must stay publishable.
+//
+// not parallel: conf, db and buildManager are shared
+func TestSigRecheckKeepsStagedBuild(t *testing.T) { //nolint:paralleltest
+	const requeue = `"tag_rev" = NULL`
+	for _, tt := range []struct { //nolint:paralleltest
+		name     string
+		status   dbpackage.Status
+		staged   bool
+		requeued bool
+	}{
+		{"build staged", dbpackage.StatusBuilt, true, false},
+		{"staged build lost", dbpackage.StatusBuilt, false, true},
+		{"file of another status staged", dbpackage.StatusLatest, true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			waiting, _, _ := withPublishDirs(t)
+			row := &ent.DBPackage{ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase}, Status: tt.status}
+			fake, b := withFakeDB(t, row), withRepoManager(t)
+			if tt.staged {
+				if err := os.MkdirAll(waiting, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				testkit.StagedPackage(t, waiting, "foo-1.0-1.2-x86_64.pkg.tar.zst", testkit.Pkgbase)
+			}
+			row, err := db.DBPackage.Get(t.Context(), row.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sigs := newSigRecheck()
+			sigs.invalid = []*ProtoPackage{{FullRepo: publishRepo, Pkgbase: testkit.Pkgbase, DBPackage: row}}
+
+			if err := sigs.finish(t.Context(), publishRepo, 20); err != nil {
+				t.Fatal(err)
+			}
+			if n := len(b.repoPurge[publishRepo]); n != 1 {
+				t.Errorf("%d purges, want 1", n)
+			}
+			if got := len(fake.updated(requeue)) == 1; got != tt.requeued {
+				t.Errorf("queued again: %t, want %t: %v", got, tt.requeued, fake.updates)
+			}
+		})
+	}
+}
+
 // A row can be deleted between the check of its files and the end of the pass.
 //
 // not parallel: db and buildManager are shared
