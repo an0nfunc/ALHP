@@ -193,19 +193,28 @@ func (p *ProtoPackage) runtimePkgFiles() []string {
 }
 
 // repoVersion is the newest version among the package's files in the repo. The one it
-// replaced stays there until paccache runs.
+// replaced stays there until paccache runs. The files are found by pkgname, so one that
+// moved to another pkgbase is left out, unless it is at the recorded version, which
+// saves reading a file of every package.
 func (p *ProtoPackage) repoVersion() (string, error) {
 	if err := p.findPkgFiles(); err != nil {
 		return "", err
 	}
 
-	if len(p.PkgFiles) == 0 {
-		return "", errors.New("not found")
+	newestFirst := slices.SortedFunc(slices.Values(p.PkgFiles), func(a, b string) int {
+		return alpm.VerCmp(pkgfile.Package(b).Version(), pkgfile.Package(a).Version())
+	})
+	for _, file := range newestFirst {
+		pkg := pkgfile.Package(file)
+		if p.DBPackage == nil || pkg.Version() != p.DBPackage.RepoVersion {
+			// one that can't be read counts, as nothing says it moved
+			if base, err := pkg.Pkgbase(); err == nil && base != p.Pkgbase {
+				continue
+			}
+		}
+		return pkg.Version(), nil
 	}
-
-	return pkgfile.Package(slices.MaxFunc(p.PkgFiles, func(a, b string) int {
-		return alpm.VerCmp(pkgfile.Package(a).Version(), pkgfile.Package(b).Version())
-	})).Version(), nil
+	return "", errors.New("not found")
 }
 
 func (p *ProtoPackage) isPkgFailed() bool {

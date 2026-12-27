@@ -138,3 +138,37 @@ func TestIsHaskell(t *testing.T) {
 		})
 	}
 }
+
+// A pkgname can move to another pkgbase, while the row it left still lists it.
+//
+// not parallel: conf is shared
+func TestRepoVersion(t *testing.T) { //nolint:paralleltest
+	const own, moved, version = testkit.Pkgbase, "foo-tools", "1.0-1.1"
+	for _, tt := range []struct { //nolint:paralleltest
+		name string
+		// files maps the versions of the moved package to its pkgbase
+		files map[string]string
+		// recorded is what the row says
+		recorded string
+		want     string
+	}{
+		{name: "own files", files: map[string]string{version: own}, want: version},
+		{name: "replaced version still there", files: map[string]string{"0.9-1.1": own}, want: version},
+		{name: "moved to another pkgbase", files: map[string]string{"5.0-1.1": testkit.Consumer}, want: version},
+		{name: "moved, row up to date", files: map[string]string{"5.0-1.1": testkit.Consumer}, recorded: version, want: version},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, repoDir, _ := withPublishDirs(t)
+			testkit.StagedPackage(t, repoDir, own+"-"+version+"-x86_64.pkg.tar.zst", own)
+			for other, pkgbase := range tt.files {
+				testkit.StagedPackage(t, repoDir, moved+"-"+other+"-x86_64.pkg.tar.zst", pkgbase)
+			}
+			p := &ProtoPackage{Pkgbase: own, FullRepo: publishRepo,
+				DBPackage: &ent.DBPackage{Packages: []string{own, moved}, RepoVersion: tt.recorded}}
+
+			if got, err := p.repoVersion(); err != nil || got != tt.want {
+				t.Errorf("repoVersion() = %q, %v, want %q", got, err, tt.want)
+			}
+		})
+	}
+}
