@@ -75,7 +75,13 @@ func heldDirHK(ctx context.Context, l *level, fullRepo string, rows []*ent.DBPac
 		if strings.HasSuffix(file, ".sig") {
 			continue
 		}
-		if base, err := pkgfile.Package(file).Pkgbase(); err == nil {
+		base, err := pkgfile.Package(file).Pkgbase()
+		if noVerdict(err) {
+			// it may belong to any row, and what no row accounts for is deleted below
+			log.Errorf("[PB] %s leaving the held builds alone, one can't be read: %v", fullRepo, err)
+			return nil
+		}
+		if err == nil {
 			byBase[base] = append(byBase[base], file)
 		}
 	}

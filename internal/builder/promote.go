@@ -2,6 +2,7 @@ package builder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -103,13 +104,19 @@ func pickHeld(rows []heldRow, tag string) (heldRow, bool) {
 	return heldRow{}, false
 }
 
-// heldFiles splits the package files of a held directory by the pkgbase their
-// .PKGINFO records, as ownFiles does. Signatures are left out.
-func heldFiles(dirFiles []string, pkgbase string) (own, unreadable []string) {
+// heldFiles returns the package files of row among those of a held directory. One that
+// can't be read counts by its name, so that judgeHeld finds out why.
+func heldFiles(dirFiles []string, row *ent.DBPackage) []string {
 	pkgs := slices.DeleteFunc(slices.Clone(dirFiles), func(file string) bool {
 		return strings.HasSuffix(file, ".sig")
 	})
-	return ownFiles(pkgs, pkgbase)
+	own, unreadable := ownFiles(pkgs, row.Pkgbase)
+	for _, file := range unreadable {
+		if slices.Contains(row.Packages, pkgfile.Package(file).Name()) {
+			own = append(own, file)
+		}
+	}
+	return own
 }
 
 // heldComplete reports whether own has a file for every pkgname in names and a
@@ -323,11 +330,16 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 	if name != "" {
 		// a library that is not declared has not been compared with the state yet, and
 		// Arch may have released it together with the package
-		if latest, local, version, err := mirrorLatest(alpmHandle, []string{name}, pkg.March, nil); err == nil && !latest && local != nil {
+		latest, local, version, err := mirrorLatest(alpmHandle, []string{name}, pkg.March, nil)
+		var notInStable UnableToSatisfyError
+		switch {
+		case err != nil && !errors.As(err, &notInStable):
+			j.syncErr = err
+		case err == nil && !latest && local != nil:
 			j.depBehind = local.Name() + "==" + version
-			return j
+		default:
+			j.newer = name + " " + installed[name]
 		}
-		j.newer = name + " " + installed[name]
 		return j
 	}
 
@@ -418,7 +430,7 @@ func (b *BuildManager) takeHeld(ctx context.Context, pkg *ProtoPackage) bool {
 		log.Warningf("[PB] %s->%s cannot read the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
 		return false
 	}
-	own, _ := heldFiles(files, pkg.Pkgbase)
+	own := heldFiles(files, held.row)
 	j := judgeHeld(pkg, held, own, sigs)
 	if j.checkErr != nil {
 		log.Errorf("[PB] %s->%s cannot check the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, j.checkErr)

@@ -116,14 +116,15 @@ func TestHeldFiles(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("not a package"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	files := []string{own, own + ".sig", dbg, dbg + ".sig", other, bad}
-
-	gotOwn, gotBad := heldFiles(files, heldBase)
-	if !slices.Equal(gotOwn, []string{own, dbg}) {
-		t.Errorf("own = %v", gotOwn)
+	badOther := filepath.Join(dir, "baz-1.0-1.1-x86_64.pkg.tar.zst")
+	if err := os.WriteFile(badOther, []byte("not a package"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if !slices.Equal(gotBad, []string{bad}) {
-		t.Errorf("unreadable = %v", gotBad)
+	files := []string{own, own + ".sig", dbg, dbg + ".sig", other, bad, badOther}
+
+	got := heldFiles(files, &ent.DBPackage{Pkgbase: heldBase, Packages: []string{heldBase, "foo-doc"}})
+	if !slices.Equal(got, []string{own, dbg, bad}) {
+		t.Errorf("heldFiles() = %v", got)
 	}
 }
 
@@ -417,6 +418,12 @@ func TestJudgeHeldChecksFiles(t *testing.T) { //nolint:paralleltest
 			t.Helper()
 			unreadable(t, filepath.Join(filepath.Dir(path), heldFile))
 		}, want: heldWait},
+		{name: "package damaged", version: testkit.VersionNew, pkgbase: heldBase, harm: func(t *testing.T, path string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(filepath.Dir(path), heldFile), []byte("cut off"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, want: heldDrop},
 		{name: "gpg not able to run", version: testkit.VersionNew, pkgbase: heldBase, harm: breakGPG, want: heldWait},
 	}
 	for _, tt := range tests { //nolint:paralleltest
@@ -433,12 +440,50 @@ func TestJudgeHeldChecksFiles(t *testing.T) { //nolint:paralleltest
 				Pkgbase: heldBase, Packages: []string{heldBase}, MaxVersionBase: "1.0-2", BuildNo: 1, LastVersionBuild: tt.version,
 			}}
 
-			j := judgeHeld(&ProtoPackage{Pkgbase: heldBase, March: testkit.MarchV3, DBPackage: &ent.DBPackage{}}, held, own,
-				[]string{own[0] + ".sig", own[1] + ".sig"})
+			sigs := []string{own[0] + ".sig", own[1] + ".sig"}
+			j := judgeHeld(&ProtoPackage{Pkgbase: heldBase, March: testkit.MarchV3, DBPackage: &ent.DBPackage{}}, held,
+				heldFiles(own, held.row), sigs)
 			if got, reason := j.outcome(); got != tt.want {
 				t.Errorf("got outcome %d (%s), want %d", got, reason, tt.want)
 			}
 		})
+	}
+}
+
+// Housekeeping deletes what no row accounts for, but a file that can't be read may
+// belong to any of them.
+//
+// not parallel: conf is shared
+func TestHeldDirHKUnreadable(t *testing.T) { //nolint:paralleltest
+	if os.Geteuid() == 0 {
+		t.Skip("root can read every file")
+	}
+	withPublishDirs(t)
+	l := &level{name: levelTesting}
+	dir := l.targetDir(publishRepo)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orphan := testkit.StagedPackage(t, dir, "nettle-1.0-1.1-x86_64.pkg.tar.zst", "nettle")
+	other := testkit.StagedPackage(t, dir, heldFile, heldBase)
+	if err := os.Chmod(other, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := heldDirHK(t.Context(), l, publishRepo, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := dirNames(t, dir); len(got) != 2 {
+		t.Errorf("left %q, want both files", got)
+	}
+	if err := os.Chmod(other, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := heldDirHK(t.Context(), l, publishRepo, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := dirNames(t, dir); len(got) != 0 {
+		t.Errorf("left %q and %s, want the orphans gone", got, orphan)
 	}
 }
 
@@ -463,7 +508,7 @@ func TestJudgeHeldNewerDependency(t *testing.T) { //nolint:paralleltest
 		depends string
 		// installed is the .BUILDINFO
 		installed string
-		// state is the version of glibc that Arch released
+		// state is the version of glibc that Arch released, "-" for no state file
 		state  string
 		want   heldOutcome
 		reason string
@@ -475,6 +520,8 @@ func TestJudgeHeldNewerDependency(t *testing.T) { //nolint:paralleltest
 		{name: "library newer, not declared", installed: "installed = glibc-1.1-1-x86_64\n", want: heldDrop, reason: dropReasonDependency},
 		{name: "library released, mirror behind", installed: "installed = glibc-1.1-1-x86_64\n", state: "1.1-1",
 			want: heldWait, reason: "waiting for glibc==1.1-1"},
+		{name: "library newer, state not readable", installed: "installed = glibc-1.1-1-x86_64\n", state: "-",
+			want: heldWait, reason: "waiting for mirror"},
 		// bar stands in for it in stable
 		{name: "not in stable", depends: "depend = baz\n", installed: "installed = baz-1.0-1-x86_64\n", want: heldDrop,
 			reason: dropReasonDependency},
@@ -488,8 +535,14 @@ func TestJudgeHeldNewerDependency(t *testing.T) { //nolint:paralleltest
 			withSyncDB(t, map[string]string{testkit.Consumer: "baz", testkit.Glibc: "libc.so=6-64"})
 			stateFile(t, testkit.Consumer)
 			stateFile(t, testkit.Glibc)
-			if tt.state != "" {
-				state := filepath.Join(conf.Basedir.Work, stateDir, testkit.RepoExtra+"-"+conf.Arch, testkit.Glibc)
+			state := filepath.Join(conf.Basedir.Work, stateDir, testkit.RepoExtra+"-"+conf.Arch, testkit.Glibc)
+			switch tt.state {
+			case "":
+			case "-":
+				if err := os.Remove(state); err != nil {
+					t.Fatal(err)
+				}
+			default:
 				if err := os.WriteFile(state, []byte(testkit.StateLine(testkit.Glibc, tt.state)), 0o600); err != nil {
 					t.Fatal(err)
 				}
