@@ -82,6 +82,9 @@ type ProtoPackage struct {
 	// SyncPkg is the alpm package resolved by isAvailable; cached so
 	// later checks (drift, arch-any-move) don't re-do FindSatisfier.
 	SyncPkg alpm.IPackage
+	// sifted are the pkgnames isAvailable looked up because no row had them. A new row
+	// is created with them, or isEligible would not find what is already published.
+	sifted []string
 	// DriftVersion is the version upstream Arch ships when state.git did not
 	// record it, empty otherwise. SRCINFO/PKGBUILD then come from the tag of that
 	// version instead of state.TagVer/state.TagRev.
@@ -264,6 +267,9 @@ func (p *ProtoPackage) toDBPackage(ctx context.Context, create bool) error {
 			SetPkgbase(p.Pkgbase).
 			SetMarch(p.March).
 			SetRepository(p.Repo)
+		if len(p.sifted) > 0 {
+			newRow.SetPackages(p.sifted)
+		}
 		// a new level row inherits the peaks stable recorded, so the scheduler can
 		// budget it
 		if p.stableRow != nil {

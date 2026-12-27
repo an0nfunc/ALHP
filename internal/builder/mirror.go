@@ -63,6 +63,7 @@ func (p *ProtoPackage) isAvailable(ctx context.Context, h *alpm.Handle) (bool, e
 			}
 			p.DBPackage = row
 		}
+		p.sifted = splitPkgs
 		pkg, err = dbs.FindSatisfier(splitPkgs[0])
 	}
 	if err != nil {

@@ -29,7 +29,8 @@ import (
 
 // fakeDB answers every query with those of rows whose id or one of whose
 // packages is among its arguments, or with all rows of a repo or of a status if that
-// is all it asks for. It records the updates instead of applying them.
+// is all it asks for. It records the updates instead of applying them, but a row
+// that is created is added to rows.
 type fakeDB struct {
 	rows []*ent.DBPackage
 	// fail makes an update that contains it fail, "" for none. Every update contains
@@ -57,8 +58,21 @@ func (f *fakeDB) Exec(ctx context.Context, query string, args, v any) error {
 	return nil
 }
 
-func (f *fakeDB) Query(_ context.Context, _ string, args, v any) error {
+func (f *fakeDB) Query(_ context.Context, query string, args, v any) error {
 	list, _ := args.([]any)
+	if strings.HasPrefix(query, "INSERT") {
+		row := &ent.DBPackage{ID: len(f.rows) + 1, Pkgbase: testkit.Pkgbase, Repository: testkit.RepoExtra, March: testkit.MarchV3}
+		for _, arg := range list {
+			if raw, ok := arg.(json.RawMessage); ok {
+				if err := json.Unmarshal(raw, &row.Packages); err != nil {
+					return err
+				}
+			}
+		}
+		f.rows = append(f.rows, row)
+		*v.(*sql.Rows) = sql.Rows{ColumnScanner: &fakeID{fakeRows{rows: f.rows[len(f.rows)-1:]}}}
+		return nil
+	}
 	found := slices.DeleteFunc(slices.Clone(f.rows), func(row *ent.DBPackage) bool {
 		if len(list) == 2 && fmt.Sprint(list...) == fmt.Sprint(row.Repository, row.March) {
 			return false
@@ -131,6 +145,16 @@ func (r *fakeRows) Scan(dest ...any) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// fakeID is the answer to an INSERT, the id of the new row.
+type fakeID struct{ fakeRows }
+
+func (*fakeID) Columns() ([]string, error) { return []string{dbpackage.FieldID}, nil }
+
+func (r *fakeID) Scan(dest ...any) error {
+	*dest[0].(*int64) = int64(r.cur.ID)
 	return nil
 }
 
