@@ -6,12 +6,13 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 	"somegit.dev/ALHP/ALHP.GO/internal/versionbound"
 )
 
-// removal takes one package out because it is no longer in Arch, or a file no row
-// claims.
+// removal takes one package out because it is no longer in Arch or lacks files, or a
+// file no row claims.
 type removal struct {
 	pkg    *ProtoPackage
 	reason string
@@ -21,12 +22,15 @@ type removal struct {
 	file pkgfile.Package
 	// purge withdraws the published files, deleteRow deletes the row
 	purge, deleteRow bool
+	// rebuild queues the package again
+	rebuild bool
 }
 
 // removals collects what one housekeeping pass over a repo found to have left Arch.
 // A broken sync database or an empty state checkout makes every package look like
-// that, and a lost package database makes every file look like an orphan, so whether
-// to remove any is decided once all of them are known.
+// that, a lost package database makes every file look like an orphan, and a repo
+// directory that is only partly there makes packages look incomplete. So whether to
+// remove any is decided once all of them are known.
 type removals struct {
 	list []removal
 	rows map[int]struct{}
@@ -112,6 +116,13 @@ func (r removal) apply(ctx context.Context, bounds versionbound.Index) {
 			return
 		}
 		pkg.DBPackage = nil
+	}
+	if r.rebuild {
+		err := pkg.DBPackage.Update().ClearRepoVersion().ClearTagRev().SetStatus(dbpackage.StatusQueued).Exec(ctx)
+		if err != nil {
+			log.Errorf("[HK] error queueing %s->%s: %v", pkg.FullRepo, pkg.DBPackage.Pkgbase, err)
+			return
+		}
 	}
 	if r.purge {
 		buildManager.repoPurge[pkg.FullRepo] <- []*ProtoPackage{pkg}

@@ -264,6 +264,12 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 		return err
 	}
 
+	// nothing was purged or queued up to here, since the loop above works on files
+	if len(packages) == 0 && slices.ContainsFunc(dbPackages, func(row *ent.DBPackage) bool { return row.RepoVersion != "" }) {
+		log.Errorf("[HK/%s] no package file found although packages are published, is the repo directory there?", fullRepo)
+		return nil
+	}
+
 	log.Debugf("[HK/%s] checking %d packages from database", fullRepo, len(dbPackages))
 
 	for _, dbPkg := range dbPackages {
@@ -348,23 +354,14 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 				}
 			}
 			if len(missingSplits) > 0 {
-				log.Infof("[HK] %s->%s missing split-package(s): %s", fullRepo, dbPkg.Pkgbase, missingSplits)
-				pkg.DBPackage, err = pkg.DBPackage.Update().
-					ClearRepoVersion().
-					ClearTagRev().
-					SetStatus(dbpackage.StatusQueued).
-					Save(ctx)
-				if err != nil {
-					return err
-				}
-
-				pkg := &ProtoPackage{
-					FullRepo:  fullRepo,
-					PkgFiles:  existingSplits,
-					March:     march,
-					DBPackage: dbPkg,
-				}
-				buildManager.repoPurge[fullRepo] <- []*ProtoPackage{pkg}
+				gone.add(removal{purge: true, rebuild: true, reason: fmt.Sprintf("missing split-package(s) %s", missingSplits),
+					pkg: &ProtoPackage{
+						FullRepo:  fullRepo,
+						PkgFiles:  existingSplits,
+						March:     march,
+						DBPackage: dbPkg,
+					}})
+				continue
 			}
 
 			state, err := readState(dbPkg.Repository.String()+"-"+conf.Arch, dbPkg.Pkgbase)

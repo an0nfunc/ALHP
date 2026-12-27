@@ -64,6 +64,21 @@ func withArchPackages(t *testing.T, pkgnames ...string) *alpm.Handle {
 	return h
 }
 
+// removeFiles deletes what matches pattern in dir.
+func removeFiles(t *testing.T, dir, pattern string) {
+	t.Helper()
+
+	files, err := filepath.Glob(filepath.Join(dir, pattern))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no files %s: %v", pattern, err)
+	}
+	for _, file := range files {
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // newHandle returns a handle without sync databases.
 func newHandle(t *testing.T) *alpm.Handle {
 	t.Helper()
@@ -100,7 +115,9 @@ func TestHousekeepingRemovals(t *testing.T) { //nolint:paralleltest
 		// deleted the rows deleted
 		purged  []string
 		orphans int
-		deleted []int
+		// requeued are the rows queued again
+		requeued []int
+		deleted  []int
 	}{
 		{name: "nothing left Arch", arch: all, state: states},
 		{name: "one left Arch", arch: []string{foo, split, baz}, state: states, purged: []string{bar}, deleted: []int{2}},
@@ -131,6 +148,26 @@ func TestHousekeepingRemovals(t *testing.T) { //nolint:paralleltest
 		}},
 		// one removal per loop, which together are too many
 		{name: "one left Arch, another without a state file", arch: []string{foo, split, baz}, state: []string{foo, bar}},
+		{name: "a split package lacks a file", arch: all, state: states, harm: func(t *testing.T, _ *fakeDB, repoDir string) {
+			t.Helper()
+			removeFiles(t, repoDir, split+"-1*")
+		}, purged: []string{foo}, requeued: []int{1}},
+		{name: "two packages lack their files", arch: all, state: states, harm: func(t *testing.T, _ *fakeDB, repoDir string) {
+			t.Helper()
+			removeFiles(t, repoDir, "ba*")
+		}},
+		{name: "repo directory empty", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, repoDir string) {
+			t.Helper()
+			removeFiles(t, repoDir, "*")
+			// within the limit and to be queued again, if the pass went on
+			fake.rows = fake.rows[:2]
+			fake.rows[0].RepoVersion = ""
+		}},
+		{name: "row can't be queued", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, repoDir string) {
+			t.Helper()
+			removeFiles(t, repoDir, split+"-1*")
+			fake.failAll = errors.New("connection refused")
+		}},
 		{name: "files of one package without a row", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
 			t.Helper()
 			fake.rows = fake.rows[1:]
@@ -204,6 +241,16 @@ func TestHousekeepingRemovals(t *testing.T) { //nolint:paralleltest
 			slices.Sort(purged)
 			if !slices.Equal(purged, tt.purged) {
 				t.Errorf("purged %q, want %q", purged, tt.purged)
+			}
+			var requeued []string
+			for _, id := range tt.requeued {
+				requeued = append(requeued, fmt.Sprintf(" %d]", id))
+			}
+			if got := fake.updated(`"repo_version" = NULL`); len(got) != len(requeued) || !slices.EqualFunc(got, requeued, strings.HasSuffix) {
+				t.Errorf("queued again %q, want the rows %v", got, tt.requeued)
+			}
+			if got := fake.updated(`"tag_rev" = NULL`); len(got) != len(requeued) {
+				t.Errorf("queued again %q, want the rows %v", got, tt.requeued)
 			}
 			var deleted []string
 			for _, id := range tt.deleted {
