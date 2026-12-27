@@ -107,6 +107,8 @@ type Client struct {
 	client   *http.Client
 	Clone    func(ctx context.Context, url, ref, dir string) error
 	cacheDir string
+	// keyring holds the keys release tags are signed with
+	keyring string
 
 	maxRetries     uint64
 	attemptTimeout time.Duration
@@ -173,6 +175,7 @@ func New(dir string, maxRetries uint64) (*Client, error) {
 		client:         newSrcinfoClient(),
 		Clone:          gitClone,
 		cacheDir:       dir,
+		keyring:        archKeyring,
 		maxRetries:     maxRetries,
 		attemptTimeout: cloneAttemptTimeout,
 		maxDuration:    cloneMaxDuration,
@@ -493,6 +496,7 @@ func (u *Client) tree(ctx context.Context, pkgbase, tag, rev string) (string, er
 		if rev == "" {
 			log.Infof("%s: tag %s is commit %s", pkgbase, tag, commit)
 		}
+		u.reportTagSignature(ctx, pkgbase, dir, tag)
 
 		return dir, nil
 	})
