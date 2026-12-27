@@ -186,7 +186,9 @@ func (pkg Package) memberValues(name string, keys ...string) (map[string][]strin
 
 // StrictPkginfo reads all of .PKGINFO and refuses what makepkg does not write.
 // repo-add also takes a line without a =, lets the last line of a key win and sets
-// a variable of its own for any key, so it could read another package than we do.
+// a variable of its own for any key, so it could read another package than we do. It
+// also drops NUL bytes, and writes a value on a line of its own into the database,
+// where one that starts with % passes for a field.
 func (pkg Package) StrictPkginfo() (map[string][]string, error) {
 	content, err := pkg.readMember(PkginfoName)
 	if err != nil {
@@ -194,6 +196,9 @@ func (pkg Package) StrictPkginfo() (map[string][]string, error) {
 	}
 	if err := pkg.sameToRepoAdd(content); err != nil {
 		return nil, err
+	}
+	if bytes.IndexByte(content, 0) >= 0 {
+		return nil, fmt.Errorf("NUL byte in %s of %s", PkginfoName, string(pkg))
 	}
 
 	values := make(map[string][]string, len(pkginfoKeys))
@@ -204,6 +209,9 @@ func (pkg Package) StrictPkginfo() (map[string][]string, error) {
 		key, value, ok := strings.Cut(line, " = ")
 		if !ok {
 			return nil, fmt.Errorf("line %q in %s is not a key and a value", line, PkginfoName)
+		}
+		if strings.HasPrefix(strings.TrimSpace(value), "%") {
+			return nil, fmt.Errorf("line %q in %s looks like a database field", line, PkginfoName)
 		}
 		if !slices.Contains(pkginfoKeys, key) {
 			return nil, fmt.Errorf("%w: unknown key %q in %s", ErrNoVerdict, key, PkginfoName)

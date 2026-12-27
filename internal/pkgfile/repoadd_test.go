@@ -114,6 +114,10 @@ func TestStrictPkginfoReadsAsRepoAdd(t *testing.T) {
 		// the content of the link holds a member that only archive/tar sees
 		{name: "link with content", members: []string{member("x", tar.TypeXHeader, record("mtime", "1.5")),
 			member("link", tar.TypeLink, info), file(PkginfoName, other)}, want: another},
+		{name: "NUL in a value", members: []string{file(PkginfoName, good+"depend = \x00%NAME%\ndepend = other\n")}, want: another},
+		{name: "database field", members: []string{file(PkginfoName, good+"pkgdesc = %NAME%\ndepend = %NAME%\ndepend = other\n")}, want: another},
+		{name: "database field after spaces", members: []string{file(PkginfoName, good+"depend =   %NAME%\ndepend = other\n")}, want: another},
+		{name: "percent sign inside", members: []string{file(PkginfoName, good+"pkgdesc = 100%NAME%\n")}, ok: true, want: name},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
