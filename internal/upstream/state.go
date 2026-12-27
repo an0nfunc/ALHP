@@ -81,8 +81,8 @@ func CheckMetaName(kind, value string) error {
 		return fmt.Errorf("refusing %s %q: contains characters outside [A-Za-z0-9._+:~@-]: %w",
 			kind, value, ErrInvalidMeta)
 	}
-	// a tool would read a leading "-" as an option, "." and ".." name another
-	// directory, and Arch uses neither as the first character
+	// a tool would read a leading "-" as an option, and "." and ".." name another
+	// directory. No package name or version of Arch starts with either character
 	if value[0] == '-' || value[0] == '.' {
 		return fmt.Errorf("refusing %s %q: starts with %q: %w", kind, value, value[:1], ErrInvalidMeta)
 	}

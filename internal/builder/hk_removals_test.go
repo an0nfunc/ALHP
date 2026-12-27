@@ -83,7 +83,7 @@ func TestHousekeepingRemovals(t *testing.T) { //nolint:paralleltest
 			t.Helper()
 			fake.rows[1].Status, fake.rows[1].SkipReason = dbpackage.StatusSkipped, "memory limit exceeded"
 		}, purged: []string{bar}},
-		// says nothing about the version that is published
+		// an invalid version says nothing about the published one
 		{name: "skipped because Arch's next version is invalid", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
 			t.Helper()
 			fake.rows[1].Status, fake.rows[1].SkipReason = dbpackage.StatusSkipped, SkipReasonInvalidVersion
@@ -269,7 +269,7 @@ func TestIsAvailable(t *testing.T) { //nolint:paralleltest
 		name     string
 		handle   *alpm.Handle
 		packages []string
-		// pacsift is what it does for a row without packages
+		// pacsift is the script run as pacsift, for a row without packages
 		pacsift string
 		// fail is part of the update that fails
 		fail     string

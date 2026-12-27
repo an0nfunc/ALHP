@@ -13,9 +13,9 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
 )
 
-// builtPackages returns the packages the build left in dir, one for every pkgname
-// at least. The build can write anything there, and everything returned gets signed,
-// so each of them has to be a package of this pkgbase at the version being built.
+// builtPackages returns the packages the build left in dir. The build can write
+// anything there, and everything returned gets signed, so each of them has to be a
+// package of this pkgbase at the version being built, and no pkgname may be missing.
 //
 // A package file of any other name or version is left out rather than refused:
 // makepkg downloads sources into the same directory, and a source can be one.
@@ -103,7 +103,7 @@ func checkPkginfo(pkg pkgfile.Package, pkgbase, march string) error {
 	return nil
 }
 
-// notInLevel reports whether r ends the name of a level.
+// notInLevel reports whether r cannot be part of a level's name.
 func notInLevel(r rune) bool {
 	return r != '-' && r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }

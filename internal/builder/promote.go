@@ -55,7 +55,7 @@ type heldJudgement struct {
 	depBehind string
 	// sonames the stable repos no longer provide although the mirror is in step
 	stale []soname.Mismatch
-	// <dep> <version> of a dependency the build was made with that stable does not
+	// "<name> <version>" of a dependency the build was made with and stable does not
 	// have yet
 	newer string
 	// why the files must not be published, "" for none
@@ -133,11 +133,10 @@ func heldComplete(own, sigs, names []string) bool {
 	return true
 }
 
-// heldDepends lists the depend entries the runtime packages in files declare, by name,
-// and in all the makedepend entries too. makepkg records a library with its soname version
-// (libfoo.so=2-64), which the stable repos would not resolve while they still
-// carry version 1, and the library would then drop out of the soname check
-// instead of failing it.
+// heldDepends returns the names of the depend entries the runtime packages in files
+// declare, and in all those of the makedepend entries as well. Versions are cut off:
+// the stable repos would not resolve libfoo.so=2-64 while they carry version 1, and the
+// library would then drop out of the soname check instead of failing it.
 func heldDepends(files []string) (depends, all []string, err error) {
 	for _, file := range files {
 		pkg := pkgfile.Package(file)
@@ -336,8 +335,8 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 		return j
 	}
 	if name != "" {
-		// a library that is not declared has not been compared with the state yet, and
-		// Arch may have released it together with the package
+		// only declared dependencies were compared with the state so far, and Arch may
+		// have released this one together with the package
 		latest, local, version, err := mirrorLatest(alpmHandle, []string{name}, pkg.March, nil)
 		var notInStable UnableToSatisfyError
 		switch {
@@ -357,11 +356,10 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 	return j
 }
 
-// newerThanStable returns a dependency of a held build that was installed in its
-// chroot at a newer version than h's sync DBs have, or that they do not have at all,
-// "" for none. deps are the declared ones, libs the packages it is linked against. Make
-// dependencies do not count, since its users never need them. The chroots install from
-// Arch's repos only, so the versions compare as they are. Callers hold alpmMutex.
+// newerThanStable returns a dependency of a held build whose version in the build's
+// chroot is newer than in h's sync DBs, or that they do not have, "" for none. deps are
+// the declared ones, libs the packages it is linked against. Make dependencies do not
+// count, since users never install them. Callers hold alpmMutex.
 func newerThanStable(installed map[string]string, deps, libs []string, h *alpm.Handle) (string, error) {
 	dbs, err := h.SyncDBs()
 	if err != nil {
@@ -519,10 +517,10 @@ func (b *BuildManager) promote(ctx context.Context, pkg *ProtoPackage, held held
 }
 
 // undoTakeover makes the row ready for a build after a promotion that failed, and
-// reports whether it is. p.DBPackage still holds the values from before. The tag
-// goes, since with it a build that is delayed would never be tried again, and so do
-// the sonames, which are not those of the published files. The build number stays
-// used. A row that cannot be written is left to housekeeping.
+// reports whether it is. p.DBPackage still holds the values from before. The tag is
+// cleared because the queue would pass over the row with it, the sonames because they
+// are not those of the published files. The build number stays used. Housekeeping
+// queues a row that could not be written.
 func (p *ProtoPackage) undoTakeover(ctx context.Context) bool {
 	undo := p.DBPackage.Update().
 		SetStatus(dbpackage.StatusQueued).
@@ -531,7 +529,7 @@ func (p *ProtoPackage) undoTakeover(ctx context.Context) bool {
 		ClearTagRev().
 		ClearSonames().
 		SetSonamesFiles(false)
-	// build() tells a second soname mismatch by it
+	// build() recognizes a second soname mismatch by it
 	if p.DBPackage.SkipReason != "" {
 		undo.SetSkipReason(p.DBPackage.SkipReason)
 	}
@@ -558,7 +556,7 @@ func moveHeld(files []string, dir string) error {
 					moved := filepath.Join(dir, filepath.Base(back))
 					if bErr := os.Rename(moved, back); bErr != nil {
 						log.Errorf("[PB] unable to move %s back, deleting it: %v", back, bErr)
-						// next to it the publish would refuse the build made instead
+						// left there, it would have the publish refuse the build made instead
 						_ = os.Remove(moved)
 					}
 				}

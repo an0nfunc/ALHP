@@ -155,7 +155,7 @@ func (b *BuildManager) queueEntry(ctx context.Context, up *upstream.Client, l *l
 
 	aBuild, err := pkg.IsBuilt()
 	if err != nil {
-		// building it again would have its staged build refused
+		// a second build next to a staged one would have both refused
 		log.Warningf("[QG] %s->%s skipping build, unable to tell whether it is staged: %v", pkg.FullRepo, pkg.Pkgbase, err)
 		return nil
 	}

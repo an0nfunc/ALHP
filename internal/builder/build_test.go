@@ -637,7 +637,7 @@ func TestKillReasonCoversEveryCause(t *testing.T) {
 	}
 }
 
-// Only a pinned build whose PKGBUILD can't be read may take the published build down.
+// Only a pinned build whose PKGBUILD can't be read may withdraw the published build.
 func TestReadVersionUnreadable(t *testing.T) {
 	t.Parallel()
 	needMakepkg(t)

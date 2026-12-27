@@ -408,7 +408,7 @@ func carries(versions map[string]string, version string) bool {
 	return false
 }
 
-// stands reports whether a soname of version available serves one that needs version.
+// stands reports whether a soname at version available satisfies a need for version.
 func stands(available, version string) bool {
 	return available == version || strings.HasPrefix(available, version+".")
 }

@@ -275,7 +275,7 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 			t.Helper()
 			signedByLostKey(t, filepath.Join(dir, splitLib))
 		}, kept: map[string]int{keptReasonUnchecked: 3}},
-		{name: "key makepkg did not write so far", harm: func(t *testing.T, dir string) {
+		{name: "key unknown to us", harm: func(t *testing.T, dir string) {
 			t.Helper()
 			resign(t, dir, splitLib, "pkgname = foo-libs\npkgbase = foo\npkgver = 1.0-1.1\nnewkey = 1\n")
 		}, kept: map[string]int{keptReasonUnchecked: 3}},

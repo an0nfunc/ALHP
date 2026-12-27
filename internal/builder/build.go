@@ -433,9 +433,8 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 }
 
 // stageBuild signs PkgFiles, writes row and stages the packages, in that order: the
-// publish takes a staged build only if its row says so, and a row without a staged
-// build is queued again by housekeeping. The row is written after a shutdown too, as
-// the build is done.
+// publish refuses a staged build whose row does not say built, while housekeeping
+// queues a row again that has none. A shutdown does not stop it, as the build is done.
 func (p *ProtoPackage) stageBuild(ctx context.Context, row *ent.DBPackageUpdateOne) error {
 	copyFiles := make([]string, 0, 2*len(p.PkgFiles))
 	for _, file := range p.PkgFiles {
@@ -457,7 +456,7 @@ func (p *ProtoPackage) stageBuild(ctx context.Context, row *ent.DBPackageUpdateO
 
 // checkArtifacts decides whether PkgFiles, the packages in the build directory, may be
 // published, and returns the sonames to record for them. Nothing is staged before it
-// is through, or a stop in between would leave a refused build for the next publish.
+// is through, or a shutdown in between would leave an unchecked build to publish.
 func (p *ProtoPackage) checkArtifacts(ctx context.Context, start time.Time, priorSkipReason string,
 ) (sonames []string, sonamesFiles bool, err error) {
 	// the build itself succeeded, so any log from an earlier failure is stale. Left

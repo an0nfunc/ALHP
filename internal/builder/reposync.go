@@ -640,8 +640,8 @@ func (b *BuildManager) addStaged(ctx context.Context, fullRepo string, req repoA
 			continue
 		}
 
-		// without the tag: the state may have moved on since the build, which stored
-		// its own, and the newer version would then never be built
+		// the tag stays the one stageBuild stored: with that of a state that moved on
+		// since, the newer version would never be built
 		pkgUpd := pkg.DBPackage.Update().
 			SetStatus(dbpackage.StatusLatest).
 			ClearSkipReason().
@@ -691,9 +691,8 @@ const (
 	// newer version. repo-add skips such a file with exit status 0, -p below a newer
 	// version and -n at the same one, so it can never be added.
 	addSuperseded
-	// addMissing: not listed for any other reason. Also an entry with the file name
-	// and anything else different: repo-add keeps one of the same version, and
-	// clients refuse the file then
+	// addMissing: not listed for any other reason, or listed under its file name with
+	// another pkgname, version or size, in which case clients would refuse the file
 	addMissing
 )
 
@@ -707,7 +706,7 @@ func settleAdded(listing []repodb.Entry, repoFile string) addOutcome {
 			if p.Name != name || p.Version != version {
 				return addMissing
 			}
-			// a size that cannot be read is no reason to take a listed file away
+			// a size that can't be read is no reason to remove a listed file
 			if stat, err := os.Stat(repoFile); err == nil && stat.Size() != p.Size {
 				return addMissing
 			}

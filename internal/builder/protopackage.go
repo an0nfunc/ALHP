@@ -83,7 +83,7 @@ type ProtoPackage struct {
 	// later checks (drift, arch-any-move) don't re-do FindSatisfier.
 	SyncPkg alpm.IPackage
 	// sifted are the pkgnames isAvailable looked up because no row had them. A new row
-	// is created with them, or isEligible would not find what is already published.
+	// needs them, or isEligible would not find what is already published.
 	sifted []string
 	// DriftVersion is the version upstream Arch ships when state.git did not
 	// record it, empty otherwise. SRCINFO/PKGBUILD then come from the tag of that
@@ -192,10 +192,9 @@ func (p *ProtoPackage) runtimePkgFiles() []string {
 	return files
 }
 
-// repoVersion is the newest version among the package's files in the repo. The one it
-// replaced stays there until paccache runs. The files are found by pkgname, so one that
-// moved to another pkgbase is left out, unless it is at the recorded version, which
-// saves reading a file of every package.
+// repoVersion is the newest version among the package's files in the repo, where older
+// ones stay until paccache runs. A pkgname can move to another pkgbase, whose files do
+// not count. A file at the recorded version is taken for ours without reading it.
 func (p *ProtoPackage) repoVersion() (string, error) {
 	if err := p.findPkgFiles(); err != nil {
 		return "", err
@@ -207,7 +206,7 @@ func (p *ProtoPackage) repoVersion() (string, error) {
 	for _, file := range newestFirst {
 		pkg := pkgfile.Package(file)
 		if p.DBPackage == nil || pkg.Version() != p.DBPackage.RepoVersion {
-			// one that can't be read counts, as nothing says it moved
+			// a file that can't be read counts, as nothing says it moved
 			if base, err := pkg.Pkgbase(); err == nil && base != p.Pkgbase {
 				continue
 			}

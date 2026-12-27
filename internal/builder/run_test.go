@@ -126,7 +126,7 @@ func TestRequeueUnstaged(t *testing.T) { //nolint:paralleltest
 		name   string
 		status dbpackage.Status
 		staged string
-		// harm changes the staging directory
+		// harm changes the waiting directory
 		harm func(t *testing.T, waiting string)
 		want bool
 	}{
@@ -134,8 +134,8 @@ func TestRequeueUnstaged(t *testing.T) { //nolint:paralleltest
 		{name: "staged", status: dbpackage.StatusBuilt, staged: file},
 		{name: "another package staged", status: dbpackage.StatusBuilt, staged: testkit.OtherFile, want: true},
 		// nobody can tell what is staged
-		{name: "staging directory unreadable", status: dbpackage.StatusBuilt, staged: file, harm: noDirectory},
-		{name: "staging directory missing", status: dbpackage.StatusBuilt, harm: func(t *testing.T, waiting string) {
+		{name: "waiting directory unreadable", status: dbpackage.StatusBuilt, staged: file, harm: noDirectory},
+		{name: "waiting directory missing", status: dbpackage.StatusBuilt, harm: func(t *testing.T, waiting string) {
 			t.Helper()
 			if err := os.Remove(waiting); err != nil {
 				t.Fatal(err)

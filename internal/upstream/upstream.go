@@ -45,7 +45,8 @@ const (
 	// fetches them one after another, so without it a single hung connection would
 	// hold the whole queue until the kernel gave up on it.
 	srcinfoTimeout = 30 * time.Second
-	// MaxSrcinfoSize caps what a .SRCINFO read may buffer. Real ones are a few KiB.
+	// MaxSrcinfoSize caps what reading a .SRCINFO or a tag object may buffer. Real ones
+	// are a few KiB.
 	MaxSrcinfoSize = 1 << 20
 	// srcinfoInterval spaces .SRCINFO requests. Raw files count against gitlab's
 	// unauthenticated web limit of 600 requests per 10 minutes per address, which
@@ -107,7 +108,7 @@ type Client struct {
 	client   *http.Client
 	Clone    func(ctx context.Context, url, ref, dir string) error
 	cacheDir string
-	// gnupgHome holds the keys release tags are checked against
+	// gnupgHome holds the keys and the trust that release tags are checked against
 	gnupgHome string
 
 	maxRetries     uint64

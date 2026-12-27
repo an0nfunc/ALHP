@@ -163,7 +163,7 @@ func (pkg Package) HasValidSignature() (bool, error) {
 	return valid, nil
 }
 
-// ErrNoVerdict reports a package whose check cannot tell whether it is good.
+// ErrNoVerdict is the error of a check that cannot tell whether the package is good.
 var ErrNoVerdict = errors.New("not possible to check")
 
 // verdict reads gpg's status lines. The exit code is not used: gpg exits 2 for a

@@ -261,7 +261,7 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 		return err
 	}
 
-	// nothing was purged or queued up to here, since the loop above works on files
+	// returning here is safe: without files the loop above purged and queued nothing
 	if len(packages) == 0 && slices.ContainsFunc(dbPackages, func(row *ent.DBPackage) bool { return row.RepoVersion != "" }) {
 		log.Errorf("[HK/%s] no package file found although packages are published, is the repo directory there?", fullRepo)
 		return nil
@@ -375,8 +375,8 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 			// shipped config does. genQueue would otherwise queue testing and
 			// staging state files too, and such a build is legitimately ahead of
 			// both the released state file and the mirror while looking identical
-			// here: TagRev cannot tell the two apart, because it is the tag that was
-			// built, which also differs from the state file once that moved on.
+			// here: TagRev cannot tell the two apart, because the tag that was built also
+			// differs from the released state file once that moved on.
 			// The result would be a purge and rebuild every cycle.
 			//
 			// Keyed on RepoVersion, not Version: isEligible rewrites Version to
@@ -520,8 +520,8 @@ func (s *sigRecheck) finish(ctx context.Context, fullRepo string, files int) err
 		purged[pkg.DBPackage.ID] = struct{}{}
 		log.Infof("[HK] %s->%s invalid package signature, purging+requeue", pkg.FullRepo, pkg.Pkgbase)
 		update := pkg.DBPackage.Update().SetLastVerified(time.Now().UTC())
-		// a staged build replaces the file anyway, and a publish refuses one whose row
-		// is not built
+		// a staged build replaces the file anyway, and the publish would refuse it if
+		// its row were queued
 		if pkg.DBPackage.Status != dbpackage.StatusBuilt || !hasWaitingArtifacts(fullRepo, pkg.DBPackage) {
 			update.SetStatus(dbpackage.StatusQueued).ClearTagRev()
 		}

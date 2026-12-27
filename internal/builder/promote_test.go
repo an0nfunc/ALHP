@@ -266,7 +266,7 @@ func TestPromote(t *testing.T) { //nolint:paralleltest
 		blocked bool
 		// done: the package is not to be built
 		done bool
-		// staged: the held build is
+		// staged: the held build is in the waiting directory
 		staged bool
 		// undone: the row was made ready for a build
 		undone bool

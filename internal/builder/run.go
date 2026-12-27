@@ -308,10 +308,9 @@ func requeueTransient(ctx context.Context, client *ent.Client) error {
 }
 
 // requeueUnstaged queues the stable rows that say built while nothing is staged for
-// them, which a process killed between the two leaves behind. Startup only, like
-// requeueTransient: nothing builds yet, so no build can be about to stage its files.
-// One that was published but not marked latest is settled by isEligible, which finds
-// the published files.
+// them, as a process killed between the two leaves them. Startup only, since a running
+// build could be about to stage its files. If the build was already published,
+// isEligible finds its files and marks the row latest.
 func requeueUnstaged(ctx context.Context) error {
 	rows, err := db.DBPackage.Query().Where(dbpackage.StatusEQ(dbpackage.StatusBuilt)).All(ctx)
 	if err != nil {

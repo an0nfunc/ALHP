@@ -48,7 +48,7 @@ func packageFiles(dir string) ([]string, error) {
 func hasWaitingArtifacts(fullRepo string, dbPkg *ent.DBPackage) bool {
 	files, err := packageFiles(filepath.Join(conf.Basedir.Work, waitingDir, fullRepo))
 	if err != nil {
-		// no evidence that the build is gone. Nor is a missing directory, since staging
+		// no evidence that the build is gone, even if the directory is missing: staging
 		// creates it and nothing removes it
 		log.Warningf("[HK] unable to read %s for %s: %v", waitingDir, fullRepo, err)
 		return true
@@ -88,7 +88,7 @@ func heldDirHK(ctx context.Context, l *level, fullRepo string, rows []*ent.DBPac
 	}
 	// one read per file: ownFiles per row would decompress every file once per row
 	byBase := make(map[string][]string)
-	// the package names of the files that can't be read
+	// pkgnames of the files that can't be read
 	var unreadable []string
 	owned := make(map[string]struct{})
 	for _, file := range files {
@@ -97,8 +97,8 @@ func heldDirHK(ctx context.Context, l *level, fullRepo string, rows []*ent.DBPac
 		}
 		base, err := pkgfile.Package(file).Pkgbase()
 		if noVerdict(err) {
-			// says nothing about the build, so neither it nor the row it may belong to is
-			// judged in this pass
+			// it says nothing about the build, so this pass judges neither the file nor
+			// the row it may belong to
 			log.Errorf("[PB] %s leaving a held package alone, it can't be read: %v", fullRepo, err)
 			unreadable = append(unreadable, pkgfile.Package(file).Name())
 			owned[file], owned[file+".sig"] = struct{}{}, struct{}{}

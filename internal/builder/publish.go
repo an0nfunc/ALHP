@@ -179,9 +179,8 @@ type stagedRow struct {
 }
 
 // unvouched returns why the row does not vouch for the staged files, "" when it does.
-// The database is the only record of what was built, so files that are signed but
-// belong to no build of ours, or only a part of one, are not published. The debug
-// package is optional and enters no database, so it is not looked at.
+// Only the row says what was built, so signed files of another build, or of a part of
+// one, are not published. The optional debug package is not looked at.
 func (s *stagedRow) unvouched() string {
 	if s.dbPkg.Status != dbpackage.StatusBuilt {
 		return fmt.Sprintf("its row is %s, not built", s.dbPkg.Status)
@@ -250,11 +249,13 @@ func (s *stagedRows) add(dbPkg *ent.DBPackage, file string) *stagedRow {
 // publishFiles copies staged files and their signatures to dests, which maps each
 // file to its destination, and gives them their final names once every copy passed
 // the check. The signature goes first, so no package is ever visible without it.
-// A package is refused if other content is published under its name, which mirrors
-// and clients keep for good. The rebuild gets a name of its own. Debug packages are
-// in no database, so they are replaced.
-// refusal and err are those of checkSigned; with either set nothing got its final
-// name, unless a rename itself failed.
+//
+// A package is refused if other content is published under its name, since mirrors and
+// clients keep a file for good. The rebuild gets a new name. Debug packages are in no
+// repo database, so they are replaced.
+//
+// refusal is why a file must not be published, err why it could not be checked or
+// copied. With either set nothing got its final name, unless a rename failed.
 func publishFiles(dests map[string]string, pkgbase, march string) (refusal string, err error) {
 	files := slices.Sorted(maps.Keys(dests))
 	defer func() {
@@ -286,7 +287,7 @@ func publishFiles(dests map[string]string, pkgbase, march string) (refusal strin
 		switch {
 		case os.IsNotExist(err):
 		case err != nil:
-			// only this package has to wait for a published file that cannot be read
+			// ErrNoVerdict, so that only this package waits and not its whole repo
 			return "", fmt.Errorf("comparing %s with the published file: %w: %w", filepath.Base(file), pkgfile.ErrNoVerdict, err)
 		case !same:
 			return filepath.Base(file) + ": published with other content", nil
@@ -398,8 +399,8 @@ func addable(pkg pkgfile.Package) error {
 	return nil
 }
 
-// noVerdict reports whether err leaves open if the package is good, like an error of
-// the filesystem, which says nothing about what the file holds.
+// noVerdict reports whether err leaves open if the package is good. A filesystem error
+// does, since it says nothing about what the file holds.
 func noVerdict(err error) bool {
 	var pathErr *fs.PathError
 	return errors.As(err, &pathErr) || errors.Is(err, pkgfile.ErrNoVerdict)

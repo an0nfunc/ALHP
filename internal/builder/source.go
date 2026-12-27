@@ -235,8 +235,8 @@ func (p *ProtoPackage) importKeys(ctx context.Context) error {
 var reFingerprint = regexp.MustCompile(`^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$`)
 
 // splitFingerprints separates the full fingerprints in keys from the rest. gpg also
-// takes key ids, which anyone can create another key for, and makepkg compares
-// validpgpkeys with full fingerprints only.
+// takes short key ids, but anyone can create another key with the same one, and makepkg
+// only accepts full fingerprints in validpgpkeys.
 func splitFingerprints(keys []string) (full, refused []string) {
 	for _, key := range keys {
 		if reFingerprint.MatchString(key) {
@@ -322,10 +322,9 @@ func (p *ProtoPackage) srcinfoRef() string {
 	return p.State.TagRev
 }
 
-// readVersion sets Version to what the checkout builds. genQueue's .SRCINFO was
-// fetched apart from the checkout, so a drift build, which no revision ties to
-// its tag, reads the one in the checkout. Its PKGBUILD must not run on the host
-// before the version is known to be released.
+// readVersion sets Version to what the checkout builds. A drift build reads it from the
+// .SRCINFO in the checkout: no revision ties the one genQueue fetched to its tag, and
+// its PKGBUILD must not run on the host before the version is known to be released.
 //
 // Any error but ErrorNotEligible reaches the purge of the published build. A deadline
 // or a shutdown is about the host, and a drift build's tag is only derived from the
@@ -353,9 +352,9 @@ func (p *ProtoPackage) readVersion(ctx context.Context) error {
 }
 
 // takeSrcinfo keeps a .SRCINFO fetched for the queue if it is about the version to
-// build. Packagers can forget to update it, and a build started with a stale one is
-// refused for its version, which withdraws the published package. Without one the
-// build reads the version from the checkout.
+// build. Packagers can forget to update it, and a build refused because of a stale one
+// withdraws the published package. Without one the build reads the version from the
+// checkout.
 func (p *ProtoPackage) takeSrcinfo(info *srcinfo.Srcinfo) {
 	if version := pkgver.Construct(info.Pkgver, info.Pkgrel, info.Epoch); version != p.Version {
 		log.Infof("[QG] %s->%s ignoring its .SRCINFO, which is at %s instead of %s", p.FullRepo, p.Pkgbase, version, p.Version)

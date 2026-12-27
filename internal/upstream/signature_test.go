@@ -12,7 +12,7 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
 )
 
-// The keys created here are trusted ultimately, as gpg does it for its own.
+// gpg trusts keys it created itself ultimately, so those made here are trusted.
 //
 // not parallel: the environment holds the keyring and git's settings
 func TestTagSignature(t *testing.T) { //nolint:paralleltest

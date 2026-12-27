@@ -28,11 +28,10 @@ type removal struct {
 	rebuild bool
 }
 
-// removals collects what one housekeeping pass over a repo found to have left Arch.
-// A broken sync database or an empty state checkout makes every package look like
-// that, a lost package database makes every file look like an orphan, and a repo
-// directory that is only partly there makes packages look incomplete. So whether to
-// remove any is decided once all of them are known. A row is in it at most once.
+// removals collects what one housekeeping pass over a repo wants to remove, each row
+// at most once. A broken sync database, an empty state checkout, a lost package
+// database or a repo directory that is only partly there would each remove most of the
+// repo, so whether to remove any is decided once all of them are known.
 type removals []removal
 
 // has reports whether the package of a row is already to be removed.
@@ -85,9 +84,9 @@ func (r removal) apply(ctx context.Context, bounds versionbound.Index) {
 	pkg := r.pkg
 	log.Infof("[HK] %s->%s removing: %s", pkg.FullRepo, cmp.Or(purgeBase(pkg), r.orphan), r.reason)
 
-	// the last point where the version we published for this pkgname still exists
-	// anywhere. A package leaving the repos is what a merge upstream looks like from
-	// here, so a bound defeated by our build number has to be reported now or not at all
+	// a package that Arch merged into another one leaves the repos too, and its
+	// published version is only known until here, so a bound our build number defeats
+	// is reported now or not at all
 	if r.file != "" {
 		if n := versionbound.ReportDefeated(bounds, pkg.FullRepo, r.file.Name(), r.file.Version()); n > 0 {
 			buildManager.metrics.defeatedBoundEntries.WithLabelValues(pkg.FullRepo, "purged").Add(float64(n))

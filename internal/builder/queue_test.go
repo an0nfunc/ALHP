@@ -72,11 +72,11 @@ func TestQueueEntry(t *testing.T) { //nolint:paralleltest
 	tests := []struct {
 		name string
 		rows []*ent.DBPackage
-		// pacsift is what it does for a package without a row
+		// pacsift is the script run as pacsift, for a package without a row
 		pacsift string
 		// stale: the .SRCINFO is at another version
 		stale bool
-		// blind: the staging directory can't be read
+		// blind: the waiting directory can't be read
 		blind bool
 		// published is the version of the file in the repo, "" for none
 		published string
@@ -85,7 +85,7 @@ func TestQueueEntry(t *testing.T) { //nolint:paralleltest
 		srcinfo bool
 		// unresolved is what counts as a stale state file
 		unresolved int
-		// latest: the row was marked so
+		// latest: the row was marked latest
 		latest bool
 	}{
 		{name: "queued", rows: []*ent.DBPackage{row}, queued: true, srcinfo: true},

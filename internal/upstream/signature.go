@@ -19,9 +19,10 @@ import (
 )
 
 const (
-	// pacmanGnupgHome is pacman's own keyring, which knows whom Arch trusts.
+	// pacmanGnupgHome is pacman's gpg home. Its trust database says which of the keys
+	// in the keyring Arch trusts.
 	pacmanGnupgHome = "/etc/pacman.d/gnupg"
-	// tagSignatureTimeout bounds one check, which must not hold up its build.
+	// tagSignatureTimeout bounds one check, which must not hold up the build.
 	tagSignatureTimeout = 30 * time.Second
 	pgpSignatureBegin   = "-----BEGIN PGP SIGNATURE-----"
 )
@@ -29,10 +30,11 @@ const (
 // results of checking the signature of a release tag
 const (
 	tagValid = "valid"
-	// tagInvalid is a bad signature, one by a revoked key, or a tag object that is
-	// about another tag or too large
+	// tagInvalid is a bad signature, one by a revoked key, or a tag object that names
+	// another tag or is too large
 	tagInvalid = "invalid"
-	// tagUntrusted is a signature by a key that is unknown, expired or not trusted
+	// tagUntrusted is a signature that expired, or one by a key that is unknown,
+	// expired or not trusted
 	tagUntrusted = "untrusted"
 	tagUnsigned  = "unsigned"
 	// tagFailed is a check that failed on our side
@@ -72,9 +74,8 @@ func (u *Client) reportTagSignature(ctx context.Context, pkgbase, dir, tag strin
 	}
 }
 
-// checkTagSignature checks the tag object of tag in the clone at dir against the
-// keys of gnupgHome.
-// err is the reason for every result but tagValid.
+// checkTagSignature checks the tag object of tag in the clone at dir against the keys
+// and the trust of gnupgHome. err is the reason for every result but tagValid.
 func checkTagSignature(ctx context.Context, dir, tag, gnupgHome string) (result string, err error) {
 	kind, object, err := readTag(ctx, dir, tag)
 	if errors.Is(err, errTagTooLarge) {
@@ -168,7 +169,7 @@ func verifyDetached(ctx context.Context, gnupgHome, data, sig string) (string, e
 	}
 
 	var status, stderr bytes.Buffer
-	// no lock, since the directory is root's
+	// --lock-never, since the directory is root's and gpg cannot create a lock in it
 	cmd := exec.CommandContext(ctx, "gpg", "--homedir", gnupgHome, "--no-permission-warning", "--lock-never", "--batch",
 		"--status-fd", "1", "--verify", sigFile, dataFile)
 	cmd.Stdout, cmd.Stderr = &status, &stderr
@@ -183,8 +184,8 @@ func verifyDetached(ctx context.Context, gnupgHome, data, sig string) (string, e
 }
 
 // tagVerdict reads gpg's status lines. A tag is only valid if every signature on it is
-// good and by a key pacman trusts: the keyring also holds keys that Arch revoked
-// without a sign of it on the key.
+// good and by a key pacman trusts. Being in the keyring is not enough: it also holds
+// keys Arch revoked, and only the trust shows that.
 func tagVerdict(status string) (result string, err error) {
 	signatures, trusted, good := 0, 0, false
 	var reason string

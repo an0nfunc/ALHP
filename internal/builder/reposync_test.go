@@ -189,8 +189,8 @@ func TestSettleAddedWholeEntry(t *testing.T) {
 	}
 }
 
-// Of a row, either everything stays staged or nothing, since the next publish
-// refuses a part of it.
+// Either all files of a row stay staged or none, since the next publish refuses an
+// incomplete build.
 //
 // not parallel: conf, db, the keyring and PATH are shared
 func TestAddStagedKeepsRowTogether(t *testing.T) { //nolint:paralleltest

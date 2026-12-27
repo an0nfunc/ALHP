@@ -185,10 +185,9 @@ func (pkg Package) memberValues(name string, keys ...string) (map[string][]strin
 }
 
 // StrictPkginfo reads all of .PKGINFO and refuses what makepkg does not write.
-// repo-add also takes a line without a =, lets the last line of a key win and sets
-// a variable of its own for any key, so it could read another package than we do. It
-// also drops NUL bytes, and writes a value on a line of its own into the database,
-// where one that starts with % passes for a field.
+// repo-add is laxer: it takes lines without a = and any key, and the last line of a key
+// wins, so it could read another package than we do. It drops NUL bytes and writes each
+// value on its own line, where one that starts with % passes for a database field.
 func (pkg Package) StrictPkginfo() (map[string][]string, error) {
 	content, err := pkg.readMember(PkginfoName)
 	if err != nil {
@@ -241,7 +240,7 @@ func (pkg Package) sameToRepoAdd(content []byte) error {
 	if len(read) > maxMemberSize {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return fmt.Errorf("%s of %s is too large to repo-add", PkginfoName, string(pkg))
+		return fmt.Errorf("%s of %s is too large as bsdtar reads it", PkginfoName, string(pkg))
 	}
 	if err := errors.Join(readErr, cmd.Wait()); err != nil {
 		return fail(err, strings.TrimSpace(stderr.String()))
