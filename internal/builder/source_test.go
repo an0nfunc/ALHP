@@ -273,6 +273,25 @@ func TestReadVersionChecksSrcinfo(t *testing.T) {
 	}
 }
 
+func TestCheckoutSrcinfoLimit(t *testing.T) {
+	t.Parallel()
+
+	const head = "pkgbase = foo\n\tpkgver = 1.0\n\tpkgrel = 1\n\tarch = x86_64\n\npkgname = foo\n"
+	file := filepath.Join(t.TempDir(), ".SRCINFO")
+	for _, tt := range []struct {
+		size    int
+		wantErr bool
+	}{{upstream.MaxSrcinfoSize, false}, {upstream.MaxSrcinfoSize + 1, true}} {
+		content := head + strings.Repeat("\n", tt.size-len(head))
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkoutSrcinfo(filepath.Dir(file)); (err != nil) != tt.wantErr {
+			t.Errorf("%d bytes: checkoutSrcinfo() = %v, want an error: %t", tt.size, err, tt.wantErr)
+		}
+	}
+}
+
 func TestTakeSrcinfo(t *testing.T) {
 	t.Parallel()
 

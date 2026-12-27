@@ -52,6 +52,8 @@ func TestTagSignature(t *testing.T) { //nolint:paralleltest
 		// tag is the git command that makes the tag; none leaves the unsigned one
 		tag    []string
 		change func(t *testing.T, git func(...string) string)
+		// reason is part of what the log says about it
+		reason string
 		// home replaces the directory of the keyring, which has every key but the stranger's
 		home string
 		want string
@@ -64,6 +66,9 @@ func TestTagSignature(t *testing.T) { //nolint:paralleltest
 		}), want: tagInvalid},
 		{name: "signed tag of another version", tag: makeTag("-s", "-u", packager, "-m", "release", other),
 			change: forge(other, func(s string) string { return s }), want: tagInvalid},
+		{name: "tag object too large", tag: sign(packager), change: forge(testkit.Tag, func(s string) string {
+			return strings.Replace(s, "release", strings.Repeat("x", MaxSrcinfoSize), 1)
+		}), want: tagInvalid, reason: "too large"},
 		{name: "unknown key", tag: sign(stranger), want: tagUntrusted},
 		{name: "key not trusted", tag: sign(untrusted), want: tagUntrusted},
 		{name: "expired key", tag: append([]string{"-c", "gpg.program=" + agedGPG}, sign(expired)...), want: tagUntrusted},
@@ -116,8 +121,8 @@ func TestTagSignature(t *testing.T) { //nolint:paralleltest
 			switch {
 			case tt.want == tagValid && len(warnings) != 0:
 				t.Errorf("warned about a valid signature: %q", warnings)
-			case tt.want != tagValid && (len(warnings) != 1 || !strings.Contains(warnings[0], tt.want)):
-				t.Errorf("warnings = %q, want one that says %s", warnings, tt.want)
+			case tt.want != tagValid && (len(warnings) != 1 || !strings.Contains(warnings[0], tt.want) || !strings.Contains(warnings[0], tt.reason)):
+				t.Errorf("warnings = %q, want one that says %s and %q", warnings, tt.want, tt.reason)
 			}
 		})
 	}

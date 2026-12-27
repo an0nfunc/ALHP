@@ -30,7 +30,7 @@ const (
 const (
 	tagValid = "valid"
 	// tagInvalid is a bad signature, one by a revoked key, or a tag object that is
-	// about another tag
+	// about another tag or too large
 	tagInvalid = "invalid"
 	// tagUntrusted is a signature by a key that is unknown, expired or not trusted
 	tagUntrusted = "untrusted"
@@ -77,6 +77,9 @@ func (u *Client) reportTagSignature(ctx context.Context, pkgbase, dir, tag strin
 // err is the reason for every result but tagValid.
 func checkTagSignature(ctx context.Context, dir, tag, gnupgHome string) (result string, err error) {
 	kind, object, err := readTag(ctx, dir, tag)
+	if errors.Is(err, errTagTooLarge) {
+		return tagInvalid, err
+	}
 	if err != nil {
 		return tagFailed, err
 	}
@@ -100,11 +103,25 @@ func checkTagSignature(ctx context.Context, dir, tag, gnupgHome string) (result 
 	return tagVerdict(status)
 }
 
-// readTag returns the type and the content of the object that tag points to.
+var errTagTooLarge = errors.New("the tag object is too large")
+
+// readTag returns the type and the content of the object that tag points to. Its size
+// is asked for first, since git's output is kept in memory.
 func readTag(ctx context.Context, dir, tag string) (kind, object string, err error) {
-	cmd := GitCommand(ctx, "", "--git-dir="+filepath.Join(dir, ".git"), "cat-file", "--batch")
-	cmd.Stdin = strings.NewReader("refs/tags/" + tag + "\n")
-	out, err := cmd.Output()
+	gitDir, ref := "--git-dir="+filepath.Join(dir, ".git"), "refs/tags/"+tag
+	out, err := GitCommand(ctx, "", gitDir, "cat-file", "-s", ref).Output()
+	if err != nil {
+		return "", "", fmt.Errorf("unable to read the size of the tag: %w", err)
+	}
+	if size, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64); err != nil {
+		return "", "", fmt.Errorf("unexpected git cat-file output %q", out)
+	} else if size > MaxSrcinfoSize {
+		return "", "", fmt.Errorf("%w: %d bytes", errTagTooLarge, size)
+	}
+
+	cmd := GitCommand(ctx, "", gitDir, "cat-file", "--batch")
+	cmd.Stdin = strings.NewReader(ref + "\n")
+	out, err = cmd.Output()
 	if err != nil {
 		return "", "", fmt.Errorf("unable to read the tag: %w", err)
 	}

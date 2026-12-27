@@ -125,12 +125,12 @@ func TestFetchSrcinfoRejectsOversizedBody(t *testing.T) {
 	t.Parallel()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(make([]byte, maxSrcinfoSize+1))
+		_, _ = w.Write(make([]byte, MaxSrcinfoSize+1))
 	}))
 	defer srv.Close()
 
 	if _, err := testUpstream(t, srv.URL, nil).FetchSrcinfo(t.Context(), testkit.Pkgbase, testkit.Tag); err == nil {
-		t.Fatal("FetchSrcinfo accepted a body over maxSrcinfoSize")
+		t.Fatal("FetchSrcinfo accepted a body over MaxSrcinfoSize")
 	}
 }
 

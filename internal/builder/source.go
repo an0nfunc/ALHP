@@ -372,6 +372,8 @@ func checkoutSrcinfo(dir string) (*srcinfo.Srcinfo, error) {
 		return nil, err
 	} else if !stat.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", file)
+	} else if stat.Size() > upstream.MaxSrcinfoSize {
+		return nil, fmt.Errorf("%s exceeds %d bytes", file, upstream.MaxSrcinfoSize)
 	}
 	return srcinfo.ParseFile(file)
 }

@@ -45,8 +45,8 @@ const (
 	// fetches them one after another, so without it a single hung connection would
 	// hold the whole queue until the kernel gave up on it.
 	srcinfoTimeout = 30 * time.Second
-	// maxSrcinfoSize caps what a .SRCINFO read may buffer. Real ones are a few KiB.
-	maxSrcinfoSize = 1 << 20
+	// MaxSrcinfoSize caps what a .SRCINFO read may buffer. Real ones are a few KiB.
+	MaxSrcinfoSize = 1 << 20
 	// srcinfoInterval spaces .SRCINFO requests. Raw files count against gitlab's
 	// unauthenticated web limit of 600 requests per 10 minutes per address, which
 	// one cycle's genQueue can need more than; git traffic does not count.
@@ -368,13 +368,13 @@ func (u *Client) requestSrcinfo(ctx context.Context, url string) (string, time.D
 
 	// one byte over the cap, so an oversized body is an error rather than a
 	// truncated .SRCINFO that happens to parse
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSrcinfoSize+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxSrcinfoSize+1))
 	u.record(err == nil)
 	if err != nil {
 		return "", 0, fmt.Errorf("%s: %w", url, err)
 	}
-	if len(body) > maxSrcinfoSize {
-		return "", 0, fmt.Errorf("%s: .SRCINFO exceeds %d bytes", url, maxSrcinfoSize)
+	if len(body) > MaxSrcinfoSize {
+		return "", 0, fmt.Errorf("%s: .SRCINFO exceeds %d bytes", url, MaxSrcinfoSize)
 	}
 
 	return string(body), 0, nil
