@@ -171,6 +171,24 @@ func TestSettleAddedSize(t *testing.T) {
 	}
 }
 
+// An entry with the file name alone may still be of another package.
+func TestSettleAddedWholeEntry(t *testing.T) {
+	t.Parallel()
+
+	file := filepath.Join("/srv/repo", publishRepo, "os/x86_64", "linux-1.0-2.1-x86_64.pkg.tar.zst")
+	for name, change := range map[string]func(entry *repodb.Entry){
+		"other name":    func(entry *repodb.Entry) { entry.Name = "other" },
+		"older version": func(entry *repodb.Entry) { entry.Version = testkit.VersionOld },
+		"newer version": func(entry *repodb.Entry) { entry.Version = "9.0-1.1" },
+	} {
+		entry := inRepo(testkit.Linux, testkit.Linux, testkit.VersionNew, publishRepo)
+		change(&entry)
+		if got := settleAdded([]repodb.Entry{entry}, file); got != addMissing {
+			t.Errorf("%s: settleAdded() = %d, want %d", name, got, addMissing)
+		}
+	}
+}
+
 // Of a row, either everything stays staged or nothing, since the next publish
 // refuses a part of it.
 //

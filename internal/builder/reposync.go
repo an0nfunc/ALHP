@@ -685,14 +685,15 @@ func discardStaged(pkg *ProtoPackage) {
 type addOutcome int
 
 const (
-	// addListed: the database lists this file, at the size it has
+	// addListed: the database lists this file, with its name, version and size
 	addListed addOutcome = iota
 	// addSuperseded: not listed, and its pkgname is listed at the same or a
 	// newer version. repo-add skips such a file with exit status 0, -p below a newer
 	// version and -n at the same one, so it can never be added.
 	addSuperseded
-	// addMissing: not listed for any other reason. Also an entry of another size:
-	// repo-add keeps one of the same version, and clients refuse the file then
+	// addMissing: not listed for any other reason. Also an entry with the file name
+	// and anything else different: repo-add keeps one of the same version, and
+	// clients refuse the file then
 	addMissing
 )
 
@@ -703,6 +704,9 @@ func settleAdded(listing []repodb.Entry, repoFile string) addOutcome {
 	outcome := addMissing
 	for _, p := range listing {
 		if p.Filename == filepath.Base(repoFile) {
+			if p.Name != name || p.Version != version {
+				return addMissing
+			}
 			// a size that cannot be read is no reason to take a listed file away
 			if stat, err := os.Stat(repoFile); err == nil && stat.Size() != p.Size {
 				return addMissing
