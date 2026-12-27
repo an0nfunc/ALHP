@@ -323,6 +323,7 @@ func TestOrphanHeld(t *testing.T) {
 // not parallel: buildManager, alpmHandle and the keyring are shared
 func TestJudgeHeldChecksFiles(t *testing.T) { //nolint:paralleltest
 	withSigningKey(t)
+	withConf(t)
 	withRepoManager(t)
 	h, err := alpm.Initialize(t.TempDir(), t.TempDir())
 	if err != nil {
@@ -363,7 +364,7 @@ func TestJudgeHeldChecksFiles(t *testing.T) { //nolint:paralleltest
 				Pkgbase: heldBase, Packages: []string{heldBase}, MaxVersionBase: "1.0-2", BuildNo: 1, LastVersionBuild: tt.version,
 			}}
 
-			j, _, _ := judgeHeld(&ProtoPackage{Pkgbase: heldBase, DBPackage: &ent.DBPackage{}}, held, own,
+			j, _, _ := judgeHeld(&ProtoPackage{Pkgbase: heldBase, March: testkit.MarchV3, DBPackage: &ent.DBPackage{}}, held, own,
 				[]string{own[0] + ".sig", own[1] + ".sig"})
 			if got, reason := j.outcome(); got != tt.want {
 				t.Errorf("got outcome %d (%s), want %d", got, reason, tt.want)

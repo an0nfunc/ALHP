@@ -227,11 +227,15 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 		}, refused: true},
 		{name: "other pkgbase", harm: func(t *testing.T, dir string) {
 			t.Helper()
-			resign(t, dir, splitLib, "pkgname = foo-libs\npkgbase = bar\npkgver = 1.0-1.1\n")
+			resign(t, dir, splitLib, "pkgname = foo-libs\npkgbase = bar\npkgver = 1.0-1.1\narch = x86_64\n")
 		}, refused: true},
 		{name: "other version", harm: func(t *testing.T, dir string) {
 			t.Helper()
-			resign(t, dir, splitLib, "pkgname = foo-libs\npkgbase = foo\npkgver = 1.0-1.2\n")
+			resign(t, dir, splitLib, "pkgname = foo-libs\npkgbase = foo\npkgver = 1.0-1.2\narch = x86_64\n")
+		}, refused: true},
+		{name: "built for another level", harm: func(t *testing.T, dir string) {
+			t.Helper()
+			resign(t, dir, splitLib, "pkgname = foo-libs\npkgbase = foo\npkgver = 1.0-1.1\narch = x86_64\npackager = ALHP x86-64-v2 <a@b>\n")
 		}, refused: true},
 		{name: "repo-add would reject it", harm: func(t *testing.T, dir string) {
 			t.Helper()
@@ -274,6 +278,7 @@ func TestMovePackagesLive(t *testing.T) { //nolint:paralleltest
 	for _, tt := range tests { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
 			waiting, repoDir, debugDir := withPublishDirs(t)
+			conf.March = []string{testkit.MarchV2, testkit.MarchV3}
 			fake, b := withFakeDB(t, rows...), withRepoManager(t)
 			stateFile(t, "nettle")
 			stateFile(t, testkit.Pkgbase)
@@ -421,6 +426,7 @@ func TestMovePackagesLiveDebugOnly(t *testing.T) { //nolint:paralleltest
 // not parallel: the keyring is shared
 func TestPublishFilesCopyFails(t *testing.T) { //nolint:paralleltest
 	withSigningKey(t)
+	withConf(t)
 	const first, second = "foo-1.0-1.1-x86_64.pkg.tar.zst", "foo-libs-1.0-1.1-x86_64.pkg.tar.zst"
 	staged, repoDir := t.TempDir(), t.TempDir()
 	dests := map[string]string{
@@ -428,7 +434,7 @@ func TestPublishFilesCopyFails(t *testing.T) { //nolint:paralleltest
 		signedPackage(t, staged, second, testkit.Pkgbase): filepath.Join(repoDir, "absent", second),
 	}
 
-	refusal, err := publishFiles(dests, testkit.Pkgbase)
+	refusal, err := publishFiles(dests, testkit.Pkgbase, testkit.MarchV3)
 	if err == nil || refusal != "" {
 		t.Errorf("publishFiles() = %q, %v, want an error", refusal, err)
 	}

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	log "github.com/sirupsen/logrus"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
@@ -75,29 +76,42 @@ func (p *ProtoPackage) checkBuiltPackage(pkg pkgfile.Package) error {
 		return errors.New("has a signature we did not make")
 	}
 
-	return checkPkginfo(pkg, p.Pkgbase)
+	return checkPkginfo(pkg, p.Pkgbase, p.March)
 }
 
-// checkPkginfo refuses pkg unless its .PKGINFO names pkgbase and the pkgname and
-// version of its file name.
-func checkPkginfo(pkg pkgfile.Package, pkgbase string) error {
+// checkPkginfo refuses pkg unless its .PKGINFO names pkgbase and the pkgname,
+// version and arch of its file name. The packager must not name another level than
+// march. It need not name march itself, since flags.yaml sets it freely.
+func checkPkginfo(pkg pkgfile.Package, pkgbase, march string) error {
 	values, err := pkg.StrictPkginfo()
 	if err != nil {
 		return err
 	}
-	for key, want := range map[string]string{"pkgname": pkg.Name(), "pkgbase": pkgbase, "pkgver": pkg.Version()} {
+	for key, want := range map[string]string{"pkgname": pkg.Name(), "pkgbase": pkgbase, "pkgver": pkg.Version(), "arch": *pkg.Arch()} {
 		if got := values[key]; !slices.Equal(got, []string{want}) {
 			return fmt.Errorf("%s in %s is %q, expected %q", key, pkgfile.PkginfoName, got, want)
+		}
+	}
+	for _, packager := range values["packager"] {
+		for _, word := range strings.FieldsFunc(packager, notInLevel) {
+			if word != march && slices.Contains(conf.March, word) {
+				return fmt.Errorf("built for %s, not for %s", word, march)
+			}
 		}
 	}
 
 	return nil
 }
 
-// checkSigned returns why pkg must not be published as a package of pkgbase, ""
-// when it may. An error means the check could not run and says nothing about the
+// notInLevel reports whether r ends the name of a level.
+func notInLevel(r rune) bool {
+	return r != '-' && r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+}
+
+// checkSigned returns why pkg must not be published as a package of pkgbase built
+// for march, "" when it may. An error means the check could not run and says nothing about the
 // package.
-func checkSigned(pkg pkgfile.Package, pkgbase string) (refusal string, err error) {
+func checkSigned(pkg pkgfile.Package, pkgbase, march string) (refusal string, err error) {
 	valid, err := pkg.HasValidSignature()
 	if err != nil {
 		return "", err
@@ -105,7 +119,7 @@ func checkSigned(pkg pkgfile.Package, pkgbase string) (refusal string, err error
 	if !valid {
 		return "no valid signature", nil
 	}
-	if err := checkPkginfo(pkg, pkgbase); noVerdict(err) {
+	if err := checkPkginfo(pkg, pkgbase, march); noVerdict(err) {
 		return "", err
 	} else if err != nil {
 		return err.Error(), nil //nolint:nilerr // it is the verdict

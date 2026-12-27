@@ -301,7 +301,7 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 	}
 
 	// last, since it reads every file in full
-	refusal, err := checkHeld(own, held.row.Pkgbase, held.row.LastVersionBuild)
+	refusal, err := checkHeld(own, held.row.Pkgbase, held.row.LastVersionBuild, pkg.March)
 	if err != nil {
 		log.Errorf("[PB] %s->%s cannot check the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
 		j.checkErr = err
@@ -318,13 +318,13 @@ func judgeHeld(pkg *ProtoPackage, held heldRow, own, sigs []string) (j heldJudge
 
 // checkHeld is checkSigned for every file of a held build, which also have to
 // be of the version the row recorded for it.
-func checkHeld(files []string, pkgbase, version string) (refusal string, err error) {
+func checkHeld(files []string, pkgbase, version, march string) (refusal string, err error) {
 	for _, file := range files {
 		pkg := pkgfile.Package(file)
 		if pkg.Version() != version {
 			return fmt.Sprintf("%s is not version %s", filepath.Base(file), version), nil
 		}
-		refusal, err := checkSigned(pkg, pkgbase)
+		refusal, err := checkSigned(pkg, pkgbase, march)
 		if err != nil {
 			return "", err
 		}

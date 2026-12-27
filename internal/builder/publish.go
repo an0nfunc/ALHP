@@ -233,7 +233,7 @@ func (s *stagedRows) add(dbPkg *ent.DBPackage, file string) *stagedRow {
 // the check. The signature goes first, so no package is ever visible without it.
 // refusal and err are those of checkSigned; with either set nothing got its final
 // name, unless a rename itself failed.
-func publishFiles(dests map[string]string, pkgbase string) (refusal string, err error) {
+func publishFiles(dests map[string]string, pkgbase, march string) (refusal string, err error) {
 	files := slices.Sorted(maps.Keys(dests))
 	defer func() {
 		for _, file := range files {
@@ -250,7 +250,7 @@ func publishFiles(dests map[string]string, pkgbase string) (refusal string, err 
 		if err := Copy(file+".sig", part+".sig"); err != nil && !os.IsNotExist(err) {
 			return "", err
 		}
-		refusal, err := checkSigned(pkgfile.Package(part), pkgbase)
+		refusal, err := checkSigned(pkgfile.Package(part), pkgbase, march)
 		if err != nil {
 			return "", err
 		}
@@ -513,7 +513,7 @@ func publishStaged(ctx context.Context, fullRepo string, staged *stagedRows, rep
 		if refusal == "" {
 			dests := destinations(row.files, repoDir)
 			maps.Copy(dests, destinations(debug, debugDir))
-			refusal, err = publishFiles(dests, row.dbPkg.Pkgbase)
+			refusal, err = publishFiles(dests, row.dbPkg.Pkgbase, march)
 			if errors.Is(err, pkgfile.ErrNoVerdict) {
 				log.Errorf("[MOVE] %s->%s cannot be checked, leaving in %s: %v", fullRepo, row.dbPkg.Pkgbase, waitingDir, err)
 				staged.kept[keptReasonUnchecked] += len(dests)
@@ -546,7 +546,7 @@ func publishStaged(ctx context.Context, fullRepo string, staged *stagedRows, rep
 
 	// debug packages whose row has nothing else to publish
 	for base, files := range staged.debug {
-		refusal, err := publishFiles(destinations(files, debugDir), base)
+		refusal, err := publishFiles(destinations(files, debugDir), base, march)
 		if errors.Is(err, pkgfile.ErrNoVerdict) {
 			log.Errorf("[MOVE] %s->%s debug package cannot be checked, leaving in %s: %v", fullRepo, base, waitingDir, err)
 			staged.kept[keptReasonUnchecked] += len(files)

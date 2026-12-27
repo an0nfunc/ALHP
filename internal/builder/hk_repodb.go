@@ -132,7 +132,7 @@ func checkRepoFile(ctx context.Context, fullRepo string, pkg pkgfile.Package) (r
 	if err != nil {
 		return "", err
 	}
-	return checkSigned(pkg, row.Pkgbase)
+	return checkSigned(pkg, row.Pkgbase, march)
 }
 
 // diffRepoDB works out how to bring a repo db back in line with the packages on
