@@ -28,8 +28,8 @@ import (
 )
 
 // fakeDB answers every query with those of rows whose id or one of whose
-// packages is among its arguments, or with all rows of a repo if its name and march
-// are the only arguments. It records the updates instead of applying them.
+// packages is among its arguments, or with all rows of a repo or of a status if that
+// is all it asks for. It records the updates instead of applying them.
 type fakeDB struct {
 	rows []*ent.DBPackage
 	// fail makes an update that contains it fail, "" for none. Every update contains
@@ -61,6 +61,9 @@ func (f *fakeDB) Query(_ context.Context, _ string, args, v any) error {
 	list, _ := args.([]any)
 	found := slices.DeleteFunc(slices.Clone(f.rows), func(row *ent.DBPackage) bool {
 		if len(list) == 2 && fmt.Sprint(list...) == fmt.Sprint(row.Repository, row.March) {
+			return false
+		}
+		if len(list) == 1 && fmt.Sprint(list[0]) == string(row.Status) {
 			return false
 		}
 		return !slices.ContainsFunc(list, func(arg any) bool {

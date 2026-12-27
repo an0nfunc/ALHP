@@ -126,6 +126,9 @@ func Run(o Options) {
 	if err := requeueTransient(ctx, db); err != nil {
 		log.Panicf("requeueing transient packages failed: %v", err)
 	}
+	if err := requeueUnstaged(ctx); err != nil {
+		log.Panicf("requeueing packages without a staged build failed: %v", err)
+	}
 
 	buildManager = &BuildManager{
 		repoPurge:    make(map[string]chan []*ProtoPackage),
@@ -300,6 +303,28 @@ func requeueTransient(ctx context.Context, client *ent.Client) error {
 
 	if requeued > 0 {
 		log.Infof("[SEED] requeued %d packages left mid-build by the last run", requeued)
+	}
+	return nil
+}
+
+// requeueUnstaged queues the stable rows that say built while nothing is staged for
+// them, which a process killed between the two leaves behind. Startup only, like
+// requeueTransient: nothing builds yet, so no build can be about to stage its files.
+// One that was published but not marked latest is settled by isEligible, which finds
+// the published files.
+func requeueUnstaged(ctx context.Context) error {
+	rows, err := db.DBPackage.Query().Where(dbpackage.StatusEQ(dbpackage.StatusBuilt)).All(ctx)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if hasWaitingArtifacts(row.Repository.String()+"-"+row.March, row) {
+			continue
+		}
+		if err := row.Update().SetStatus(dbpackage.StatusQueued).ClearTagRev().Exec(ctx); err != nil {
+			return err
+		}
+		log.Infof("[SEED] requeued %s-%s->%s, its build was never staged", row.Repository, row.March, row.Pkgbase)
 	}
 	return nil
 }

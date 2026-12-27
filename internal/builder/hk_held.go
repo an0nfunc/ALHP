@@ -30,11 +30,18 @@ func waitingMatches(files, packages []string) bool {
 // hasWaitingArtifacts reports whether the waiting dir still holds a build for this
 // row, which means movePackagesLive has yet to publish it and it must be left alone.
 func hasWaitingArtifacts(fullRepo string, dbPkg *ent.DBPackage) bool {
-	files, err := filepath.Glob(filepath.Join(conf.Basedir.Work, waitingDir, fullRepo, "*.pkg.tar.zst"))
-	if err != nil {
+	// not filepath.Glob, which finds nothing in a directory it can't read
+	entries, err := os.ReadDir(filepath.Join(conf.Basedir.Work, waitingDir, fullRepo))
+	if err != nil && !os.IsNotExist(err) {
 		// an unreadable waiting dir is not evidence the build is gone
 		log.Warningf("[HK] unable to read %s for %s: %v", waitingDir, fullRepo, err)
 		return true
+	}
+	var files []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".pkg.tar.zst") {
+			files = append(files, e.Name())
+		}
 	}
 	return waitingMatches(files, dbPkg.Packages)
 }

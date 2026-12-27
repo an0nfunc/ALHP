@@ -1,10 +1,14 @@
 package builder
 
 import (
+	"os"
 	"testing"
 
 	"somegit.dev/ALHP/ALHP.GO/ent"
+	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/config"
+	"somegit.dev/ALHP/ALHP.GO/internal/testkit"
+	"somegit.dev/ALHP/ALHP.GO/internal/upstream"
 )
 
 // seededRow goes through the real seed helper so the histories below exercise
@@ -98,5 +102,77 @@ func TestNetworkIsolationDefaultsOn(t *testing.T) { //nolint:paralleltest
 	conf.Build.NetworkIsolation = &off
 	if networkIsolationEnabled() {
 		t.Error("explicit false must disable")
+	}
+}
+
+// not parallel: conf and db are shared
+func TestRequeueUnstaged(t *testing.T) { //nolint:paralleltest
+	const file = "foo-1.0-1.1-x86_64.pkg.tar.zst"
+	for _, tt := range []struct { //nolint:paralleltest
+		name   string
+		status dbpackage.Status
+		staged string
+		// unreadable: nobody can tell what is staged
+		unreadable bool
+		want       bool
+	}{
+		{name: "nothing staged", status: dbpackage.StatusBuilt, want: true},
+		{name: "staged", status: dbpackage.StatusBuilt, staged: file},
+		{name: "another package staged", status: dbpackage.StatusBuilt, staged: testkit.OtherFile, want: true},
+		{name: "staging directory unreadable", status: dbpackage.StatusBuilt, staged: file, unreadable: true},
+		{name: "published", status: dbpackage.StatusLatest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			waiting, _, _ := withPublishDirs(t)
+			fake := withFakeDB(t, &ent.DBPackage{
+				ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase}, Repository: testkit.RepoExtra, March: testkit.MarchV3,
+				Status: tt.status,
+			})
+			if tt.staged != "" {
+				if err := os.MkdirAll(waiting, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				testkit.StagedPackage(t, waiting, tt.staged, testkit.Pkgbase)
+			}
+			if tt.unreadable {
+				if err := os.RemoveAll(waiting); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(waiting, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := requeueUnstaged(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(fake.updated(string(dbpackage.StatusQueued), `"tag_rev" = NULL`)) == 1; got != tt.want {
+				t.Errorf("queued again: %t, want %t (%v)", got, tt.want, fake.updates)
+			}
+		})
+	}
+}
+
+// A process can also be killed after its build was published and before the row says
+// latest. Queued again, such a row must not be built a second time.
+//
+// not parallel: conf and db are shared
+func TestPublishedBuildQueuedAgain(t *testing.T) { //nolint:paralleltest
+	for published, want := range map[string]bool{testkit.VersionNew: false, testkit.VersionOld: true} {
+		_, repoDir, _ := withPublishDirs(t)
+		fake := withFakeDB(t, &ent.DBPackage{
+			ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase}, Repository: testkit.RepoExtra, March: testkit.MarchV3,
+			Status: dbpackage.StatusQueued,
+		})
+		testkit.StagedPackage(t, repoDir, "foo-"+published+"-x86_64.pkg.tar.zst", testkit.Pkgbase)
+		p := &ProtoPackage{Pkgbase: testkit.Pkgbase, Arch: conf.Arch, FullRepo: publishRepo, Version: testkit.VersionTarget,
+			DBPackage: dbRow(t, 1), State: &upstream.StateInfo{TagRev: testkit.Rev}}
+
+		if got := p.isEligible(t.Context()); got != want {
+			t.Errorf("%s published: isEligible() = %t, want %t", published, got, want)
+		}
+		if got := len(fake.updated(string(dbpackage.StatusLatest), testkit.Rev)) == 1; got == want {
+			t.Errorf("%s published: marked latest = %t, want %t", published, got, !want)
+		}
 	}
 }
