@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -18,7 +19,8 @@ import (
 )
 
 const (
-	archKeyring = "/usr/share/pacman/keyrings/archlinux.gpg"
+	// pacmanGnupgHome is pacman's own keyring, which knows whom Arch trusts.
+	pacmanGnupgHome = "/etc/pacman.d/gnupg"
 	// tagSignatureTimeout bounds one check, which must not hold up its build.
 	tagSignatureTimeout = 30 * time.Second
 	pgpSignatureBegin   = "-----BEGIN PGP SIGNATURE-----"
@@ -29,10 +31,12 @@ const (
 	tagValid = "valid"
 	// tagInvalid is a bad signature, one by a revoked key, or a tag object that is
 	// about another tag
-	tagInvalid  = "invalid"
-	tagUnsigned = "unsigned"
-	// tagUnchecked is no verdict: an unknown or expired key, or a check that failed
-	tagUnchecked = "unchecked"
+	tagInvalid = "invalid"
+	// tagUntrusted is a signature by a key that is unknown, expired or not trusted
+	tagUntrusted = "untrusted"
+	tagUnsigned  = "unsigned"
+	// tagFailed is a check that failed on our side
+	tagFailed = "failed"
 )
 
 var tagSignatures = newTagSignatures()
@@ -44,7 +48,7 @@ func newTagSignatures() *prometheus.CounterVec {
 		Name: "tag_signature_total",
 		Help: "Release tags cloned from Arch, by the result of checking their signature",
 	}, []string{"result"})
-	for _, result := range []string{tagValid, tagInvalid, tagUnsigned, tagUnchecked} {
+	for _, result := range []string{tagValid, tagInvalid, tagUntrusted, tagUnsigned, tagFailed} {
 		c.WithLabelValues(result)
 	}
 	return c
@@ -57,7 +61,7 @@ func (u *Client) reportTagSignature(ctx context.Context, pkgbase, dir, tag strin
 	checkCtx, cancel := context.WithTimeout(ctx, tagSignatureTimeout)
 	defer cancel()
 
-	result, err := checkTagSignature(checkCtx, dir, tag, u.keyring)
+	result, err := checkTagSignature(checkCtx, dir, tag, u.gnupgHome)
 	// a shutdown says nothing about the tag
 	if ctx.Err() != nil {
 		return
@@ -68,12 +72,13 @@ func (u *Client) reportTagSignature(ctx context.Context, pkgbase, dir, tag strin
 	}
 }
 
-// checkTagSignature checks the tag object of tag in the clone at dir against keyring.
+// checkTagSignature checks the tag object of tag in the clone at dir against the
+// keys of gnupgHome.
 // err is the reason for every result but tagValid.
-func checkTagSignature(ctx context.Context, dir, tag, keyring string) (result string, err error) {
+func checkTagSignature(ctx context.Context, dir, tag, gnupgHome string) (result string, err error) {
 	kind, object, err := readTag(ctx, dir, tag)
 	if err != nil {
-		return tagUnchecked, err
+		return tagFailed, err
 	}
 	if kind != "tag" {
 		return tagUnsigned, errors.New("it is a lightweight tag")
@@ -88,9 +93,9 @@ func checkTagSignature(ctx context.Context, dir, tag, keyring string) (result st
 		return tagUnsigned, errors.New("it has no PGP signature")
 	}
 
-	status, err := gpgv(ctx, keyring, object[:begin], object[begin:])
+	status, err := verifyDetached(ctx, gnupgHome, object[:begin], object[begin:])
 	if err != nil {
-		return tagUnchecked, err
+		return tagFailed, err
 	}
 	return tagVerdict(status)
 }
@@ -128,8 +133,9 @@ func tagHeader(object, key string) string {
 	return ""
 }
 
-// gpgv checks the detached signature sig of data and returns gpgv's status lines.
-func gpgv(ctx context.Context, keyring, data, sig string) (string, error) {
+// verifyDetached checks the detached signature sig of data against the keys of
+// gnupgHome and returns gpg's status lines.
+func verifyDetached(ctx context.Context, gnupgHome, data, sig string) (string, error) {
 	tmp, err := os.MkdirTemp("", "tag-signature-")
 	if err != nil {
 		return "", err
@@ -137,14 +143,6 @@ func gpgv(ctx context.Context, keyring, data, sig string) (string, error) {
 	defer func() {
 		_ = os.RemoveAll(tmp)
 	}()
-
-	// gpgv reads no armored keyring, and pacman's is one. Converted for every check,
-	// so an update of the keyring package needs no restart.
-	ring := filepath.Join(tmp, "ring.gpg")
-	if err := runGPG(ctx, nil, "gpg", "--batch", "--homedir", tmp, "--output", ring, "--dearmor", "--", keyring); err != nil {
-		return "", fmt.Errorf("unable to read the keyring: %w", err)
-	}
-
 	dataFile, sigFile := filepath.Join(tmp, "data"), filepath.Join(tmp, "sig")
 	for file, content := range map[string]string{dataFile: data, sigFile: sig} {
 		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
@@ -152,50 +150,59 @@ func gpgv(ctx context.Context, keyring, data, sig string) (string, error) {
 		}
 	}
 
-	var status bytes.Buffer
-	err = runGPG(ctx, &status, "gpgv", "--homedir", tmp, "--status-fd", "1", "--keyring", ring, "--", sigFile, dataFile)
-	// gpgv exits non-zero for a bad signature and for a missing key alike, so only
-	// an exit without a status is a failed check
+	var status, stderr bytes.Buffer
+	// no lock, since the directory is root's
+	cmd := exec.CommandContext(ctx, "gpg", "--homedir", gnupgHome, "--no-permission-warning", "--lock-never", "--batch",
+		"--status-fd", "1", "--verify", sigFile, dataFile)
+	cmd.Stdout, cmd.Stderr = &status, &stderr
+	cmd.WaitDelay = time.Second
+	err = cmd.Run()
+	// gpg exits non-zero for a bad signature and for a missing key alike, so only an
+	// exit without a status is a failed check
 	if status.Len() == 0 || ctx.Err() != nil {
-		return "", fmt.Errorf("no answer from gpgv: %w", errors.Join(ctx.Err(), err))
+		return "", fmt.Errorf("no answer from gpg: %w (%s)", errors.Join(ctx.Err(), err), strings.TrimSpace(stderr.String()))
 	}
 	return status.String(), nil
 }
 
-// runGPG runs one of the gpg tools and puts what it says into the error.
-func runGPG(ctx context.Context, stdout *bytes.Buffer, tool string, args ...string) error {
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, tool, args...)
-	cmd.Stderr = &stderr
-	if stdout != nil {
-		cmd.Stdout = stdout
-	}
-	cmd.WaitDelay = time.Second
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s: %w (%s)", tool, err, strings.TrimSpace(stderr.String()))
-	}
-	return nil
-}
-
-// tagVerdict reads gpgv's status lines. One bad signature outweighs a good one.
+// tagVerdict reads gpg's status lines. A tag is only valid if every signature on it is
+// good and by a key pacman trusts: the keyring also holds keys that Arch revoked
+// without a sign of it on the key.
 func tagVerdict(status string) (result string, err error) {
-	result, err = tagUnchecked, errors.New("gpgv gave no verdict")
+	signatures, trusted, good := 0, 0, false
+	var reason string
 	for line := range strings.SplitSeq(status, "\n") {
 		line, ok := strings.CutPrefix(line, "[GNUPG:] ")
 		if !ok {
 			continue
 		}
-		keyword, _, _ := strings.Cut(line, " ")
+		keyword, value, _ := strings.Cut(line, " ")
 		switch keyword {
-		case "BADSIG", "REVKEYSIG":
+		case "ERROR":
+			// without its keyring gpg reports every key as unknown
+			if strings.HasPrefix(value, "add_keyblock_resource") || strings.HasPrefix(value, "keydb_search") {
+				return tagFailed, errors.New(line)
+			}
+		// NODATA: what the tag has in place of a signature is none
+		case "BADSIG", "REVKEYSIG", "NODATA":
 			return tagInvalid, errors.New(line)
 		case "GOODSIG":
-			result, err = tagValid, nil
+			signatures, good = signatures+1, true
 		case "ERRSIG", "EXPSIG", "EXPKEYSIG":
-			if result != tagValid {
-				err = errors.New(line)
+			signatures, good, reason = signatures+1, false, line
+		case "TRUST_FULLY", "TRUST_ULTIMATE":
+			if good {
+				trusted++
 			}
+		case "TRUST_UNDEFINED", "TRUST_NEVER", "TRUST_MARGINAL":
+			reason = line
 		}
 	}
-	return result, err
+	switch {
+	case signatures == 0:
+		return tagFailed, errors.New("gpg gave no verdict")
+	case trusted < signatures:
+		return tagUntrusted, errors.New(cmp.Or(reason, "gpg gave no trust"))
+	}
+	return tagValid, nil
 }

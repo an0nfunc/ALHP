@@ -107,8 +107,8 @@ type Client struct {
 	client   *http.Client
 	Clone    func(ctx context.Context, url, ref, dir string) error
 	cacheDir string
-	// keyring holds the keys release tags are signed with
-	keyring string
+	// gnupgHome holds the keys release tags are checked against
+	gnupgHome string
 
 	maxRetries     uint64
 	attemptTimeout time.Duration
@@ -175,7 +175,7 @@ func New(dir string, maxRetries uint64) (*Client, error) {
 		client:         newSrcinfoClient(),
 		Clone:          gitClone,
 		cacheDir:       dir,
-		keyring:        archKeyring,
+		gnupgHome:      pacmanGnupgHome,
 		maxRetries:     maxRetries,
 		attemptTimeout: cloneAttemptTimeout,
 		maxDuration:    cloneMaxDuration,
