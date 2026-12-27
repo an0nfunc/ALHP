@@ -1,7 +1,9 @@
 package builder
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -75,13 +77,23 @@ func housekeeping(ctx context.Context, repo, march string, index soname.Index, w
 		dbPkg, err := mPackage.DBPackage(ctx, db)
 		switch {
 		case ent.IsNotFound(err):
-			log.Infof("[HK] removing orphan %s->%s", fullRepo, filepath.Base(path))
-			pkg := &ProtoPackage{
-				FullRepo: *mPackage.FullRepo(),
-				PkgFiles: []string{path},
-				March:    *mPackage.MArch(),
+			pkgbase, err := mPackage.Pkgbase()
+			if errors.Is(err, os.ErrNotExist) {
+				// purged since the files were listed
+				continue
 			}
-			buildManager.repoPurge[pkg.FullRepo] <- []*ProtoPackage{pkg}
+			rem := removal{
+				pkg:    &ProtoPackage{FullRepo: *mPackage.FullRepo(), PkgFiles: []string{path}, March: *mPackage.MArch()},
+				reason: "no package claims " + filepath.Base(path),
+				orphan: cmp.Or(pkgbase, filepath.Base(path)),
+				purge:  true,
+			}
+			// the other files of a blacklisted package, whose row is gone with the first
+			if pkgbase != "" && glob.MatchGlobList(pkgbase, conf.Blacklist.Packages) {
+				rem.apply(ctx, bounds)
+			} else {
+				gone.add(rem)
+			}
 			continue
 		case ent.IsNotSingular(err):
 			// a stale row still claims this pkgname after an upstream pkgname move.

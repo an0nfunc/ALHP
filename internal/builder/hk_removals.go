@@ -1,6 +1,7 @@
 package builder
 
 import (
+	"cmp"
 	"context"
 
 	log "github.com/sirupsen/logrus"
@@ -9,10 +10,13 @@ import (
 	"somegit.dev/ALHP/ALHP.GO/internal/versionbound"
 )
 
-// removal takes one package out because it is no longer in Arch.
+// removal takes one package out because it is no longer in Arch, or a file no row
+// claims.
 type removal struct {
 	pkg    *ProtoPackage
 	reason string
+	// orphan is the pkgbase of a file without a row, or its name if that can't be read
+	orphan string
 	// file is the published file that showed it, "" if the row did
 	file pkgfile.Package
 	// purge withdraws the published files, deleteRow deletes the row
@@ -21,18 +25,22 @@ type removal struct {
 
 // removals collects what one housekeeping pass over a repo found to have left Arch.
 // A broken sync database or an empty state checkout makes every package look like
-// that, so whether to remove any is decided once all of them are known.
+// that, and a lost package database makes every file look like an orphan, so whether
+// to remove any is decided once all of them are known.
 type removals struct {
 	list []removal
 	rows map[int]struct{}
 }
 
 func (r *removals) add(rem removal) {
+	r.list = append(r.list, rem)
+	if rem.pkg.DBPackage == nil {
+		return
+	}
 	if r.rows == nil {
 		r.rows = make(map[int]struct{})
 	}
 	r.rows[rem.pkg.DBPackage.ID] = struct{}{}
-	r.list = append(r.list, rem)
 }
 
 // has reports whether the package of a row is already to be removed.
@@ -43,7 +51,8 @@ func (r *removals) has(row *ent.DBPackage) bool {
 
 // plausible reports whether the removals are few enough among the rows of the repo
 // to be believed. The published ones have a limit of their own, or a repo with many
-// rows and few published packages could lose all of those.
+// rows and few published packages could lose all of those. Orphans count as published
+// ones, by pkgbase, since a split package leaves many files.
 func (r *removals) plausible(rows []*ent.DBPackage) bool {
 	published, withdrawn := 0, 0
 	for _, row := range rows {
@@ -51,18 +60,23 @@ func (r *removals) plausible(rows []*ent.DBPackage) bool {
 			published++
 		}
 	}
+	orphans := make(map[string]struct{})
 	for _, rem := range r.list {
-		if rem.purge || rem.pkg.DBPackage.RepoVersion != "" {
+		if rem.orphan != "" {
+			orphans[rem.orphan] = struct{}{}
+		} else if rem.purge || rem.pkg.DBPackage.RepoVersion != "" {
 			withdrawn++
 		}
 	}
-	return len(r.list) <= max(1, len(rows)/maxDBFixFraction) && withdrawn <= max(1, published/maxDBFixFraction)
+	withdrawn += len(orphans)
+	return len(r.rows) <= max(1, len(rows)/maxDBFixFraction) && withdrawn <= max(1, published/maxDBFixFraction)
 }
 
 // apply removes the collected packages, or none if there are too many.
 func (r *removals) apply(ctx context.Context, fullRepo string, rows []*ent.DBPackage, bounds versionbound.Index) {
 	if !r.plausible(rows) {
-		log.Errorf("[HK/%s] %d of %d packages seem to have left Arch, removing none of them", fullRepo, len(r.list), len(rows))
+		log.Errorf("[HK/%s] %d packages and files to remove are too many for a repo of %d packages, removing none of them",
+			fullRepo, len(r.list), len(rows))
 		return
 	}
 	for _, rem := range r.list {
@@ -72,7 +86,7 @@ func (r *removals) apply(ctx context.Context, fullRepo string, rows []*ent.DBPac
 
 func (r removal) apply(ctx context.Context, bounds versionbound.Index) {
 	pkg := r.pkg
-	log.Infof("[HK] %s->%s removing: %s", pkg.FullRepo, pkg.DBPackage.Pkgbase, r.reason)
+	log.Infof("[HK] %s->%s removing: %s", pkg.FullRepo, cmp.Or(purgeBase(pkg), r.orphan), r.reason)
 
 	// the last point where the version we published for this pkgname still exists
 	// anywhere. A package leaving the repos is what a merge upstream looks like from

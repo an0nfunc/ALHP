@@ -96,8 +96,10 @@ func TestHousekeepingRemovals(t *testing.T) { //nolint:paralleltest
 		arch, state []string
 		// harm changes the setup
 		harm func(t *testing.T, fake *fakeDB, repoDir string)
-		// purged are the packages withdrawn, deleted the rows deleted
+		// purged are the packages withdrawn, orphans the number of files without a row,
+		// deleted the rows deleted
 		purged  []string
+		orphans int
 		deleted []int
 	}{
 		{name: "nothing left Arch", arch: all, state: states},
@@ -129,11 +131,29 @@ func TestHousekeepingRemovals(t *testing.T) { //nolint:paralleltest
 		}},
 		// one removal per loop, which together are too many
 		{name: "one left Arch, another without a state file", arch: []string{foo, split, baz}, state: []string{foo, bar}},
+		{name: "files of one package without a row", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
+			t.Helper()
+			fake.rows = fake.rows[1:]
+		}, orphans: 2},
+		{name: "package database empty", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
+			t.Helper()
+			fake.rows = nil
+		}},
+		{name: "one left Arch, another without a row", arch: []string{foo, split, baz}, state: states,
+			harm: func(t *testing.T, fake *fakeDB, _ string) {
+				t.Helper()
+				fake.rows = slices.Delete(fake.rows, 2, 3)
+			}},
+		{name: "blacklisted files without a row", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
+			t.Helper()
+			conf.Blacklist.Packages = []string{"*"}
+			fake.rows = nil
+		}, orphans: 4},
 		{name: "all blacklisted", arch: all, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
 			t.Helper()
 			conf.Blacklist.Packages = []string{"ba*"}
 			fake.rows = fake.rows[1:]
-		}, purged: []string{"", "", bar, baz}, deleted: []int{2, 3}},
+		}, purged: []string{bar, baz}, orphans: 2, deleted: []int{2, 3}},
 		{name: "row can't be deleted", arch: []string{foo, split, baz}, state: states, harm: func(t *testing.T, fake *fakeDB, _ string) {
 			t.Helper()
 			fake.failAll = errors.New("connection refused")
@@ -170,8 +190,16 @@ func TestHousekeepingRemovals(t *testing.T) { //nolint:paralleltest
 
 			close(b.repoPurge[publishRepo])
 			var purged []string
+			orphans := 0
 			for pkgs := range b.repoPurge[publishRepo] {
-				purged = append(purged, purgeBase(pkgs[0]))
+				if base := purgeBase(pkgs[0]); base != "" {
+					purged = append(purged, base)
+				} else {
+					orphans += len(pkgs[0].PkgFiles)
+				}
+			}
+			if orphans != tt.orphans {
+				t.Errorf("purged %d files without a row, want %d", orphans, tt.orphans)
 			}
 			slices.Sort(purged)
 			if !slices.Equal(purged, tt.purged) {
