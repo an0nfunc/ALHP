@@ -198,7 +198,7 @@ func updateRepoDB(ctx context.Context, fullRepo, tool string, opts, targets []st
 	before, beforeErr := os.Stat(dbFile)
 
 	buildManager.announcer.hold(fullRepo)
-	args := slices.Concat([]string{"-s", "-v", "-k", pkgfile.SigningKey()}, opts, []string{dbFile}, targets)
+	args := slices.Concat([]string{"-s", "-v", "-k", pkgfile.SigningKey()}, opts, []string{"--", dbFile}, targets)
 	res, err := exec.CommandContext(ctx, tool, args...).CombinedOutput()
 	log.Debug(string(res))
 	if err != nil {

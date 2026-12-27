@@ -580,6 +580,19 @@ func TestUpdateRepoDB(t *testing.T) { //nolint:paralleltest
 	}
 }
 
+// A name is never read as an option.
+//
+// not parallel: conf, the keyring and PATH are shared
+func TestUpdateRepoDBOptionAsName(t *testing.T) { //nolint:paralleltest
+	withSigningKey(t)
+	withRepoTools(t)
+
+	// repo-remove fails on a name that is not listed
+	if _, err := updateRepoDB(t.Context(), publishRepo, "repo-remove", nil, []string{"--nocolor"}); err == nil {
+		t.Error("took the name for an option")
+	}
+}
+
 // repo-add can succeed on a damaged database, and then keeps only what it could
 // read and replaces the backups the repair needs.
 //
