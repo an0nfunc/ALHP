@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Jguer/go-alpm/v2"
+	"github.com/prometheus/client_golang/prometheus"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
@@ -250,11 +251,89 @@ func TestTakeoverCounter(t *testing.T) {
 	}
 }
 
-func TestPromotionSteps(t *testing.T) {
-	t.Parallel()
+// not parallel: conf, db and buildManager are shared
+func TestPromote(t *testing.T) { //nolint:paralleltest
+	const built = `"last_version_build" = `
+	tests := []struct {
+		name string
+		// fail is part of the update that fails
+		fail string
+		// blocked: the waiting directory cannot be written
+		blocked bool
+		// done: the package is not to be built
+		done bool
+		// staged: the held build is
+		staged bool
+		// undone: the row was made ready for a build
+		undone bool
+	}{
+		{name: "promoted", done: true, staged: true},
+		{name: "row not written", fail: `"tag_rev" = $`, undone: true},
+		{name: "not staged", blocked: true, undone: true},
+		{name: "neither staged nor undone", blocked: true, fail: `"tag_rev" = NULL`, done: true},
+	}
+	for _, tt := range tests { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			withPublishDirs(t)
+			b := withRepoManager(t)
+			b.metrics.prebuildPromoted = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "promoted", Help: "promoted"},
+				[]string{labelRepository})
+			b.metrics.prebuildDropped = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "dropped", Help: "dropped"},
+				[]string{"level", "reason"})
+			fake := withFakeDB(t, &ent.DBPackage{ID: 1, Pkgbase: heldBase, Packages: []string{heldBase},
+				Status: dbpackage.StatusQueued, LastVersionBuild: testkit.VersionOld, Lto: dbpackage.LtoDisabled})
+			row, err := db.DBPackage.Get(t.Context(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fake.rows = append(fake.rows, &ent.DBPackage{ID: 2, Pkgbase: heldBase, Lto: dbpackage.LtoEnabled})
+			levelRow, err := db.DBPackage.Get(t.Context(), 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			waiting := (*level)(nil).targetDir(publishRepo)
+			if tt.blocked {
+				if err := os.MkdirAll(filepath.Dir(filepath.Dir(waiting)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Dir(waiting), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			file := heldPackage(t, t.TempDir(), heldFile, heldBase)
+			if err := os.WriteFile(file+".sig", nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			fake.fail = tt.fail
 
-	if got := promotionSteps(); !slices.Equal(got, []promotionStep{stepOwn, stepMove, stepFinish}) {
-		t.Errorf("got %v", got)
+			pkg := &ProtoPackage{Pkgbase: heldBase, FullRepo: publishRepo, DBPackage: row}
+			done := b.promote(t.Context(), pkg, heldRow{level: &level{name: levelTesting}, row: levelRow}, []string{file}, &takeover{
+				packages: []string{heldBase}, counter: buildCounter{base: heldTag, no: 1}, version: heldTag, tagRev: "tag",
+				lto: dbpackage.LtoEnabled, lastVersionBuild: testkit.VersionNew,
+			})
+			if done != tt.done {
+				t.Errorf("promote() = %t, want %t", done, tt.done)
+			}
+			var want []string
+			if tt.staged {
+				want = withSig(heldFile)
+			}
+			if !tt.blocked {
+				if got := dirNames(t, waiting); !slices.Equal(got, want) {
+					t.Errorf("staged %v, want %v", got, want)
+				}
+			}
+			// what the publish asks of a row
+			recorded := fake.updated(built, string(dbpackage.StatusBuilt), testkit.VersionNew, `"tag_rev" = $`, heldBase)
+			if got := len(recorded) == 1; got != (tt.fail != `"tag_rev" = $`) {
+				t.Errorf("recorded the build: %t (%v)", got, fake.updates)
+			}
+			undone := fake.updated(built, string(dbpackage.StatusQueued), testkit.VersionOld, string(dbpackage.LtoDisabled),
+				`"tag_rev" = NULL`, `"sonames" = NULL`)
+			if got := len(undone) == 1; got != tt.undone {
+				t.Errorf("made the row ready for a build: %t, want %t (%v)", got, tt.undone, fake.updates)
+			}
+		})
 	}
 }
 

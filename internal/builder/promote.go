@@ -201,23 +201,6 @@ func takeoverCounter(stable, held buildCounter) (buildCounter, bool) {
 	return held, true
 }
 
-type promotionStep int
-
-const (
-	stepOwn promotionStep = iota
-	stepMove
-	stepFinish
-)
-
-// promotionSteps is the order a promotion runs in. The row owns the files
-// before they are staged, since the publish finds a staged file's row through
-// its packages and a later rebuild must get the next number; if the process
-// dies after stepMove, the next cycle sees the build staged and the publish
-// marks the row.
-func promotionSteps() []promotionStep {
-	return []promotionStep{stepOwn, stepMove, stepFinish}
-}
-
 // heldDirFiles lists the files of a level's held directory for fullRepo, and the
 // signatures among them.
 func heldDirFiles(l *level, fullRepo string) (files, sigs []string, err error) {
@@ -387,59 +370,74 @@ func (b *BuildManager) takeHeld(ctx context.Context, pkg *ProtoPackage) bool {
 	return b.promote(ctx, pkg, held, own, &t)
 }
 
-// promote runs promotionSteps. A failure before the files are staged leaves the
-// package to be built.
+// promote records a held build on pkg's row and then stages it. The row comes first
+// because the publish refuses a staged build its row does not vouch for. If the
+// process dies in between, the row is built with nothing staged, which housekeeping
+// queues again. It reports whether pkg is taken care of; false leaves it to be built.
 func (b *BuildManager) promote(ctx context.Context, pkg *ProtoPackage, held heldRow, own []string, t *takeover) bool {
-	for _, step := range promotionSteps() {
-		switch step {
-		case stepOwn:
-			// the old sonames must not be held against the new files should the
-			// process die before stepFinish
-			err := pkg.DBPackage.Update().SetPackages(t.packages).SetBuildNo(t.counter.no).
-				SetMaxVersionBase(t.counter.base).ClearSonames().SetSonamesFiles(false).Exec(ctx)
-			if err != nil {
-				log.Errorf("[PB] %s->%s error taking over the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
-				return false
-			}
-		case stepMove:
-			if err := moveHeld(own, pkg.level.targetDir(pkg.FullRepo)); err != nil {
-				log.Errorf("[PB] %s->%s error staging the %s build, dropping it: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
-				b.dropHeld(ctx, held, own, dropReasonUnusable)
-				return false
-			}
-		case stepFinish:
-			err := pkg.DBPackage.Update().
-				SetStatus(dbpackage.StatusBuilt).
-				ClearSkipReason().
-				SetVersion(t.version).
-				SetTagRev(t.tagRev).
-				SetSonames(t.sonames).
-				SetSonamesFiles(t.sonamesFiles).
-				SetLto(t.lto).
-				SetLastVersionBuild(t.lastVersionBuild).
-				SetBuildTimeStart(t.buildTimeStart).
-				SetNillableMaxRss(t.maxRSS).
-				SetNillableMaxDisk(t.maxDisk).
-				SetNillableIoIn(t.ioIn).
-				SetNillableIoOut(t.ioOut).
-				SetNillableUTime(t.uTime).
-				SetNillableSTime(t.sTime).
-				SetNillableBuildDuration(t.buildDuration).
-				ClearLastVerified().
-				Exec(ctx)
-			if err != nil {
-				log.Errorf("[PB] %s->%s error recording the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
-			}
-			// the tag stays on the level row, so the level does not build it again
-			if err := held.row.Update().SetStatus(dbpackage.StatusQueued).ClearSkipReason().Exec(ctx); err != nil {
-				log.Errorf("[PB] %s->%s error resetting %s row: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
-			}
-		}
+	err := pkg.DBPackage.Update().
+		SetPackages(t.packages).
+		SetBuildNo(t.counter.no).
+		SetMaxVersionBase(t.counter.base).
+		SetStatus(dbpackage.StatusBuilt).
+		ClearSkipReason().
+		SetVersion(t.version).
+		SetTagRev(t.tagRev).
+		SetSonames(t.sonames).
+		SetSonamesFiles(t.sonamesFiles).
+		SetLto(t.lto).
+		SetLastVersionBuild(t.lastVersionBuild).
+		SetBuildTimeStart(t.buildTimeStart).
+		SetNillableMaxRss(t.maxRSS).
+		SetNillableMaxDisk(t.maxDisk).
+		SetNillableIoIn(t.ioIn).
+		SetNillableIoOut(t.ioOut).
+		SetNillableUTime(t.uTime).
+		SetNillableSTime(t.sTime).
+		SetNillableBuildDuration(t.buildDuration).
+		ClearLastVerified().
+		Exec(ctx)
+	if err != nil {
+		log.Errorf("[PB] %s->%s error taking over the %s build: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+		return !pkg.undoTakeover(ctx)
+	}
+	if err := moveHeld(own, pkg.level.targetDir(pkg.FullRepo)); err != nil {
+		log.Errorf("[PB] %s->%s error staging the %s build, dropping it: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
+		b.dropHeld(ctx, held, own, dropReasonUnusable)
+		return !pkg.undoTakeover(ctx)
+	}
+	// the tag stays on the level row, so the level does not build it again
+	if err := held.row.Update().SetStatus(dbpackage.StatusQueued).ClearSkipReason().Exec(ctx); err != nil {
+		log.Errorf("[PB] %s->%s error resetting %s row: %v", pkg.FullRepo, pkg.Pkgbase, held.level, err)
 	}
 
 	log.Infof("[PB] %s->%s->%s promoted from %s", pkg.FullRepo, pkg.Pkgbase, t.lastVersionBuild, held.level)
 	b.metrics.prebuildPromoted.WithLabelValues(pkg.FullRepo).Inc()
 	return true
+}
+
+// undoTakeover makes the row ready for a build after a promotion that failed, and
+// reports whether it is. pkg.DBPackage still holds the values from before. The tag
+// goes, since with it a build that is delayed would never be tried again, and so do
+// the sonames, which are not those of the published files. The build number stays
+// used. A row that cannot be written is left to housekeeping.
+func (p *ProtoPackage) undoTakeover(ctx context.Context) bool {
+	undo := p.DBPackage.Update().
+		SetStatus(dbpackage.StatusQueued).
+		SetLastVersionBuild(p.DBPackage.LastVersionBuild).
+		SetLto(p.DBPackage.Lto).
+		ClearTagRev().
+		ClearSonames().
+		SetSonamesFiles(false)
+	// build() tells a second soname mismatch by it
+	if p.DBPackage.SkipReason != "" {
+		undo.SetSkipReason(p.DBPackage.SkipReason)
+	}
+	err := undo.Exec(context.WithoutCancel(ctx))
+	if err != nil {
+		log.Errorf("[PB] %s->%s error undoing the takeover, not building it in this cycle: %v", p.FullRepo, p.Pkgbase, err)
+	}
+	return err == nil
 }
 
 // moveHeld renames files and their signatures into dir. A rename that fails
@@ -455,8 +453,11 @@ func moveHeld(files []string, dir string) error {
 			dest := filepath.Join(dir, filepath.Base(src))
 			if err := os.Rename(src, dest); err != nil {
 				for _, back := range slices.Backward(done) {
-					if bErr := os.Rename(filepath.Join(dir, filepath.Base(back)), back); bErr != nil {
-						log.Errorf("[PB] unable to move %s back: %v", back, bErr)
+					moved := filepath.Join(dir, filepath.Base(back))
+					if bErr := os.Rename(moved, back); bErr != nil {
+						log.Errorf("[PB] unable to move %s back, deleting it: %v", back, bErr)
+						// next to it the publish would refuse the build made instead
+						_ = os.Remove(moved)
 					}
 				}
 				return err
