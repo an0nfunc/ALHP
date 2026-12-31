@@ -94,6 +94,7 @@ type BuildManager struct {
 	announcer         announcer
 	sourceRetries     retryCounter
 	diskRetries       retryCounter
+	memoryRetries     retryCounter
 	cycle             *cycleTracker
 	logs              buildlog.Logs
 	addresses         ownaddr.List

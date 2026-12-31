@@ -85,6 +85,59 @@ func TestGetCgroupMemory(t *testing.T) {
 	}
 }
 
+func TestBuildSlice(t *testing.T) {
+	t.Parallel()
+
+	const (
+		own   = "/system.slice/alhp.service"
+		slice = "/devtools.slice/devtools-alhp.slice"
+	)
+	for name, tc := range map[string]struct {
+		resident map[string]int64
+		want     string
+	}{
+		"build and its helpers":       {map[string]int64{own: 1, slice + "/makechrootpkg-foo.build.1.scope/payload": 1}, slice},
+		"no container yet":            {map[string]int64{own: 1}, ""},
+		"no unified hierarchy":        {map[string]int64{"": 1}, ""},
+		"container outside our slice": {map[string]int64{own: 1, "/machine.slice/foo.scope/payload": 1}, ""},
+		"a slice named by the build":  {map[string]int64{slice + "/foo.scope/payload/evil.slice/x": 1}, slice},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := buildSlice(tc.resident); got != tc.want {
+				t.Errorf("buildSlice() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOOMKills(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	for name, events := range map[string]string{
+		"builds": "low 0\nhigh 0\nmax 0\noom 7\noom_kill 2\noom_group_kill 0\n",
+		"old":    "low 0\nhigh 0\n",
+	} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name, "memory.events"), []byte(events), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got, err := oomKills(root, "/builds"); err != nil || got != 2 {
+		t.Errorf("oomKills(builds) = %d, %v, want 2", got, err)
+	}
+	for _, cgroup := range []string{"/old", "/missing"} {
+		if got, err := oomKills(root, cgroup); err == nil {
+			t.Errorf("oomKills(%s) = %d, want an error", cgroup, got)
+		}
+	}
+}
+
 // TestKillProcessGroup guards the property the whole feature rests on: killing a
 // build must take its grandchildren with it. Signaling only the direct child (the
 // os/exec default) leaves systemd-nspawn running and Wait blocked on the pipe.

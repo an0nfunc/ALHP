@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Morganamilo/go-srcinfo"
+	"github.com/c2h5oh/datasize"
 	"somegit.dev/ALHP/ALHP.GO/ent"
 	"somegit.dev/ALHP/ALHP.GO/ent/dbpackage"
 	"somegit.dev/ALHP/ALHP.GO/internal/pkgfile"
@@ -682,6 +683,50 @@ func TestReadVersionUnreadable(t *testing.T) {
 			}
 			if got := errors.Is(err, ErrorNotEligible); got != tt.keeps {
 				t.Errorf("%v keeps the published build: %t, want %t", err, got, tt.keeps)
+			}
+		})
+	}
+}
+
+// A kill for lack of memory says nothing about the package. The published build stays,
+// the version is tried again and the memory it used is recorded.
+// not parallel: db and buildManager are shared
+func TestRetryOutOfMemory(t *testing.T) { //nolint:paralleltest
+	for _, tt := range []struct { //nolint:paralleltest
+		name     string
+		recorded *int64
+		peak     int64
+		want     string
+	}{
+		{name: "never measured", peak: 33_000_000, want: "33000000"},
+		{name: "needs more than before", recorded: new(int64(12_000_000)), peak: 33_000_000, want: "33000000"},
+		{name: "killed early", recorded: new(int64(12_000_000)), peak: 5_000_000, want: "12000000"},
+		{name: "needs more than the limit", peak: 90_000_000, want: "83886080"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			withRepoManager(t)
+			withConf(t)
+			conf.Build.MemoryLimit, conf.Build.SoloMemoryLimit = 50*datasize.GB, 80*datasize.GB
+			fake := withFakeDB(t, &ent.DBPackage{
+				ID: 1, Pkgbase: testkit.Pkgbase, Packages: []string{testkit.Pkgbase}, Repository: testkit.RepoExtra,
+				March: testkit.MarchV3, Status: dbpackage.StatusBuilding,
+			})
+			p := &ProtoPackage{
+				Pkgbase: testkit.Pkgbase, Version: testkit.Tag, March: testkit.MarchV3, FullRepo: publishRepo,
+				Srcinfo: &srcinfo.Srcinfo{}, DBPackage: dbRow(t, 1),
+			}
+			p.DBPackage.MaxRss = tt.recorded
+
+			for i := range maxMemoryRetries {
+				if !p.retryOutOfMemory(t.Context(), tt.peak) {
+					t.Fatalf("try %d was not queued again", i+1)
+				}
+			}
+			if got := len(fake.updated(string(dbpackage.StatusQueued), `"max_rss"`, tt.want)); got != maxMemoryRetries {
+				t.Errorf("queued again with %s kB %d times, want %d (%v)", tt.want, got, maxMemoryRetries, fake.updates)
+			}
+			if p.retryOutOfMemory(t.Context(), tt.peak) {
+				t.Error("queued again past the limit, so the failure is never recorded")
 			}
 		})
 	}

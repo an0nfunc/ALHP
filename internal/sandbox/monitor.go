@@ -163,26 +163,59 @@ func (s *stallDetector) observe(now time.Time, cpu time.Duration, lastOutput tim
 	return nil
 }
 
+// oomWatch tells whether the kernel killed a process for lack of memory while a build
+// ran. It counts the kills of all builds, because the count of a single build is gone as
+// soon as its container ends. A build that fails while the kernel kills another one can
+// be retried needlessly.
+type oomWatch struct {
+	count  func(slice string) (int64, error)
+	slice  string
+	before int64
+}
+
+// observe records the kill count of the first slice that can be read. killed compares
+// against it.
+func (w *oomWatch) observe(slice string) {
+	if w.slice != "" || slice == "" {
+		return
+	}
+	if n, err := w.count(slice); err == nil {
+		w.slice, w.before = slice, n
+	}
+}
+
+func (w *oomWatch) killed() bool {
+	if w.slice == "" {
+		return false
+	}
+	n, err := w.count(w.slice)
+	return err == nil && n > w.before
+}
+
 // Monitor samples a running build's process tree in the background, tracking
 // peak memory and watching for a lack of progress.
 type Monitor struct {
 	done   chan struct{}
 	result chan int64
+	// only poll may use oom until result is received
+	oom oomWatch
 }
 
 // StartMonitor begins sampling the process tree rooted at pid. When the build
 // trips one of the enabled windows, onKill is called once with the cause and is
 // expected to kill the build. Every monitor must be stopped.
 func StartMonitor(pid int, out *ProgressWriter, limits StallLimits, onKill func(error)) *Monitor {
-	m := &Monitor{done: make(chan struct{}), result: make(chan int64)}
+	m := &Monitor{done: make(chan struct{}), result: make(chan int64), oom: oomWatch{count: proc.OOMKills}}
 	go m.poll(pid, out, limits, onKill)
 	return m
 }
 
-// Stop ends the sampling and returns the tree's peak memory (swap included, in kB).
-func (m *Monitor) Stop() int64 {
+// Stop ends the sampling and returns the tree's peak memory (swap included, in kB) and
+// whether the kernel killed a process of any build for lack of memory in the meantime.
+func (m *Monitor) Stop() (peakMemory int64, outOfMemory bool) {
 	close(m.done)
-	return <-m.result
+	peakMemory = <-m.result
+	return peakMemory, m.oom.killed()
 }
 
 func (m *Monitor) poll(pid int, out *ProgressWriter, limits StallLimits, onKill func(error)) {
@@ -201,14 +234,15 @@ func (m *Monitor) poll(pid int, out *ProgressWriter, limits StallLimits, onKill 
 		default:
 		}
 
-		memory, cpu := proc.SampleTree(pid)
-		if memory > peakMemory {
-			peakMemory = memory
+		sample := proc.SampleTree(pid)
+		m.oom.observe(sample.Slice)
+		if sample.Memory > peakMemory {
+			peakMemory = sample.Memory
 		}
 		// the walk races with processes exiting, so a sample can come back short.
 		// clamp to keep the series monotonic for the detector.
-		if cpu > maxCPU {
-			maxCPU = cpu
+		if sample.CPU > maxCPU {
+			maxCPU = sample.CPU
 		}
 
 		if !killed {

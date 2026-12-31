@@ -28,6 +28,10 @@ const maxSourceRetries = 3
 // Limited, since a large package can fill it on its own.
 const maxDiskRetries = 3
 
+// maxMemoryRetries is how often one version is built again after the kernel killed a
+// build for lack of memory. Limited, since a single large package can use up the memory.
+const maxMemoryRetries = 3
+
 // diskFull is the free space below which a failing build is blamed on the disk.
 // Above zero, since the last writes fail before a sample sees nothing left.
 const diskFull = datasize.GB

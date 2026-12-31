@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Jguer/go-alpm/v2"
+	"github.com/c2h5oh/datasize"
 	"github.com/google/uuid"
 	treecopy "github.com/otiai10/copy"
 	log "github.com/sirupsen/logrus"
@@ -274,7 +275,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 	})
 
 	err = cmd.Wait()
-	peakMem := monitor.Stop()
+	peakMem, outOfMemory := monitor.Stop()
 	peakDisk, minFree := p.disk.Stop()
 	// what a failed isolation setup prints is about the host, not the build
 	finishLog(!networkIsolationEnabled() || cmd.ProcessState.ExitCode() != sandbox.ExitSetupFailed)
@@ -348,6 +349,11 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 			return time.Since(start), ErrorNotEligible
 		}
 
+		// before the LTO check, because the output of a killed linker matches it
+		if outOfMemory && p.retryOutOfMemory(ctx, peakMem) {
+			return time.Since(start), ErrorNotEligible
+		}
+
 		if p.DBPackage.Lto != dbpackage.LtoAutoDisabled && p.DBPackage.Lto != dbpackage.LtoDisabled &&
 			(reLdError.MatchString(out.String()) || reRustLTOError.MatchString(out.String())) {
 			p.DBPackage.Update().SetStatus(dbpackage.StatusQueued).SetSkipReason("non-LTO rebuild").SetLto(dbpackage.LtoAutoDisabled).ExecX(ctx)
@@ -380,6 +386,7 @@ func (p *ProtoPackage) build(ctx context.Context, up *upstream.Client) (time.Dur
 	buildManager.isolationFailures.Store(0)
 	buildManager.sourceRetries.forget(p.sourceKey())
 	buildManager.diskRetries.forget(p.sourceKey())
+	buildManager.memoryRetries.forget(p.sourceKey())
 
 	Rusage, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage)
 	if !ok {
@@ -541,6 +548,26 @@ func (p *ProtoPackage) requeueAfter(ctx context.Context, cause error) error {
 		log.Errorf("[P] %s->%s error queueing it again: %v", p.metricRepo(), p.Pkgbase, err)
 	}
 	return fmt.Errorf("%w: %w", ErrorNotEligible, cause)
+}
+
+// retryOutOfMemory queues a build again that failed while the server was out of memory.
+// It returns false once the version has used up its retries. The memory is recorded to
+// make the next try wait until there is room for it.
+func (p *ProtoPackage) retryOutOfMemory(ctx context.Context, peakMem int64) bool {
+	if !buildManager.memoryRetries.again(p.sourceKey(), maxMemoryRetries) {
+		return false
+	}
+
+	needed := peakMem
+	if recorded := p.DBPackage.MaxRss; recorded != nil {
+		needed = max(needed, *recorded)
+	}
+	// above maxBuildMemory the package would be skipped and its published build withdrawn
+	needed = min(needed, int64(maxBuildMemory()/datasize.KB)) //nolint:gosec
+	p.DBPackage.Update().SetStatus(dbpackage.StatusQueued).SetMaxRss(needed).ExecX(ctx)
+	log.Warningf("[P] %s->%s->%s will be built again: the server ran out of memory (the build used %s)",
+		p.metricRepo(), p.Pkgbase, p.Version, (datasize.ByteSize(peakMem) * datasize.KB).HumanReadable()) //nolint:gosec
+	return true
 }
 
 // recordFailedBuild writes the build log to the log directory and marks the package

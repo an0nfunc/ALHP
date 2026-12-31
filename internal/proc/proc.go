@@ -204,14 +204,65 @@ func treeMemory(resident map[string]int64, own string, charged func(cgroup strin
 	return memory
 }
 
-// SampleTree returns the memory (swap included, in kB) and CPU time of rootPID
-// and all its descendants. A process that vanished mid-sample contributes nothing.
-func SampleTree(rootPID int) (memory int64, cpu time.Duration) {
+// devtoolsSlice is where arch-nspawn starts its containers, each in a scope in the
+// slice of the calling user.
+const devtoolsSlice = "/devtools.slice/"
+
+// buildSlice returns the slice the containers of a process tree run in, given the
+// cgroups of its processes, or "" while there is no container.
+func buildSlice(resident map[string]int64) string {
+	for cgroup := range resident {
+		rest, ok := strings.CutPrefix(cgroup, devtoolsSlice)
+		if !ok {
+			continue
+		}
+		if user, _, ok := strings.Cut(rest, "/"); ok {
+			return devtoolsSlice + user
+		}
+	}
+
+	return ""
+}
+
+// OOMKills returns how many processes in slice the kernel has killed for lack of
+// memory, including those in scopes that are gone.
+func OOMKills(slice string) (int64, error) {
+	return oomKills(cgroupRoot, slice)
+}
+
+func oomKills(root, cgroup string) (int64, error) {
+	events, err := os.ReadFile(filepath.Join(root, cgroup, "memory.events"))
+	if err != nil {
+		return 0, err
+	}
+
+	for line := range strings.SplitSeq(string(events), "\n") {
+		if key, value, _ := strings.Cut(line, " "); key == "oom_kill" {
+			return strconv.ParseInt(value, 10, 64)
+		}
+	}
+
+	return 0, fmt.Errorf("no oom_kill in memory.events of %s", cgroup)
+}
+
+// Sample is one measurement of a process tree.
+type Sample struct {
+	// Memory includes swap, in kB
+	Memory int64
+	CPU    time.Duration
+	// Slice is what OOMKills takes, "" while the tree has no container
+	Slice string
+}
+
+// SampleTree measures rootPID and all its descendants. A process that vanished
+// mid-sample contributes nothing.
+func SampleTree(rootPID int) Sample {
 	descendants, err := getDescendantPIDs(rootPID)
 	if err != nil {
 		log.Errorf("failed to get descendants: %v", err)
 	}
 
+	var sample Sample
 	resident := make(map[string]int64)
 	for _, pid := range append(descendants, rootPID) {
 		// cgroup before memory: a process that exits between the two reads adds nothing
@@ -222,7 +273,7 @@ func SampleTree(rootPID int) (memory int64, cpu time.Duration) {
 		}
 
 		if t, err := getCPUTime(pid); err == nil {
-			cpu += t
+			sample.CPU += t
 		}
 	}
 
@@ -231,9 +282,11 @@ func SampleTree(rootPID int) (memory int64, cpu time.Duration) {
 		log.Errorf("failed to get own cgroup: %v", err)
 	}
 
-	return treeMemory(resident, own, func(cgroup string) (int64, error) {
+	sample.Slice = buildSlice(resident)
+	sample.Memory = treeMemory(resident, own, func(cgroup string) (int64, error) {
 		return getCgroupMemory(cgroupRoot, cgroup)
-	}), cpu
+	})
+	return sample
 }
 
 // KillGroup builds a cmd.Cancel function that SIGKILLs the entire process

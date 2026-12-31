@@ -244,10 +244,13 @@ func TestBuildMonitorReportsMemoryWithoutStalling(t *testing.T) {
 		kills <- cause
 	})
 	time.Sleep(2 * buildPollInterval)
-	peak := monitor.Stop()
+	peak, outOfMemory := monitor.Stop()
 
 	if peak <= 0 {
 		t.Errorf("peak memory = %d kB, want > 0", peak)
+	}
+	if outOfMemory {
+		t.Error("a process outside the devtools slice counts as killed for lack of memory")
 	}
 	select {
 	case cause := <-kills:
@@ -305,5 +308,49 @@ func TestBuildMonitorKillsSilentTree(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("onKill never fired for a process that produced no output")
+	}
+}
+
+func TestOOMWatch(t *testing.T) {
+	t.Parallel()
+
+	const slice = "/devtools.slice/devtools-alhp.slice"
+	for name, tc := range map[string]struct {
+		// slices has the slice each sample saw, counts what each read returns, below 0 for an error
+		slices []string
+		counts []int64
+		want   bool
+	}{
+		"kill during the build":           {[]string{"", slice, slice}, []int64{2, 3}, true},
+		"kills from before the build":     {[]string{slice, slice}, []int64{2, 2}, false},
+		"build never got a container":     {[]string{"", ""}, nil, false},
+		"first read fails":                {[]string{slice, slice}, []int64{-1, 2, 3}, true},
+		"last read fails":                 {[]string{slice}, []int64{2, -1}, false},
+		"counter starts over with a kill": {[]string{slice}, []int64{5, 1}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			watch := oomWatch{count: func(got string) (int64, error) {
+				if got != slice {
+					t.Errorf("asked for the kills of %q", got)
+				}
+				if len(tc.counts) == 0 {
+					t.Fatal("read the counter more often than expected")
+				}
+				n := tc.counts[0]
+				tc.counts = tc.counts[1:]
+				if n < 0 {
+					return 0, errors.New("unreadable")
+				}
+				return n, nil
+			}}
+			for _, s := range tc.slices {
+				watch.observe(s)
+			}
+			if got := watch.killed(); got != tc.want {
+				t.Errorf("killed() = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }
