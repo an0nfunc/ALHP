@@ -40,6 +40,7 @@ lives in this script rather than in a sudoers pattern.
 
 import ctypes
 import fcntl
+import glob
 import ipaddress
 import os
 import re
@@ -82,6 +83,9 @@ MS_BIND = 0x1000
 MS_REC = 0x4000
 MS_PRIVATE = 0x40000
 
+CGROUP_ROOT = "/sys/fs/cgroup"
+PROC = "/proc"
+
 NAME_RE = re.compile(r"^alhp-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 
 NFT = "/usr/bin/nft"
@@ -116,8 +120,9 @@ KILL_ROUNDS = 5
 KILL_ROUND_WAIT = 0.5
 REAP_TIMEOUT = 5.0
 SUBPROC_TIMEOUT = 10.0
+LIST_TIMEOUT = 5.0
 # The sleeps above sum to 5.5s, but each round also probes via a subprocess that
-# can burn SUBPROC_TIMEOUT, so without an overall ceiling a slow /proc walk pushes
+# can burn LIST_TIMEOUT, so without an overall ceiling a slow /proc walk pushes
 # teardown well past the 30s WaitDelay and the "did not drain" message is lost.
 TEARDOWN_BUDGET = 12.0
 # Each retry costs a full teardown, and the Go side gives the whole sweep two
@@ -127,7 +132,10 @@ MAX_STUCK_RETRIES_PER_SWEEP = 2
 
 
 def log(msg):
-    print("alhp-netns: " + msg, file=sys.stderr, flush=True)
+    try:
+        print("alhp-netns: " + msg, file=sys.stderr, flush=True)
+    except OSError:
+        pass  # the caller stops reading 30s after a cancel
 
 
 def die(msg):
@@ -456,7 +464,7 @@ def netns_pids(name):
     namespace while processes are still in it, producing the orphan the
     re-enumeration exists to prevent, now unnamed and invisible to sweep.
     """
-    out = run_cmd([IP, "netns", "pids", name], check=False, capture=True)
+    out = run_cmd([IP, "netns", "pids", name], check=False, capture=True, timeout=LIST_TIMEOUT)
     if out is None:
         return None
     return [int(tok) for tok in out.split() if tok.isdigit()]
@@ -515,7 +523,31 @@ def pasta_pids(name):
     return [pid for pid, arg in _pasta_processes() if arg == path]
 
 
-def terminate(list_pids, grace=TERM_GRACE, rounds=KILL_ROUNDS, budget=TEARDOWN_BUDGET):
+def kill_build(pid):
+    """SIGKILL the makechrootpkg with this pid and its containers without listing
+    any process, which can fail or take too long on a server that is out of memory.
+
+    pid must be our own child, started in a new session and not reaped yet, so that
+    it leads its process group and can't be reused.
+    devtools ends the name of each container in the pid of its makechrootpkg, and
+    systemd puts the container into a scope of that name.
+    """
+    # makechrootpkg first, so that it can't start another container
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    for scope in glob.glob("%s/devtools.slice/devtools-*.slice/makechrootpkg[-.]*.%d.scope" % (CGROUP_ROOT, pid)):
+        try:
+            with open(scope + "/cgroup.kill", "w") as f:
+                f.write("1")
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            log("cannot kill %s: %s" % (scope, err))
+
+
+def terminate(list_pids, kill=None, grace=TERM_GRACE, rounds=KILL_ROUNDS, budget=TEARDOWN_BUDGET):
     """SIGTERM everything list_pids reports, then SIGKILL whatever is left.
 
     Every phase re-enumerates rather than reusing the first snapshot. The grace
@@ -527,6 +559,9 @@ def terminate(list_pids, grace=TERM_GRACE, rounds=KILL_ROUNDS, budget=TEARDOWN_B
     list_pids may return None to mean "could not tell", which is never treated as
     drained.
 
+    kill runs once after the grace, even when the budget is used up. It also runs
+    for a drained set, because a container can have left the namespace.
+
     Returns whether the set drained.
     """
     end = time.monotonic() + budget
@@ -534,10 +569,16 @@ def terminate(list_pids, grace=TERM_GRACE, rounds=KILL_ROUNDS, budget=TEARDOWN_B
         _signal(pid, signal.SIGTERM)
 
     deadline = min(time.monotonic() + grace, end)
-    while time.monotonic() < deadline:
-        if list_pids() == []:
-            return True
-        time.sleep(KILL_ROUND_WAIT)
+    drained = False
+    while not drained and time.monotonic() < deadline:
+        drained = list_pids() == []
+        if not drained:
+            time.sleep(KILL_ROUND_WAIT)
+
+    if kill is not None:
+        kill()
+    if drained:
+        return True
 
     for _ in range(rounds):
         if time.monotonic() >= end:
@@ -575,10 +616,11 @@ def delete_netns(name, timeout=SUBPROC_TIMEOUT):
 class Teardown:
     """Kills everything in the namespace, then removes it.
 
-    Membership rather than process group or cgroup: the nspawn payload lands in
+    Goes by membership, with kill_build as the backstop: the nspawn payload lands in
     its own transient scope under devtools-*.slice and its PID-namespace init is
     the --as-pid2 stub, so neither killpg nor a helper-owned cgroup reaches it.
-    Every process in the build does share the namespace, and that is exact.
+    Every process in the build starts in the namespace. kill_build ends the
+    containers that left it.
     """
 
     def __init__(self, name):
@@ -609,7 +651,7 @@ class Teardown:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
 
-        self._kill_namespace()
+        self._kill_namespace(child)
         if child is not None:
             self._reap(child)
 
@@ -617,8 +659,8 @@ class Teardown:
             # Leave the namespace named and its pasta alive. A survivor with no
             # network is the worst of both, and an unnamed namespace is
             # invisible to sweep and to the operator.
-            log("namespace %s did not drain; marked for sweep to retry" % self.name)
             mark_stuck(self.name)
+            log("namespace %s did not drain; marked for sweep to retry" % self.name)
             return
 
         stop_pasta(self.name, budget=self._remaining())
@@ -626,11 +668,12 @@ class Teardown:
         clear_stuck(self.name)
         release_claim(self.name)
 
-    def _kill_namespace(self):
+    def _kill_namespace(self, child):
         if not os.path.exists(netns_path(self.name)):
             return
 
-        if not terminate(lambda: netns_pids(self.name), budget=self._remaining()):
+        kill = None if child is None else lambda: kill_build(child.pid)
+        if not terminate(lambda: netns_pids(self.name), kill=kill, budget=self._remaining()):
             self.converged = False
 
     def _reap(self, child):
@@ -873,11 +916,15 @@ def cmd_sweep(_argv):
 def _pasta_processes():
     """(pid, namespace path) for every pasta serving an ALHP namespace."""
     found = []
-    for entry in os.listdir("/proc"):
+    for entry in os.listdir(PROC):
         if not entry.isdigit():
             continue
         try:
-            with open("/proc/%s/cmdline" % entry, "rb") as handle:
+            # a container process can block whoever reads its cmdline
+            with open("%s/%s/cgroup" % (PROC, entry), "rb") as handle:
+                if b"/devtools.slice/" in handle.read():
+                    continue
+            with open("%s/%s/cmdline" % (PROC, entry), "rb") as handle:
                 args = handle.read().split(b"\0")
         except OSError:
             continue
